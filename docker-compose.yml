@@ -1,0 +1,58 @@
+services:
+  mysql55:
+    image: mysql/mysql-server:5.5.62@sha256:9f3de990c575998c9934b2fa02a47f983619b77ca5c9348200fda6d579521966
+    platform: linux/amd64
+    container_name: bifrost-mysql55
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${BIFROST_MYSQL_PORT:-3306}:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${BIFROST_MYSQL_ROOT_PASSWORD:-bifrost_local_root_2026}
+      MYSQL_ROOT_HOST: "%"
+      MYSQL_DATABASE: ${BIFROST_MYSQL_DATABASE:-bifrost_src}
+      MYSQL_USER: ${BIFROST_MYSQL_USER:-bifrost_sync}
+      MYSQL_PASSWORD: ${BIFROST_MYSQL_PASSWORD:-bifrost_local_sync_2026}
+    command:
+      - "--default-storage-engine=INNODB"
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_unicode_ci"
+      - "--transaction-isolation=REPEATABLE-READ"
+      - "--local-infile=1"
+      - "--innodb-file-per-table=1"
+      - "--innodb-file-format=Barracuda"
+      - "--innodb-large-prefix=1"
+    volumes:
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - bifrost_mysql55_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  postgres18:
+    image: postgres:18.7@sha256:32f5fdbf4d27ebe0d4552313126a593400f40b21bff207e43617b2305838bce3
+    platform: linux/amd64
+    container_name: bifrost-postgres18
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${BIFROST_PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: ${BIFROST_PG_DATABASE:-bifrost_dst}
+      POSTGRES_USER: ${BIFROST_PG_USER:-bifrost_sync}
+      POSTGRES_PASSWORD: ${BIFROST_PG_PASSWORD:-bifrost_local_sync_2026}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - bifrost_postgres18_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+volumes:
+  bifrost_mysql55_data:
+  bifrost_postgres18_data:

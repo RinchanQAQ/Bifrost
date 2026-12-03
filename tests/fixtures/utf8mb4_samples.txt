@@ -1,0 +1,4 @@
+ascii-only
+中文测试-utf8-3byte
+🚀🔥𠀀-utf8mb4-4byte
+delimiter|quote'backslash\null_safe
