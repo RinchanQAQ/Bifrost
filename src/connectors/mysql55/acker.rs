@@ -1143,6 +1143,13 @@ fn error_category_label(error: &SyncError) -> &'static str {
         SyncError::SerializationError(_) => "SerializationError",
         SyncError::ConfigurationError(_) => "ConfigurationError",
         SyncError::UnsupportedOperation(_) => "UnsupportedOperation",
+        SyncError::LeaseLost(_) => "LeaseLost",
+        SyncError::InvalidEventOrigin(_) => "InvalidEventOrigin",
+        SyncError::LoopGuardViolation(_) => "LoopGuardViolation",
+        SyncError::PayloadLimitExceeded(_) => "PayloadLimitExceeded",
+        SyncError::PayloadVerificationFailed(_) => "PayloadVerificationFailed",
+        SyncError::ConflictDetected(_) => "ConflictDetected",
+        SyncError::ConflictPending(_) => "ConflictPending",
     }
 }
 
@@ -1818,6 +1825,10 @@ mod tests {
             .map(|&id| OutboxEvent {
                 event_id: id,
                 source_generation: context.scope.source_generation,
+                origin_node_id: None,
+                old_row_payload: None,
+                new_row_payload: None,
+                causality: None,
                 table_name: "items".into(),
                 op_type: OpType::Insert,
                 old_pk: None,

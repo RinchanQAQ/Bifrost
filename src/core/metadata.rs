@@ -94,3 +94,32 @@ pub struct TriggerFingerprint {
 /// Its representation can include an algorithm version for durable storage.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SchemaFingerprint(pub String);
+
+/// Fingerprint of the shared mapped column layout, including column order and encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MappingFingerprint(pub [u8; 32]);
+
+/// Generated key columns reported from actual schema metadata (AUTO_INCREMENT, identity or
+/// a sequence-backed default). Empty indicates that the endpoint does not generate the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyGeneration {
+    pub generated_columns: Vec<String>,
+}
+
+/// Effective MySQL packet ceilings from the capture/reader and target writer connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MysqlPacketLimits {
+    pub source_max_allowed_packet: u64,
+    pub target_max_allowed_packet: u64,
+}
+
+/// Calculated preflight upper bounds, with transport overhead included for packets. The
+/// capture bounds reflect the selected inline or external-digest encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MysqlPayloadBudget {
+    pub encoded_row_bytes: u64,
+    pub trigger_intermediate_bytes: u64,
+    pub outbox_packet_bytes: u64,
+    pub external_read_packet_bytes: Option<u64>,
+    pub target_write_packet_bytes: u64,
+}

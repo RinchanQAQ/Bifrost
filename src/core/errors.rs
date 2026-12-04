@@ -48,6 +48,10 @@ pub enum RetryDisposition {
     RetryAfterDelay,
     RetryAfterDependencies,
     PausePipeline,
+    /// Keep the event pending and block only the affected keys.
+    PauseAffectedKeys,
+    /// Refresh the source evidence within a bounded retry budget.
+    RetryAfterEvidenceRefresh,
     DeadLetter,
 }
 
@@ -77,6 +81,20 @@ pub enum SyncError {
     ConfigurationError(String),
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
+    #[error("lease lost: {0}")]
+    LeaseLost(String),
+    #[error("invalid event origin: {0}")]
+    InvalidEventOrigin(String),
+    #[error("loop guard violation: {0}")]
+    LoopGuardViolation(String),
+    #[error("payload limit exceeded: {0}")]
+    PayloadLimitExceeded(String),
+    #[error("payload verification failed: {0}")]
+    PayloadVerificationFailed(String),
+    #[error("conflict detected: {0}")]
+    ConflictDetected(String),
+    #[error("conflict pending: {0}")]
+    ConflictPending(String),
 }
 
 impl From<PkCodecError> for SyncError {
@@ -103,7 +121,15 @@ impl SyncError {
             Self::AuthenticationError(_)
             | Self::SchemaMismatch(_)
             | Self::ConfigurationError(_)
-            | Self::UnsupportedOperation(_) => RetryDisposition::PausePipeline,
+            | Self::UnsupportedOperation(_)
+            | Self::LeaseLost(_)
+            | Self::InvalidEventOrigin(_)
+            | Self::LoopGuardViolation(_)
+            | Self::PayloadLimitExceeded(_) => RetryDisposition::PausePipeline,
+            Self::ConflictDetected(_) | Self::ConflictPending(_) => {
+                RetryDisposition::PauseAffectedKeys
+            }
+            Self::PayloadVerificationFailed(_) => RetryDisposition::RetryAfterEvidenceRefresh,
             Self::DataConversionError(_)
             | Self::SerializationError(_)
             | Self::ConstraintViolation { .. } => RetryDisposition::DeadLetter,
@@ -113,7 +139,9 @@ impl SyncError {
     pub fn is_retryable(&self) -> bool {
         !matches!(
             self.retry_disposition(),
-            RetryDisposition::PausePipeline | RetryDisposition::DeadLetter
+            RetryDisposition::PausePipeline
+                | RetryDisposition::PauseAffectedKeys
+                | RetryDisposition::DeadLetter
         )
     }
 }
@@ -187,6 +215,37 @@ mod tests {
                 false,
             ),
             (constraint(ConstraintKind::Other), DeadLetter, false),
+            (SyncError::LeaseLost(String::new()), PausePipeline, false),
+            (
+                SyncError::InvalidEventOrigin(String::new()),
+                PausePipeline,
+                false,
+            ),
+            (
+                SyncError::LoopGuardViolation(String::new()),
+                PausePipeline,
+                false,
+            ),
+            (
+                SyncError::PayloadLimitExceeded(String::new()),
+                PausePipeline,
+                false,
+            ),
+            (
+                SyncError::PayloadVerificationFailed(String::new()),
+                RetryAfterEvidenceRefresh,
+                true,
+            ),
+            (
+                SyncError::ConflictPending(String::new()),
+                PauseAffectedKeys,
+                false,
+            ),
+            (
+                SyncError::ConflictDetected(String::new()),
+                PauseAffectedKeys,
+                false,
+            ),
             (
                 SyncError::from(PkCodecError::UnsupportedVersion(2)),
                 DeadLetter,

@@ -1,11 +1,16 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
 
+pub use super::conflict::{
+    ConflictAuditRecord, ConflictDetectType, ConflictPolicy, ConflictResolution,
+    ConflictResolveType, ConflictType, EventCausality, NodePriority, RowVersion,
+};
 use super::errors::{PkCodecError, SyncError, SyncResult};
+pub use super::row_payload::RowPayload;
 
 pub const PK_PAYLOAD_VERSION: u8 = 1;
 pub const MAX_PK_COMPONENTS: usize = 16;
@@ -27,10 +32,15 @@ pub struct EventIdentity {
 pub struct OutboxEvent {
     pub event_id: u64,
     pub source_generation: SourceGeneration,
+    /// Immutable origin of a captured change. Legacy one-way outboxes omit it.
+    pub origin_node_id: Option<String>,
     pub table_name: String,
     pub op_type: OpType,
     pub old_pk: Option<PkPayload>,
     pub new_pk: Option<PkPayload>,
+    pub old_row_payload: Option<RowPayload>,
+    pub new_row_payload: Option<RowPayload>,
+    pub causality: Option<EventCausality>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -58,6 +68,31 @@ impl OutboxEvent {
             )));
         }
         Ok(old.into_iter().chain(new.filter(|key| Some(*key) != old)))
+    }
+
+    fn validate_images(&self) -> SyncResult<()> {
+        match (&self.op_type, &self.old_row_payload, &self.new_row_payload) {
+            (OpType::Insert, None, Some(_)) | (OpType::Delete, Some(_), None) => Ok(()),
+            (OpType::Update, Some(old), Some(new)) => {
+                if old.mapping_fingerprint != new.mapping_fingerprint
+                    || old.columns.len() != new.columns.len()
+                    || old
+                        .columns
+                        .iter()
+                        .zip(&new.columns)
+                        .any(|(old, new)| old.type_tag != new.type_tag)
+                {
+                    return Err(SyncError::SchemaMismatch(
+                        "old and new row images use different column layouts".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(SyncError::DataConversionError(format!(
+                "event {} has invalid old/new row images for {:?}",
+                self.event_id, self.op_type
+            ))),
+        }
     }
 }
 
@@ -427,6 +462,21 @@ impl ApplyBatch {
     /// Check identity before writing any dedup records. The target also locks and verifies the
     /// actual persisted epoch in its transaction.
     pub fn validate_context(&self, context: &ApplyContext) -> SyncResult<()> {
+        self.validate_fence(context)?;
+        if self.events.iter().any(|event| {
+            event.origin_node_id.is_some()
+                || event.old_row_payload.is_some()
+                || event.new_row_payload.is_some()
+                || event.causality.is_some()
+        }) {
+            return Err(SyncError::LoopGuardViolation(
+                "bidirectional events require a guarded apply context".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_fence(&self, context: &ApplyContext) -> SyncResult<()> {
         if self.scope != context.scope || context.lease_epoch.0 == 0 {
             return Err(SyncError::ConfigurationError(
                 "apply context must match the batch scope and contain an active lease epoch".into(),
@@ -471,6 +521,151 @@ pub struct ApplyContext {
     pub lease_epoch: LeaseEpoch,
 }
 
+/// Direction and fence for transaction-local capture suppression. The connector must also
+/// authenticate the sync writer and confirm suppression on its target transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BidirectionalApplyContext {
+    apply: ApplyContext,
+    target_node_id: String,
+}
+
+impl BidirectionalApplyContext {
+    pub fn new(apply: ApplyContext, target_node_id: String) -> SyncResult<Self> {
+        if apply.scope.source_node_id.trim().is_empty()
+            || target_node_id.trim().is_empty()
+            || apply.scope.source_node_id == target_node_id
+            || apply.lease_epoch.0 == 0
+        {
+            return Err(SyncError::ConfigurationError(
+                "bidirectional apply requires two distinct nodes and an active lease epoch".into(),
+            ));
+        }
+        Ok(Self {
+            apply,
+            target_node_id,
+        })
+    }
+
+    pub fn apply_context(&self) -> &ApplyContext {
+        &self.apply
+    }
+
+    pub fn target_node_id(&self) -> &str {
+        &self.target_node_id
+    }
+
+    /// For regular apply and bootstrap, a captured copy must keep this origin even if
+    /// trigger suppression fails. Conflict repair verifies its persisted candidate instead.
+    pub fn origin_node_id(&self) -> &str {
+        &self.apply.scope.source_node_id
+    }
+
+    pub fn validate_event(&self, event: &OutboxEvent) -> SyncResult<()> {
+        match event.origin_node_id.as_deref() {
+            Some(origin) if origin == self.target_node_id => {
+                return Err(SyncError::LoopGuardViolation(format!(
+                    "event {} originated at the target",
+                    event.event_id
+                )));
+            }
+            Some(origin) if origin == self.origin_node_id() => {}
+            _ => {
+                return Err(SyncError::InvalidEventOrigin(format!(
+                    "event {} lacks the expected source origin",
+                    event.event_id
+                )));
+            }
+        }
+        if event.source_generation != self.apply.scope.source_generation {
+            return Err(SyncError::LeaseLost(
+                "event belongs to a stale source generation".into(),
+            ));
+        }
+        event.validate_images()?;
+        let Some(causality) = event.causality.as_ref() else {
+            return Err(SyncError::ConflictPending(
+                "event lacks causal evidence".into(),
+            ));
+        };
+        let keys: HashSet<_> = event.affected_keys()?.collect();
+        let evidence_keys: HashSet<_> = causality
+            .keys
+            .iter()
+            .map(|evidence| &evidence.key)
+            .collect();
+        if evidence_keys != keys || causality.keys.len() != keys.len() {
+            return Err(SyncError::ConflictPending(
+                "event causal evidence must cover each affected key exactly once".into(),
+            ));
+        }
+        let column_count = event
+            .new_row_payload
+            .as_ref()
+            .or(event.old_row_payload.as_ref())
+            .map_or(0, |image| image.columns.len());
+        if column_count == 0
+            || causality
+                .changed_columns
+                .iter()
+                .any(|&column| usize::from(column) >= column_count)
+            || causality
+                .changed_columns
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(SyncError::ConflictPending(
+                "event has invalid column evidence".into(),
+            ));
+        }
+        for evidence in &causality.keys {
+            let baseline = evidence.baseline.get(self.origin_node_id());
+            if evidence.baseline.len() != 2
+                || !evidence.baseline.contains_key(self.target_node_id())
+                || !baseline.is_some_and(|version| {
+                    version.generation == event.source_generation
+                        && version.version < evidence.new_version
+                })
+            {
+                return Err(SyncError::ConflictPending(
+                    "event lacks comparable per-key baseline versions".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Keeps per-event images and causal evidence beside the existing exact key-to-event mapping.
+/// Even keys with a resolved no-op must stay in that mapping until convergence and audit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BidirectionalApplyBatch {
+    pub batch: ApplyBatch,
+    pub policy_version: u64,
+    /// Effective shared policies, indexed by the direction's source table name.
+    pub policies: BTreeMap<String, ConflictPolicy>,
+}
+
+impl BidirectionalApplyBatch {
+    pub fn validate_context(&self, context: &BidirectionalApplyContext) -> SyncResult<()> {
+        self.batch.validate_fence(context.apply_context())?;
+        for event in self.batch.events() {
+            context.validate_event(event)?;
+            let preferred = self
+                .policies
+                .get(&event.table_name)
+                .map(|policy| policy.node_priority.preferred_node.as_str());
+            if preferred != Some(context.origin_node_id())
+                && preferred != Some(context.target_node_id())
+            {
+                return Err(SyncError::ConfigurationError(
+                    "bidirectional batch requires a valid shared conflict policy for each event table".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The exact events ACKable after a confirmed target commit, including duplicates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedEvents {
@@ -487,11 +682,30 @@ impl CommittedEvents {
         stats: ApplyStats,
     ) -> SyncResult<Self> {
         batch.validate_context(context)?;
-        Ok(Self {
+        Ok(Self::for_batch(context, batch, stats))
+    }
+
+    /// Construct only after guarded target commit and durable convergence and audit for every
+    /// related conflict. The receipt preserves the existing exact source-side ACK scope.
+    pub fn from_committed_bidirectional_batch(
+        context: &BidirectionalApplyContext,
+        batch: &BidirectionalApplyBatch,
+        stats: ApplyStats,
+    ) -> SyncResult<Self> {
+        batch.validate_context(context)?;
+        Ok(Self::for_batch(
+            context.apply_context(),
+            &batch.batch,
+            stats,
+        ))
+    }
+
+    fn for_batch(context: &ApplyContext, batch: &ApplyBatch, stats: ApplyStats) -> Self {
+        Self {
             context: context.clone(),
             event_ids: batch.events().iter().map(|event| event.event_id).collect(),
             stats,
-        })
+        }
     }
 
     pub fn context(&self) -> &ApplyContext {
@@ -586,6 +800,27 @@ pub struct TargetWatermark {
 pub struct SnapshotPage {
     pub rows: Vec<ChangeRow>,
     pub next_cursor: Option<PkPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionedSnapshotRow {
+    pub key: PkPayload,
+    /// An absent image represents a tombstone when the version evidence proves deletion.
+    pub image: Option<RowPayload>,
+    pub versions: BTreeMap<String, RowVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionedSnapshotPage {
+    pub rows: Vec<VersionedSnapshotRow>,
+    pub next_after: Option<PkPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BootstrapChange {
+    pub row: ChangeRow,
+    pub authoritative_versions: BTreeMap<String, RowVersion>,
+    pub expected_target_versions: BTreeMap<String, RowVersion>,
 }
 
 #[cfg(test)]
@@ -768,12 +1003,151 @@ mod tests {
         OutboxEvent {
             event_id,
             source_generation,
+            origin_node_id: None,
+            old_row_payload: None,
+            new_row_payload: None,
+            causality: None,
             table_name: "items".into(),
             op_type: OpType::Update,
             old_pk: Some(PkPayload::new(vec![PkComponent::U64(7)])),
             new_pk: Some(PkPayload::new(vec![PkComponent::U64(8)])),
             created_at: DateTime::UNIX_EPOCH,
         }
+    }
+
+    #[test]
+    fn bidirectional_batch_rejects_recirculation_and_incomplete_evidence() {
+        use crate::core::conflict::KeyVersionEvidence;
+        use crate::core::metadata::MappingFingerprint;
+        use crate::core::row_payload::{RowColumn, RowColumnValue, RowTypeTag};
+
+        let apply = ApplyContext {
+            scope: EventScope {
+                pipeline_id: "sync".into(),
+                source_node_id: "pg".into(),
+                source_generation: 7,
+            },
+            lease_epoch: LeaseEpoch(1),
+        };
+        let context = BidirectionalApplyContext::new(apply.clone(), "mysql".into()).unwrap();
+        let mut event = outbox_event(7, 1);
+        let old_image = RowPayload {
+            mapping_fingerprint: MappingFingerprint([0; 32]),
+            columns: vec![RowColumn {
+                type_tag: RowTypeTag::U64,
+                value: RowColumnValue::Inline(vec![7]),
+            }],
+        };
+        let mut new_image = old_image.clone();
+        new_image.columns[0].value = RowColumnValue::Inline(vec![8]);
+        event.old_row_payload = Some(old_image);
+        event.new_row_payload = Some(new_image);
+        event.causality = Some(EventCausality {
+            keys: event
+                .affected_keys()
+                .unwrap()
+                .map(|key| KeyVersionEvidence {
+                    key: key.clone(),
+                    baseline: BTreeMap::from([
+                        (
+                            "pg".into(),
+                            RowVersion {
+                                generation: 7,
+                                version: 1,
+                            },
+                        ),
+                        (
+                            "mysql".into(),
+                            RowVersion {
+                                generation: 9,
+                                version: 0,
+                            },
+                        ),
+                    ]),
+                    new_version: 2,
+                })
+                .collect(),
+            changed_columns: vec![0],
+        });
+        for origin in [None, Some("unconfigured"), Some("")] {
+            event.origin_node_id = origin.map(str::to_owned);
+            assert!(matches!(
+                context.validate_event(&event),
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+        }
+        event.origin_node_id = Some("mysql".into());
+        assert!(matches!(
+            context.validate_event(&event),
+            Err(SyncError::LoopGuardViolation(_))
+        ));
+        event.origin_node_id = Some("pg".into());
+        context.validate_event(&event).unwrap();
+        let mut stale = event.clone();
+        stale.source_generation = 6;
+        assert!(matches!(
+            context.validate_event(&stale),
+            Err(SyncError::LeaseLost(_))
+        ));
+        let mut missing_image = event.clone();
+        missing_image.old_row_payload = None;
+        assert!(matches!(
+            context.validate_event(&missing_image),
+            Err(SyncError::DataConversionError(_))
+        ));
+        let mut missing_key = event.clone();
+        missing_key.causality.as_mut().unwrap().keys.pop();
+        assert!(matches!(
+            context.validate_event(&missing_key),
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        let batch = ApplyBatch::new(
+            apply.scope.clone(),
+            vec![event],
+            vec![
+                mapping(7, OpType::Delete, &[1]),
+                mapping(8, OpType::Insert, &[1]),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            batch.validate_context(&apply),
+            Err(SyncError::LoopGuardViolation(_))
+        ));
+        let mut guarded = BidirectionalApplyBatch {
+            batch,
+            policy_version: 1,
+            policies: BTreeMap::new(),
+        };
+        assert!(matches!(
+            guarded.validate_context(&context),
+            Err(SyncError::ConfigurationError(_))
+        ));
+        guarded.policies.insert(
+            "items".into(),
+            ConflictPolicy {
+                detect_type: ConflictDetectType::UseChangedData,
+                resolve_type: ConflictResolveType::NodePriority,
+                node_priority: NodePriority {
+                    preferred_node: "mysql".into(),
+                },
+                max_clock_skew_ms: None,
+            },
+        );
+        guarded.validate_context(&context).unwrap();
+        let receipt = CommittedEvents::from_committed_bidirectional_batch(
+            &context,
+            &guarded,
+            ApplyStats::default(),
+        )
+        .unwrap();
+        assert_eq!(receipt.context(), &apply);
+        assert_eq!(receipt.event_ids(), &[1]);
+        assert!(
+            CommittedEvents::from_committed_batch(&apply, &guarded.batch, ApplyStats::default())
+                .is_err()
+        );
     }
 
     fn mapping(pk: u64, op_type: OpType, source_event_ids: &[u64]) -> EventChangeMapping {
