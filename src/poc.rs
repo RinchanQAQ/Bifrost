@@ -23,12 +23,15 @@ pub const ENGINE_TRIGGER_PREFIX: &str = "bifrost_sync_";
 /// Binary `PkPayload` wire format version (SPEC.md Section 6.1).
 pub const PK_PAYLOAD_VERSION: u8 = 0x01;
 
-/// Type tags inside binary `PkPayload`.
+/// Type tags inside binary `PkPayload` v1 (aligned with `mysql55_compatibility.md` §5.1).
+///
+/// Reserved v1 tags for Milestone 1+ temporal/decimal PKs:
+/// `0x05 = DATE`, `0x06 = DATETIME`, `0x07 = TIMESTAMP`, `0x08 = DECIMAL`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PkTypeTag {
-    U64 = 0x01,
-    I64 = 0x02,
+    I64 = 0x01,
+    U64 = 0x02,
     Utf8String = 0x03,
     Bytes = 0x04,
 }
@@ -38,8 +41,8 @@ impl TryFrom<u8> for PkTypeTag {
 
     fn try_from(value: u8) -> std::result::Result<Self, Self::Error> {
         match value {
-            0x01 => Ok(Self::U64),
-            0x02 => Ok(Self::I64),
+            0x01 => Ok(Self::I64),
+            0x02 => Ok(Self::U64),
             0x03 => Ok(Self::Utf8String),
             0x04 => Ok(Self::Bytes),
             other => Err(PkCodecError::UnknownTypeTag(other)),
@@ -188,28 +191,28 @@ impl PkPayload {
     }
 }
 
-/// Generates a pure MySQL 5.5 SQL expression that encodes primary key columns
-/// into the exact binary `PkPayload` format decodable by [`PkPayload::decode`].
+/// Generates a pure MySQL 5.5 SQL expression (`UNHEX(CONCAT(...))`) that encodes primary key
+/// columns into the canonical `PkPayload` v1 binary format (aligned with `mysql55_compatibility.md` §5.1)
+/// decodable by [`PkPayload::decode`].
 pub fn mysql55_pk_expr(row_alias: &str, pk_columns: &[(&str, PkTypeTag)]) -> Result<String> {
     if pk_columns.is_empty() || pk_columns.len() > u8::MAX as usize {
         bail!("pk_columns must contain 1..=255 columns");
     }
     let mut parts = Vec::with_capacity(2 + pk_columns.len() * 3);
-    parts.push(format!("0x{:02X}", PK_PAYLOAD_VERSION));
-    parts.push(format!("0x{:02X}", pk_columns.len() as u8));
+    parts.push(format!("'{:02X}'", PK_PAYLOAD_VERSION));
+    parts.push(format!("'{:02X}'", pk_columns.len() as u8));
     for (col, tag) in pk_columns {
         validate_identifier(col)?;
-        parts.push(format!("0x{:02X}", *tag as u8));
+        parts.push(format!("'{:02X}'", *tag as u8));
         let val_expr = match tag {
-            PkTypeTag::U64 | PkTypeTag::I64 => format!("CAST({row_alias}.`{col}` AS CHAR)"),
-            PkTypeTag::Utf8String | PkTypeTag::Bytes => format!("{row_alias}.`{col}`"),
+            PkTypeTag::I64 | PkTypeTag::U64 => format!("CAST({row_alias}.`{col}` AS CHAR)"),
+            PkTypeTag::Utf8String => format!("CONVERT({row_alias}.`{col}` USING utf8mb4)"),
+            PkTypeTag::Bytes => format!("{row_alias}.`{col}`"),
         };
-        parts.push(format!(
-            "UNHEX(LPAD(HEX(OCTET_LENGTH({val_expr})), 8, '0'))"
-        ));
-        parts.push(format!("CAST({val_expr} AS BINARY)"));
+        parts.push(format!("LPAD(HEX(OCTET_LENGTH({val_expr})), 8, '0')"));
+        parts.push(format!("HEX({val_expr})"));
     }
-    Ok(format!("CONCAT({})", parts.join(", ")))
+    Ok(format!("UNHEX(CONCAT({}))", parts.join(", ")))
 }
 
 /// Validates simple SQL identifiers (alphanumeric + underscore) for PoC DDL generation.
@@ -798,9 +801,25 @@ mod tests {
 
     #[test]
     fn pk_payload_roundtrip_single_and_composite() {
-        let single = PkPayload::new(vec![PkComponent::U64(u64::MAX)]);
-        let bytes = single.encode().unwrap();
-        assert_eq!(PkPayload::decode(&bytes).unwrap(), single);
+        let single_u64 = PkPayload::new(vec![PkComponent::U64(u64::MAX)]);
+        let bytes_u64 = single_u64.encode().unwrap();
+        assert_eq!(PkPayload::decode(&bytes_u64).unwrap(), single_u64);
+        // Exact wire hex verified in mysql55_compatibility.md §5.2 (row 6).
+        let hex_u64: String = bytes_u64.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(
+            hex_u64,
+            "010102000000143138343436373434303733373039353531363135"
+        );
+
+        let single_i64 = PkPayload::new(vec![PkComponent::I64(i64::MIN)]);
+        let bytes_i64 = single_i64.encode().unwrap();
+        assert_eq!(PkPayload::decode(&bytes_i64).unwrap(), single_i64);
+        // Exact wire hex verified in mysql55_compatibility.md §5.2 (row 1).
+        let hex_i64: String = bytes_i64.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(
+            hex_i64,
+            "010101000000142D39323233333732303336383534373735383038"
+        );
 
         let composite = PkPayload::new(vec![
             PkComponent::U64(42),
@@ -835,7 +854,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(expr.starts_with("CONCAT(0x01, 0x02, 0x01,"));
-        assert!(expr.contains("OCTET_LENGTH(NEW.`item_code`)"));
+        assert!(expr.starts_with("UNHEX(CONCAT('01', '02', '02',"));
+        assert!(expr.contains("OCTET_LENGTH(CONVERT(NEW.`item_code` USING utf8mb4))"));
+        assert!(expr.contains("HEX(CAST(NEW.`tenant_id` AS CHAR))"));
     }
 }
