@@ -1,30 +1,55 @@
 //! Milestone 2 acceptance against the local MySQL 5.5.62 PoC container.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    num::NonZeroUsize,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, ensure};
-use bifrost::config::{DbDriver, InstallCredentialsConfig, NodeConfig, SecretString, TlsMode};
+use bifrost::config::{
+    DbDriver, InstallCredentialsConfig, LargeColumns, NodeConfig, PayloadConfig, SecretString,
+    SyncConfig, SyncMode, TlsMode,
+};
 use bifrost::connectors::mysql55::{
     MySql55Connector,
     acker::OutboxStatus,
-    dialect::{MySql55Dialect, OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE},
+    dialect::{
+        CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout, OUTBOX_META_TABLE, OUTBOX_TABLE,
+        TRIGGER_REGISTRY_TABLE,
+    },
     reader::{MySql55Reader, MySql55ReaderConfig},
-    trigger::{TriggerError, TriggerManager},
+    trigger::{BidirectionalCapture, TriggerError, TriggerManager},
 };
 use bifrost::core::errors::{SyncError, TransactionKind};
-use bifrost::core::metadata::TableSchema;
+use bifrost::core::metadata::{
+    MappingFingerprint, MysqlPayloadBudget, PrimaryKeyGeneration, TableSchema,
+};
 use bifrost::core::models::{
-    AckedEvents, ApplyBatch, ApplyContext, ApplyStats, CleanedEvents, CommittedEvents, EventScope,
-    LeaseEpoch, OpType, OutboxEvent, PkComponent, PkPayload, SyncValue,
+    AckedEvents, AffectedKey, ApplyBatch, ApplyContext, ApplyStats, BidirectionalApplyContext,
+    CleanedEvents, CommittedEvents, EventScope, LeaseEpoch, OpType, OutboxEvent, PkComponent,
+    PkPayload, RowPayload, RowVersion, SyncValue,
+};
+use bifrost::core::row_payload::{
+    ExternalColumnRead, RowColumn, RowColumnValue, RowPayloadLimits, RowTypeTag,
 };
 use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector, SourceReader};
 use bifrost::poc::PocDbConfig;
 use mysql_async::{Conn, OptsBuilder, prelude::Queryable};
+use sha2::{Digest, Sha256};
 
 const GENERATION: u64 = 7;
 
 #[tokio::test]
 async fn mysql55_connector() -> Result<()> {
+    mysql_fixture(false).await
+}
+
+#[tokio::test]
+async fn mysql55_bidirectional_connector() -> Result<()> {
+    mysql_fixture(true).await
+}
+
+async fn mysql_fixture(bidirectional: bool) -> Result<()> {
     let local = PocDbConfig::from_env();
     ensure!(
         matches!(local.mysql_host.as_str(), "127.0.0.1" | "localhost" | "::1"),
@@ -47,12 +72,23 @@ async fn mysql55_connector() -> Result<()> {
     );
 
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let schema = format!("bifrostm2{:x}{timestamp:x}", std::process::id());
+    let schema = format!(
+        "bifrost_m25_connector_{:x}{timestamp:x}",
+        std::process::id()
+    );
     let quoted = MySql55Dialect.quote_identifier(&schema)?;
     admin
         .query_drop(format!("CREATE DATABASE {quoted} CHARACTER SET utf8mb4"))
         .await?;
-    let result = with_runtime_account(&mut admin, &local, &schema, &quoted, timestamp).await;
+    let result = with_runtime_account(
+        &mut admin,
+        &local,
+        &schema,
+        &quoted,
+        timestamp,
+        bidirectional,
+    )
+    .await;
     let cleanup = admin.query_drop(format!("DROP DATABASE {quoted}")).await;
     finish_fixture(
         result,
@@ -66,6 +102,7 @@ async fn with_runtime_account(
     schema: &str,
     quoted_schema: &str,
     timestamp: u128,
+    bidirectional: bool,
 ) -> Result<()> {
     let username = format!("bf{:014x}", timestamp & 0x00ff_ffff_ffff_ffff);
     let password: String = admin
@@ -89,7 +126,12 @@ async fn with_runtime_account(
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON {quoted_schema}.* TO {account}"
             ))
             .await?;
-        exercise_connector(config, schema).await
+        if bidirectional {
+            exercise_bidirectional_fixture(config, admin, local, schema, quoted_schema, timestamp)
+                .await
+        } else {
+            exercise_connector(config, schema).await
+        }
     }
     .await;
     let cleanup = admin.query_drop(format!("DROP USER {account}")).await;
@@ -97,6 +139,300 @@ async fn with_runtime_account(
         result,
         cleanup.context("drop dedicated MySQL acceptance account"),
     )
+}
+
+async fn exercise_bidirectional_fixture(
+    config: NodeConfig,
+    admin: &mut Conn,
+    local: &PocDbConfig,
+    schema: &str,
+    quoted_schema: &str,
+    timestamp: u128,
+) -> Result<()> {
+    let writer = format!("bw{:014x}", timestamp & 0x00ff_ffff_ffff_ffff);
+    let password: String = admin
+        .query_first("SELECT REPLACE(UUID(), '-', '')")
+        .await?
+        .context("generate writer fixture credential")?;
+    ensure!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let account = format!("'{writer}'@'%'");
+    admin
+        .query_drop(format!("CREATE USER {account} IDENTIFIED BY '{password}'"))
+        .await
+        .map_err(|_| anyhow::anyhow!("create dedicated writer fixture account"))?;
+    let result = async {
+        let connector = MySql55Connector::new(config)?;
+        connector.connect().await?;
+        let mut install = connector.installation_conn().await?;
+        for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(schema)? {
+            install.query_drop(ddl).await?;
+        }
+        let inspector = connector.metadata();
+        for table in [OUTBOX_TABLE, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE, CAPTURE_VERSIONS_TABLE] {
+            ensure!(inspector.inspect_table(schema, table).await?.storage_engine.as_deref() == Some("InnoDB"));
+        }
+        install.query_drop("CREATE TABLE items (id BIGINT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(20), note VARCHAR(20), body LONGBLOB) ENGINE=InnoDB").await?;
+        admin.query_drop(format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {quoted_schema}.items TO {account}")).await?;
+
+        let table = inspector.preflight_table(schema, "items").await?;
+        let payload = PayloadConfig { large_columns: LargeColumns::ExternalDigest, max_inline_row_bytes: 140, external_read_chunk_bytes: 37 };
+        let fingerprint = MappingFingerprint([0xb5; 32]);
+        let layout = MySql55RowLayout::new(&table, &["id", "label", "note", "body"], fingerprint, payload.clone())?;
+        let mut sync = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+        sync.pipeline.mode = SyncMode::Bidirectional;
+        sync.payload = payload;
+        ensure!(inspector.inspect_primary_key_generation(schema, "items").await?.generated_columns == ["id"]);
+        let peer_key = PrimaryKeyGeneration { generated_columns: vec!["id".into()] };
+        let budget = MysqlPayloadBudget { encoded_row_bytes: 140, trigger_intermediate_bytes: 4096, outbox_packet_bytes: 8192, external_read_packet_bytes: Some(101), target_write_packet_bytes: 4096 };
+        ensure!(matches!(inspector.check_bidirectional_preflight(&sync, &table, &peer_key, budget).await, Err(SyncError::ConfigurationError(_))));
+        sync.pipeline.acknowledge_shared_pk_collision_risk = true;
+        inspector.check_bidirectional_preflight(&sync, &table, &peer_key, budget).await?;
+        ensure!(matches!(inspector.check_bidirectional_preflight(&sync, &table, &peer_key, MysqlPayloadBudget { target_write_packet_bytes: u64::MAX, ..budget }).await, Err(SyncError::PayloadLimitExceeded(_))));
+
+        let scope = EventScope { pipeline_id: schema.into(), source_node_id: "mysql".into(), source_generation: GENERATION };
+        let capture = BidirectionalCapture { layout: layout.clone(), peer_node_id: "pg".into(), apply_username: writer.clone() };
+        let manager = TriggerManager::new(schema)?.with_bidirectional_capture(capture.clone());
+        let installed = manager.install(&mut install, &table, &scope).await?;
+        ensure!(installed.len() == 3 && manager.install(&mut install, &table, &scope).await? == installed);
+        let incompatible = TriggerManager::new(schema)?.with_bidirectional_capture(BidirectionalCapture { peer_node_id: "other".into(), ..capture });
+        ensure!(matches!(incompatible.verify(&mut install, &table, &scope).await, Err(TriggerError::Conflict(_))));
+
+        let context = BidirectionalApplyContext::new(ApplyContext { scope: scope.clone(), lease_epoch: LeaseEpoch(1) }, "pg".into())?;
+        let lease = connector.acquire_lease(schema).await?;
+        let source = connector.source_reader(MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout), context.apply_context().clone(), lease, 1).await?;
+        let mut business = connector.get_conn().await?;
+        let mut applying = Conn::new(OptsBuilder::default().ip_or_hostname(&local.mysql_host).tcp_port(local.mysql_port)
+            .prefer_socket(false).db_name(Some(schema)).user(Some(writer)).pass(Some(password))).await
+            .map_err(|_| anyhow::anyhow!("connect as dedicated writer fixture account"))?;
+        let outcome = exercise_bidirectional_capture(&source, &context, &mut business, &mut applying, fingerprint).await;
+        drop(business);
+        drop(applying);
+        drop(install);
+        let released = source.release().await;
+        finish_fixture(outcome, released.context("release the fixture source lease"))?;
+        connector.close().await?;
+        println!("verified MySQL 5.5 bidirectional binary capture, origin guard, lease and external version proof");
+        Ok(())
+    }.await;
+    let cleanup = admin.query_drop(format!("DROP USER {account}")).await;
+    finish_fixture(
+        result,
+        cleanup.context("drop dedicated writer fixture account"),
+    )
+}
+
+async fn exercise_bidirectional_capture(
+    source: &bifrost::connectors::mysql55::MySql55SourceReader,
+    context: &BidirectionalApplyContext,
+    business: &mut Conn,
+    applying: &mut Conn,
+    fingerprint: MappingFingerprint,
+) -> Result<()> {
+    let bytes: Vec<u8> = (0..770).map(|n| n as u8).collect();
+    business
+        .query_drop("SET @bifrost_applying = 1, @bifrost_origin_node = 'pg'")
+        .await?;
+    business
+        .exec_drop(
+            "INSERT INTO items (id, label, note, body) VALUES (1, ?, NULL, ?)",
+            ("hé", &bytes),
+        )
+        .await?;
+    let events = source.poll_bidirectional(context, 10).await?;
+    ensure!(events.len() == 1);
+    let event = &events[0];
+    ensure!(
+        event.op_type == OpType::Insert
+            && event.origin_node_id.as_deref() == Some("mysql")
+            && event.old_row_payload.is_none()
+    );
+    let sha256 = Sha256::digest(&bytes).into();
+    let expected = RowPayload {
+        mapping_fingerprint: fingerprint,
+        columns: vec![
+            RowColumn {
+                type_tag: RowTypeTag::I64,
+                value: RowColumnValue::Inline(b"1".to_vec()),
+            },
+            RowColumn {
+                type_tag: RowTypeTag::Text,
+                value: RowColumnValue::Inline("hé".as_bytes().to_vec()),
+            },
+            RowColumn {
+                type_tag: RowTypeTag::Text,
+                value: RowColumnValue::Null,
+            },
+            RowColumn {
+                type_tag: RowTypeTag::Bytes,
+                value: RowColumnValue::ExternalDigest {
+                    byte_len: bytes.len() as u64,
+                    sha256,
+                },
+            },
+        ],
+    };
+    ensure!(event.new_row_payload.as_ref() == Some(&expected));
+    let raw: Vec<u8> = business
+        .exec_first(
+            "SELECT new_row_payload FROM sync_outbox WHERE id = ?",
+            (event.event_id,),
+        )
+        .await?
+        .context("read binary wire sample")?;
+    ensure!(
+        raw == expected.encode(RowPayloadLimits {
+            max_columns: 4,
+            max_column_bytes: 140,
+            max_row_bytes: 140
+        })?
+    );
+    let mut request = ExternalColumnRead {
+        scope: context.apply_context().scope.clone(),
+        event: event.identity(),
+        key: AffectedKey {
+            table_name: event.table_name.clone(),
+            pk: event.new_pk.clone().context("INSERT key")?,
+        },
+        mapping_fingerprint: fingerprint,
+        column_ordinal: 3,
+        expected_version: RowVersion {
+            generation: GENERATION,
+            version: event.event_id,
+        },
+        byte_len: bytes.len() as u64,
+        sha256,
+        chunk_bytes: NonZeroUsize::new(37).unwrap(),
+    };
+    let mut staged = Vec::new();
+    source.read_external_column(&request, &mut staged).await?;
+    ensure!(staged == bytes);
+    staged.clear();
+    request.sha256 = [0; 32];
+    ensure!(
+        matches!(
+            source.read_external_column(&request, &mut staged).await,
+            Err(SyncError::PayloadVerificationFailed(_))
+        ) && staged.is_empty()
+    );
+    request.sha256 = sha256;
+
+    ensure!(
+        matches!(applying.query_drop("UPDATE items SET note = 'missing origin' WHERE id = 1").await,
+        Err(mysql_async::Error::Server(error)) if error.code == 1644)
+    );
+    applying
+        .query_drop("SET @bifrost_applying = 1, @bifrost_origin_node = 'wrong'")
+        .await?;
+    ensure!(
+        applying
+            .query_drop("UPDATE items SET note = 'wrong origin' WHERE id = 1")
+            .await
+            .is_err()
+    );
+    applying
+        .query_drop("SET @bifrost_origin_node = 'pg'")
+        .await?;
+    applying.query_drop("START TRANSACTION").await?;
+    applying
+        .query_drop("UPDATE items SET note = '' WHERE id = 1")
+        .await?;
+    applying.query_drop("ROLLBACK").await?;
+    source.read_external_column(&request, &mut staged).await?;
+    ensure!(staged == bytes);
+    applying
+        .query_drop("UPDATE items SET note = '' WHERE id = 1")
+        .await?;
+    staged.clear();
+    ensure!(source.poll_bidirectional(context, 10).await?.len() == 1);
+    ensure!(
+        matches!(
+            source.read_external_column(&request, &mut staged).await,
+            Err(SyncError::PayloadVerificationFailed(_))
+        ) && staged.is_empty()
+    );
+
+    business
+        .query_drop("UPDATE items SET id = 2 WHERE id = 1")
+        .await?;
+    let events = source.poll_bidirectional(context, 10).await?;
+    let moved = &events[1];
+    ensure!(
+        moved.affected_keys()?.count() == 2
+            && moved
+                .causality
+                .as_ref()
+                .context("move evidence")?
+                .keys
+                .len()
+                == 2
+    );
+    ensure!(
+        moved
+            .new_row_payload
+            .as_ref()
+            .context("new UPDATE image")?
+            .columns[2]
+            .value
+            == RowColumnValue::Inline(vec![])
+    );
+    request.event = moved.identity();
+    request.expected_version.version = moved.event_id;
+    request.key.pk = moved.new_pk.clone().context("moved key")?;
+    source.read_external_column(&request, &mut staged).await?;
+    ensure!(staged == bytes);
+    business
+        .query_drop("DELETE FROM items WHERE id = 2")
+        .await?;
+    let events = source.poll_bidirectional(context, 10).await?;
+    ensure!(
+        events[2].op_type == OpType::Delete
+            && events[2].old_row_payload.is_some()
+            && events[2].new_row_payload.is_none()
+    );
+    ensure!(
+        source
+            .read_external_column(&request, &mut Vec::new())
+            .await
+            .is_err()
+    );
+
+    applying.query_drop("SET @bifrost_applying = 0").await?;
+    let origin: Option<String> = applying.query_first("SELECT @bifrost_origin_node").await?;
+    ensure!(origin.as_deref() == Some("pg"));
+    applying
+        .query_drop("INSERT INTO items (id, body) VALUES (3, X'00FF')")
+        .await?;
+    let events = source.poll_bidirectional(context, 10).await?;
+    let key = PkPayload::new(vec![PkComponent::I64(3)]);
+    let replica = events
+        .iter()
+        .find(|event| event.new_pk.as_ref() == Some(&key))
+        .context("read the reflected INSERT by its primary key")?;
+    ensure!(replica.origin_node_id.as_deref() == Some("pg"));
+    ensure!(matches!(
+        context.validate_event(replica),
+        Err(SyncError::LoopGuardViolation(_))
+    ));
+    ensure!(
+        replica
+            .new_row_payload
+            .as_ref()
+            .context("inline INSERT image")?
+            .columns[3]
+            .value
+            == RowColumnValue::Inline(vec![0, 255])
+    );
+    business
+        .exec_drop(
+            "UPDATE sync_outbox SET capture_generation = ? WHERE id = ?",
+            (GENERATION + 1, replica.event_id),
+        )
+        .await?;
+    ensure!(matches!(
+        source.poll_bidirectional(context, 10).await,
+        Err(SyncError::LeaseLost(_))
+    ));
+    Ok(())
 }
 
 fn finish_fixture(result: Result<()>, cleanup: Result<()>) -> Result<()> {
