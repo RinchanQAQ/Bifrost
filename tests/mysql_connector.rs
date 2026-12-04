@@ -7,11 +7,12 @@ use bifrost::config::{DbDriver, InstallCredentialsConfig, NodeConfig, SecretStri
 use bifrost::connectors::mysql55::{
     MySql55Connector,
     dialect::{MySql55Dialect, OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE},
+    reader::{MySql55Reader, MySql55ReaderConfig},
     trigger::{TriggerError, TriggerManager},
 };
 use bifrost::core::errors::{SyncError, TransactionKind};
 use bifrost::core::metadata::TableSchema;
-use bifrost::core::models::EventScope;
+use bifrost::core::models::{EventScope, OpType, PkComponent, PkPayload, SyncValue};
 use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector};
 use bifrost::poc::PocDbConfig;
 use mysql_async::{Conn, OptsBuilder, prelude::Queryable};
@@ -222,6 +223,7 @@ async fn exercise_connector(config: NodeConfig, schema: &str) -> Result<()> {
     lease_lifecycle(&connector, &mut install, &scope.pipeline_id).await?;
     let manager = TriggerManager::new(schema)?;
     trigger_lifecycle(&manager, &mut install, &connector, &items, &scope).await?;
+    capture_and_resolve(&connector, &mut install, &manager, &items, &scope).await?;
     install.disconnect().await?;
     connector.close().await?;
     Ok(())
@@ -319,5 +321,197 @@ async fn trigger_lifecycle(
     ensure!(manager.inspect(install, schema, "items").await?.is_empty());
     ensure!(manager.verify(install, items, scope).await.is_err());
     println!("validated trigger inspection, registration, reuse, conflict refusal and uninstall");
+    Ok(())
+}
+
+async fn capture_and_resolve(
+    connector: &MySql55Connector,
+    install: &mut Conn,
+    manager: &TriggerManager,
+    items: &TableSchema,
+    scope: &EventScope,
+) -> Result<()> {
+    let schema = &items.schema_name;
+    install.query_drop(
+        "CREATE TABLE pairs (tenant INT NOT NULL, code VARBINARY(16) NOT NULL, label VARCHAR(40), \
+         PRIMARY KEY (tenant, code)) ENGINE=InnoDB",
+    ).await?;
+    install.query_drop(
+        "CREATE TABLE wire_keys (signed_id BIGINT NOT NULL, unsigned_id BIGINT UNSIGNED NOT NULL, \
+         string_id VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+         binary_id VARBINARY(16) NOT NULL, date_id DATE NOT NULL, datetime_id DATETIME NOT NULL, \
+         timestamp_id TIMESTAMP NOT NULL DEFAULT '1970-01-02 00:00:00', decimal_id DECIMAL(12,4) NOT NULL, \
+         PRIMARY KEY (signed_id, unsigned_id, string_id, binary_id, date_id, datetime_id, timestamp_id, decimal_id)) \
+         ENGINE=InnoDB",
+    ).await?;
+    let inspector = connector.metadata();
+    let pairs = inspector.preflight_table(schema, "pairs").await?;
+    ensure!(matches!(
+        inspector.preflight_table(schema, "wire_keys").await,
+        Err(SyncError::SchemaMismatch(_))
+    ));
+    // Exercise the UTF-8 wire tag directly. The normal preflight rejects this collation.
+    let wire = inspector.inspect_table(schema, "wire_keys").await?;
+    for table in [items, &pairs, &wire] {
+        manager.install(install, table, scope).await?;
+    }
+    let reader = connector.reader(
+        MySql55ReaderConfig::new(schema, GENERATION).with_table_schemas([
+            items.clone(),
+            pairs,
+            wire,
+        ]),
+    )?;
+
+    verify_out_of_order(connector, &reader).await?;
+    let mut writer = connector.get_conn().await?;
+    verify_composite_key(&mut writer, &reader).await?;
+    verify_wire_tags(&mut writer, &reader).await?;
+    println!(
+        "validated out-of-order polling across reconnect, current-state resolution and all eight wire tags"
+    );
+    Ok(())
+}
+
+async fn verify_out_of_order(connector: &MySql55Connector, reader: &MySql55Reader) -> Result<()> {
+    let mut first = connector.get_conn().await?;
+    let mut second = connector.get_conn().await?;
+    first
+        .query_drop("SET SESSION innodb_lock_wait_timeout = 5")
+        .await?;
+    second
+        .query_drop("SET SESSION innodb_lock_wait_timeout = 5")
+        .await?;
+    let mut first_tx = first.start_transaction(Default::default()).await?;
+    first_tx
+        .query_drop("INSERT INTO items (id, label) VALUES (101, 'first')")
+        .await?;
+    let mut second_tx = second.start_transaction(Default::default()).await?;
+    second_tx
+        .query_drop("INSERT INTO items (id, label) VALUES (102, 'second')")
+        .await?;
+    second_tx.commit().await?;
+    let late = reader.poll_pending(10).await?;
+    ensure!(late.len() == 1 && late[0].new_pk == Some(PkPayload::new(vec![PkComponent::I64(102)])));
+    first_tx.commit().await?;
+    drop(first);
+    drop(second);
+    connector.reconnect().await?;
+    let arrived = reader.poll_pending(10).await?;
+    ensure!(arrived.len() == 2 && arrived[0].event_id < late[0].event_id && arrived[1] == late[0]);
+    let single = reader.resolve_event(&arrived[0]).await?;
+    ensure!(single.len() == 1 && single[0].change.op_type == OpType::Update);
+    ensure!(single[0].change.values["label"] == SyncValue::String("first".into()));
+    ensure!(single[0].source_event_ids == [arrived[0].event_id]);
+
+    Ok(())
+}
+
+async fn verify_composite_key(writer: &mut Conn, reader: &MySql55Reader) -> Result<()> {
+    let bytes = vec![0, 255, b'X'];
+    writer
+        .exec_drop(
+            "INSERT INTO pairs VALUES (?, ?, ?)",
+            (1, bytes.as_slice(), "pair"),
+        )
+        .await?;
+    let pair = PkPayload::new(vec![PkComponent::I64(1), PkComponent::Bytes(bytes.clone())]);
+    let inserted = reader
+        .poll_pending(20)
+        .await?
+        .into_iter()
+        .find(|event| event.table_name == "pairs")
+        .context("capture composite insert")?;
+    ensure!(inserted.new_pk.as_ref() == Some(&pair) && inserted.old_pk.is_none());
+    let resolved = reader.resolve_event(&inserted).await?;
+    ensure!(
+        resolved.len() == 1
+            && resolved[0].change.pk_values == [SyncValue::I64(1), SyncValue::Bytes(bytes.clone())]
+    );
+    writer
+        .exec_drop(
+            "UPDATE pairs SET tenant = 2 WHERE tenant = 1 AND code = ?",
+            (bytes.as_slice(),),
+        )
+        .await?;
+    let moved = reader
+        .poll_pending(20)
+        .await?
+        .into_iter()
+        .find(|event| event.table_name == "pairs" && event.op_type == OpType::Update)
+        .context("capture composite primary-key move")?;
+    let new_key = PkPayload::new(vec![PkComponent::I64(2), PkComponent::Bytes(bytes.clone())]);
+    ensure!(moved.old_pk == Some(pair.clone()) && moved.new_pk == Some(new_key.clone()));
+    let changes = reader.resolve_event(&moved).await?;
+    ensure!(changes.len() == 2);
+    ensure!(changes[0].source_key.pk == pair && changes[0].change.op_type == OpType::Delete);
+    ensure!(changes[1].source_key.pk == new_key && changes[1].change.op_type == OpType::Update);
+    writer
+        .exec_drop(
+            "DELETE FROM pairs WHERE tenant = 2 AND code = ?",
+            (bytes.as_slice(),),
+        )
+        .await?;
+    let deleted = reader
+        .poll_pending(20)
+        .await?
+        .into_iter()
+        .find(|event| event.table_name == "pairs" && event.op_type == OpType::Delete)
+        .context("capture composite delete")?;
+    ensure!(deleted.old_pk == Some(new_key.clone()) && deleted.new_pk.is_none());
+    let changes = reader.resolve_event(&deleted).await?;
+    ensure!(
+        changes.len() == 1
+            && changes[0].source_key.pk == new_key
+            && changes[0].change.op_type == OpType::Delete
+    );
+    let stale = reader.resolve_event(&inserted).await?;
+    ensure!(stale.len() == 1 && stale[0].change.op_type == OpType::Delete);
+
+    Ok(())
+}
+
+async fn verify_wire_tags(writer: &mut Conn, reader: &MySql55Reader) -> Result<()> {
+    let bytes = vec![0, 255, b'X'];
+    writer
+        .exec_drop(
+            "INSERT INTO wire_keys VALUES (?, ?, ?, ?, '2024-01-01', '2024-01-01 02:03:04', \
+         '2024-01-01 00:00:00', -42.7500)",
+            (i64::MIN, u64::MAX, "混🚀", bytes.as_slice()),
+        )
+        .await?;
+    let expected = PkPayload::new(vec![
+        PkComponent::I64(i64::MIN),
+        PkComponent::U64(u64::MAX),
+        PkComponent::Utf8String("混🚀".into()),
+        PkComponent::Bytes(bytes),
+        PkComponent::Date("2024-01-01".into()),
+        PkComponent::DateTime("2024-01-01 02:03:04".into()),
+        PkComponent::Timestamp(1_704_067_200),
+        PkComponent::Decimal("-42.7500".into()),
+    ]);
+    let actual: Vec<u8> = writer
+        .query_first("SELECT new_pk_payload FROM sync_outbox WHERE table_name = 'wire_keys'")
+        .await?
+        .context("capture eight wire tags")?;
+    ensure!(actual == expected.encode()?);
+    let event = reader
+        .poll_pending(20)
+        .await?
+        .into_iter()
+        .find(|event| event.table_name == "wire_keys")
+        .context("poll the eight-tag envelope")?;
+    ensure!(event.new_pk == Some(expected.clone()));
+    let changes = reader.resolve_event(&event).await?;
+    ensure!(changes.len() == 1 && changes[0].source_key.pk == expected);
+    let watermark = reader.outbox_watermark().await?;
+    ensure!(
+        watermark.source_generation == GENERATION && watermark.max_event_id == Some(event.event_id)
+    );
+    ensure!(
+        watermark
+            .next_event_id
+            .is_some_and(|next| next > event.event_id)
+    );
     Ok(())
 }
