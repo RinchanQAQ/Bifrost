@@ -1,4 +1,4 @@
-use super::models::OpType;
+use super::models::{EventScope, OpType};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
@@ -67,10 +67,27 @@ pub enum TriggerTiming {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerInfo {
+    pub schema_name: String,
     pub name: String,
+    pub table_schema: String,
+    pub table_name: String,
     pub timing: TriggerTiming,
     pub events: Vec<OpType>,
     pub definition: String,
+    pub definer: Option<String>,
+    pub sql_mode: Option<String>,
+    pub character_set_client: Option<String>,
+    pub collation_connection: Option<String>,
+    pub database_collation: Option<String>,
+}
+
+/// Registered trigger identity and creation metadata (SPEC §7.3).
+/// Compare normalized definitions and session settings. Missing required source metadata
+/// cannot establish ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerFingerprint {
+    pub scope: EventScope,
+    pub trigger: TriggerInfo,
 }
 
 /// Stable comparison value produced by a schema inspector for the same database table.

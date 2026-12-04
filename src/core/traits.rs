@@ -3,8 +3,9 @@ use async_trait::async_trait;
 use super::errors::{SyncError, SyncResult};
 use super::metadata::{SchemaFingerprint, TableSchema, TriggerInfo};
 use super::models::{
-    ApplyBatch, ApplyStats, ChangeRow, EventIdentity, LeaseEpoch, OutboxEvent, OutboxWatermark,
-    PkPayload, SnapshotPage, SourceGeneration,
+    AckedEvents, ApplyBatch, ApplyContext, ChangeRow, CleanedEvents, CommittedEvents,
+    EventChangeMapping, EventIdentity, EventScope, LeaseEpoch, OutboxEvent, OutboxWatermark,
+    PkPayload, SnapshotPage, TargetWatermark,
 };
 
 #[async_trait]
@@ -12,66 +13,74 @@ pub trait SourceReader: Send + Sync {
     /// Read committed events whose pending status and retry time make them eligible (SPEC §3.3).
     async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>>;
 
-    /// Use current source state for every affected PK, including both keys of a PK move.
-    async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<ChangeRow>>;
+    /// Resolve every affected PK from current committed source state, including both keys of
+    /// a PK move. Each result names its original source key and this event ID. An absent row
+    /// yields a DELETE; an empty result is a contract error.
+    async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>>;
 
-    /// ACK the named event identities after target commit. Updates must be idempotent and
-    /// reject a stale source generation rather than changing a reused event ID.
-    async fn ack_events(&self, events: &[EventIdentity]) -> SyncResult<()>;
+    /// ACK exactly the committed IDs while holding the source lease and verifying its scope.
+    /// Updates are idempotent and must reject stale source generations.
+    async fn ack_events(&self, committed: &CommittedEvents) -> SyncResult<()>;
 
     /// Reschedule a still-pending event in the supplied generation without resurrecting ACKed work.
-    async fn schedule_retry(&self, event: EventIdentity, error: &SyncError) -> SyncResult<()>;
-
-    /// GAP-01: retain the current maximum outbox ID as a sentinel, even when it is ACKed
-    /// and beyond the retention window. Return the count of deleted ACKed records.
-    async fn purge_acked(
+    async fn schedule_retry(
         &self,
-        source_generation: SourceGeneration,
+        context: &ApplyContext,
+        event: EventIdentity,
+        error: &SyncError,
+    ) -> SyncResult<()>;
+
+    /// Select exact old ACK records under the active source lease, excluding the maximum ID.
+    async fn list_purge_candidates(
+        &self,
+        context: &ApplyContext,
         retention_days: u32,
         limit: usize,
-    ) -> SyncResult<u64>;
+    ) -> SyncResult<AckedEvents>;
+
+    /// Remove only the exact target-cleaned IDs, rechecking the scope, lease, ACK status,
+    /// retention and maximum ID sentinel on the source (SPEC §7.1 and §8.1).
+    async fn purge_acked(&self, cleaned: &CleanedEvents) -> SyncResult<u64>;
 
     /// GAP-01: report the generation and source high watermarks for startup comparison
-    /// with the target ledger. The values do not serve as consumption offsets.
+    /// with the persisted target high watermark. The values do not serve as consumption offsets.
     async fn outbox_watermark(&self) -> SyncResult<OutboxWatermark>;
 }
 
 #[async_trait]
 pub trait TargetApplier: Send + Sync {
-    /// GAP-01: largest dedup record ID for the given pipeline, node and generation.
-    async fn max_applied_event_id(
-        &self,
-        pipeline_id: &str,
-        source_node_id: &str,
-        source_generation: SourceGeneration,
-    ) -> SyncResult<Option<u64>>;
+    /// Read the active source identity and durable high watermark independently of dedup cleanup.
+    async fn event_watermark(&self, pipeline_id: &str) -> SyncResult<Option<TargetWatermark>>;
 
     /// GAP-02: atomically advance and return the target epoch after obtaining the source lease.
     async fn advance_lease_epoch(
         &self,
-        pipeline_id: &str,
+        scope: &EventScope,
         holder_id: &str,
     ) -> SyncResult<LeaseEpoch>;
 
-    /// In one target transaction, dedup by pipeline, node, generation and event ID and apply
-    /// each mapped change with at least one newly inserted event (GAP-03). Fence the commit
-    /// with the supplied epoch in the same transaction (GAP-02). A stale epoch must roll back
-    /// the entire transaction as `TransactionKind::LeaseLost`. Success means all events in
-    /// the batch, including deduplicated events, are eligible for source ACK.
+    /// Validate batch scope and lock the persisted state row matching its generation and epoch
+    /// before any writes, holding it through commit. Apply changes with at least one newly
+    /// deduplicated ID and advance the persistent high watermark in the same transaction.
+    /// Return a receipt only on confirmed commit. A stale fence rolls back as `LeaseLost`.
     async fn apply_batch(
         &self,
-        pipeline_id: &str,
-        source_node_id: &str,
-        lease_epoch: LeaseEpoch,
+        context: &ApplyContext,
         batch: &ApplyBatch,
-    ) -> SyncResult<ApplyStats>;
+    ) -> SyncResult<CommittedEvents>;
+
+    /// Verify that the candidate scope and epoch match the context. In the fenced target
+    /// transaction, delete exactly the proven ACK IDs. Commit without changing the high watermark.
+    async fn purge_applied(
+        &self,
+        context: &ApplyContext,
+        acked: &AckedEvents,
+    ) -> SyncResult<CleanedEvents>;
 
     /// Persist the event and error under the full event identity with the same lease fence.
     async fn write_dead_letter(
         &self,
-        pipeline_id: &str,
-        source_node_id: &str,
-        lease_epoch: LeaseEpoch,
+        context: &ApplyContext,
         event: &OutboxEvent,
         error: &SyncError,
     ) -> SyncResult<()>;
@@ -110,15 +119,20 @@ pub trait SnapshotReader: Send {
 
 #[async_trait]
 pub trait BootstrapTarget: Send + Sync {
-    /// Apply a page and return the committed row count.
+    /// Apply a page in a fenced transaction and return the committed row count.
     async fn write_snapshot_batch(
         &self,
+        context: &ApplyContext,
         table: &TableSchema,
         rows: &[ChangeRow],
     ) -> SyncResult<u64>;
 
     /// Discard a partial load of explicitly confirmed, engine-managed target tables (SPEC §9.4).
-    async fn reset_snapshot(&self, confirmed_tables: &[TableSchema]) -> SyncResult<()>;
+    async fn reset_snapshot(
+        &self,
+        context: &ApplyContext,
+        confirmed_tables: &[TableSchema],
+    ) -> SyncResult<()>;
 }
 
 #[async_trait]

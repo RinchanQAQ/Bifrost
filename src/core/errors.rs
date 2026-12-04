@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use super::models::{MAX_PK_COMPONENTS, MAX_PK_PAYLOAD_BYTES, PkTypeTag};
+use super::models::{MAX_PK_COMPONENTS, MAX_PK_CONTENT_BYTES, MAX_PK_PAYLOAD_BYTES, PkTypeTag};
 
 pub type SyncResult<T> = Result<T, SyncError>;
 
@@ -12,6 +12,8 @@ pub enum PkCodecError {
     InvalidComponentCount(usize),
     #[error("PkPayload size {0} exceeds {MAX_PK_PAYLOAD_BYTES} bytes")]
     PayloadTooLarge(usize),
+    #[error("PkPayload component contents total {0} bytes, exceeding {MAX_PK_CONTENT_BYTES}")]
+    ContentTooLarge(usize),
     #[error("truncated PkPayload {0}")]
     Truncated(&'static str),
     #[error("unknown PkPayload type tag 0x{0:02x}")]
