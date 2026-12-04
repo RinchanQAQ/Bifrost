@@ -20,6 +20,11 @@ use std::path::Path;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::core::errors::{SyncError, SyncResult};
+use crate::core::metadata::{MysqlPacketLimits, MysqlPayloadBudget, PrimaryKeyGeneration};
+pub use crate::core::models::{ConflictDetectType, ConflictResolveType};
+use crate::core::models::{ConflictPolicy, NodePriority};
+
 pub use loader::{
     ConfigError, load_from_file, load_from_str, load_from_str_with_env, parse_from_str,
 };
@@ -109,6 +114,12 @@ pub struct SyncConfig {
     /// Full initial snapshot bootstrap settings.
     #[serde(default)]
     pub bootstrap: BootstrapConfig,
+    /// Conflict defaults shared by both directions.
+    #[serde(default)]
+    pub conflict: ConflictConfig,
+    /// Binary row payload and external read budgets.
+    #[serde(default)]
+    pub payload: PayloadConfig,
     /// Named database endpoints referenced by `pipeline.source` and `pipeline.target`.
     pub nodes: IndexMap<String, NodeConfig>,
     /// Synchronized table definitions keyed by logical table identifier.
@@ -145,6 +156,74 @@ impl SyncConfig {
     /// Returns the target [`NodeConfig`] referenced by `pipeline.target`, if present.
     pub fn target_node(&self) -> Option<&NodeConfig> {
         self.nodes.get(&self.pipeline.target)
+    }
+
+    /// Resolves the shared policy for a table in either direction. An absent table selects
+    /// the global defaults. Call after configuration validation.
+    pub fn effective_conflict_policy(&self, table: Option<&TableConfig>) -> ConflictPolicy {
+        let table = table.map(|table| &table.conflict);
+        ConflictPolicy {
+            detect_type: table
+                .and_then(|policy| policy.detect_type)
+                .unwrap_or(self.conflict.detect_type),
+            resolve_type: table
+                .and_then(|policy| policy.resolve_type)
+                .unwrap_or(self.conflict.resolve_type),
+            node_priority: NodePriority {
+                preferred_node: table
+                    .and_then(|policy| policy.preferred_node.as_ref())
+                    .or(self.conflict.preferred_node.as_ref())
+                    .unwrap_or(&self.pipeline.source)
+                    .clone(),
+            },
+            max_clock_skew_ms: table
+                .and_then(|policy| policy.max_clock_skew_ms)
+                .or(self.conflict.max_clock_skew_ms),
+        }
+    }
+
+    /// Initial authority defaults to the MySQL side of the mapping.
+    pub fn authoritative_node_id(&self) -> &str {
+        self.bootstrap
+            .authoritative_node
+            .as_deref()
+            .unwrap_or(&self.pipeline.source)
+    }
+
+    /// Applies the legacy one-way `enabled` switch to the bootstrap strategy.
+    pub fn bootstrap_strategy(&self) -> BootstrapStrategy {
+        if !self.bootstrap.enabled && self.pipeline.mode == SyncMode::OneWay {
+            BootstrapStrategy::Skip
+        } else {
+            self.bootstrap.strategy
+        }
+    }
+
+    /// Gate a bidirectional mapping after both endpoints have inspected their key metadata.
+    pub fn check_shared_pk_collision_risk(
+        &self,
+        table: &str,
+        source: &PrimaryKeyGeneration,
+        target: &PrimaryKeyGeneration,
+    ) -> SyncResult<()> {
+        if self.pipeline.mode == SyncMode::Bidirectional
+            && !source.generated_columns.is_empty()
+            && !target.generated_columns.is_empty()
+        {
+            tracing::warn!(
+                table,
+                source_columns = ?source.generated_columns,
+                target_columns = ?target.generated_columns,
+                acknowledged = self.pipeline.acknowledge_shared_pk_collision_risk,
+                "both endpoints generate primary keys for the same mapping"
+            );
+            if !self.pipeline.acknowledge_shared_pk_collision_risk {
+                return Err(SyncError::ConfigurationError(format!(
+                    "mapping '{table}' requires pipeline.acknowledge_shared_pk_collision_risk"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Returns the effective [`TypePolicyConfig`] for a table, falling back to
@@ -192,8 +271,8 @@ impl SyncConfig {
 
 /// Replication mode configured on a pipeline.
 ///
-/// V1 strictly supports [`SyncMode::OneWay`]. Modes reserved for V2 (such as
-/// `bidirectional` and `multi_master`) and unknown mode values are preserved
+/// V1 supports [`SyncMode::OneWay`] and [`SyncMode::Bidirectional`]. Modes reserved for V2
+/// and unknown mode values are preserved
 /// during deserialization so [`validator::validate_config`] can reject them
 /// with a structured diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,7 +332,7 @@ impl<'de> Deserialize<'de> for SyncMode {
 pub struct PipelineConfig {
     /// Stable pipeline identifier used in `sync_applied_events` and locks.
     pub id: String,
-    /// Replication mode (V1 requires `one_way`).
+    /// Replication mode (`one_way` or `bidirectional`).
     pub mode: SyncMode,
     /// Source node name matching a key in `[nodes]`.
     pub source: String,
@@ -281,6 +360,112 @@ pub struct PipelineConfig {
     /// Exponential backoff retry policy (`PLAN.md` 6.2).
     #[serde(default)]
     pub retry: RetryConfig,
+    /// Explicit opt-in if preflight detects generated primary keys on both sides.
+    #[serde(default)]
+    pub acknowledge_shared_pk_collision_risk: bool,
+}
+
+/// Default conflict policy, shared by both directions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConflictConfig {
+    pub detect_type: ConflictDetectType,
+    pub resolve_type: ConflictResolveType,
+    pub preferred_node: Option<String>,
+    pub max_clock_skew_ms: Option<u64>,
+}
+
+/// Override individual fields of the global conflict policy for a mapped table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableConflictConfig {
+    pub detect_type: Option<ConflictDetectType>,
+    pub resolve_type: Option<ConflictResolveType>,
+    pub preferred_node: Option<String>,
+    pub max_clock_skew_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LargeColumns {
+    #[default]
+    Inline,
+    ExternalDigest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PayloadConfig {
+    pub large_columns: LargeColumns,
+    pub max_inline_row_bytes: usize,
+    pub external_read_chunk_bytes: usize,
+}
+
+impl Default for PayloadConfig {
+    fn default() -> Self {
+        Self {
+            large_columns: LargeColumns::Inline,
+            max_inline_row_bytes: 65_536,
+            external_read_chunk_bytes: 65_536,
+        }
+    }
+}
+
+impl PayloadConfig {
+    /// Check connector-measured packet limits and mapping-specific worst-case sizes.
+    pub fn check_mysql_packet_budget(
+        &self,
+        limits: MysqlPacketLimits,
+        budget: MysqlPayloadBudget,
+    ) -> SyncResult<()> {
+        if budget.encoded_row_bytes > self.max_inline_row_bytes as u64 {
+            return Err(SyncError::PayloadLimitExceeded(
+                "encoded row exceeds payload.max_inline_row_bytes".into(),
+            ));
+        }
+        let external_read =
+            match (self.large_columns, budget.external_read_packet_bytes) {
+                (LargeColumns::Inline, None) => 0,
+                (LargeColumns::ExternalDigest, Some(bytes))
+                    if bytes >= self.external_read_chunk_bytes as u64 =>
+                {
+                    bytes
+                }
+                _ => return Err(SyncError::ConfigurationError(
+                    "preflight must measure the configured large-column read mode and chunk budget"
+                        .into(),
+                )),
+            };
+        for (description, bytes, limit) in [
+            (
+                "trigger intermediate value",
+                budget.trigger_intermediate_bytes,
+                limits.source_max_allowed_packet,
+            ),
+            (
+                "outbox packet",
+                budget.outbox_packet_bytes,
+                limits.source_max_allowed_packet,
+            ),
+            (
+                "external read packet",
+                external_read,
+                limits.source_max_allowed_packet,
+            ),
+            (
+                "target write packet",
+                budget.target_write_packet_bytes,
+                limits.target_max_allowed_packet,
+            ),
+        ] {
+            if limit == 0 || bytes > limit {
+                return Err(SyncError::PayloadLimitExceeded(format!(
+                    "MySQL {description} requires {bytes} bytes, reported max_allowed_packet is {limit}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Exponential backoff and jitter settings for transient error retries.
@@ -319,6 +504,10 @@ pub struct BootstrapConfig {
     /// Whether full initial snapshot bootstrap is enabled before incremental sync.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub strategy: BootstrapStrategy,
+    pub authoritative_node: Option<String>,
+    pub reconcile_policy: Option<ReconcilePolicy>,
     /// Number of rows read and written per snapshot keyset page.
     #[serde(default = "default_snapshot_batch_size")]
     pub snapshot_batch_size: usize,
@@ -343,6 +532,9 @@ impl Default for BootstrapConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            strategy: BootstrapStrategy::default(),
+            authoritative_node: None,
+            reconcile_policy: None,
             snapshot_batch_size: default_snapshot_batch_size(),
             rate_limit_rows_per_second: default_rate_limit_rows_per_second(),
             reset_on_failure: false,
@@ -350,6 +542,22 @@ impl Default for BootstrapConfig {
             verify_after_snapshot: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapStrategy {
+    #[default]
+    EmptyTarget,
+    ReconcileFromAuthoritative,
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcilePolicy {
+    AuthoritativeWins,
+    AuditOnlyOnPgDiff,
 }
 
 /// Global resource protection limits and default timeouts (`SPEC.md` §9.5).
@@ -766,6 +974,9 @@ pub struct TableConfig {
     /// Optional table-scoped override of global [`TypePolicyConfig`].
     #[serde(default)]
     pub type_policy: Option<TypePolicyConfig>,
+    /// Optional per-field overrides of the shared conflict policy.
+    #[serde(default)]
+    pub conflict: TableConflictConfig,
 }
 
 impl TableConfig {
@@ -1052,6 +1263,266 @@ is_active = "boolean"
         load_from_str(SPEC_MINIMAL_TOML).expect("SPEC §13 minimal TOML must be valid")
     }
 
+    fn bidirectional_toml() -> String {
+        SPEC_MINIMAL_TOML.replace("mode = \"one_way\"", "mode = \"bidirectional\"")
+    }
+
+    #[test]
+    fn config_bidirectional_defaults_follow_renamed_mysql_node() {
+        let input = bidirectional_toml().replace("mysql_source", "legacy_mysql");
+        let cfg = load_from_str(&input).unwrap();
+        assert_eq!(cfg.pipeline.mode, SyncMode::Bidirectional);
+        assert!(!cfg.pipeline.acknowledge_shared_pk_collision_risk);
+        assert_eq!(cfg.authoritative_node_id(), "legacy_mysql");
+        assert_eq!(cfg.bootstrap_strategy(), BootstrapStrategy::EmptyTarget);
+        assert_eq!(cfg.payload, PayloadConfig::default());
+        assert_eq!(cfg.conflict.detect_type, ConflictDetectType::UseChangedData);
+        assert_eq!(cfg.conflict.resolve_type, ConflictResolveType::NodePriority);
+        let policy = cfg.effective_conflict_policy(Some(&cfg.tables["users"]));
+        assert_eq!(policy.detect_type, ConflictDetectType::UseChangedData);
+        assert_eq!(policy.resolve_type, ConflictResolveType::NodePriority);
+        assert_eq!(policy.node_priority.preferred_node, "legacy_mysql");
+    }
+
+    #[test]
+    fn config_accepts_conflict_strategies_and_merges_table_fields() {
+        for (name, expected) in [
+            ("use_changed_data", ConflictDetectType::UseChangedData),
+            ("use_pk_data", ConflictDetectType::UsePkData),
+            ("use_old_data", ConflictDetectType::UseOldData),
+            ("use_timestamp", ConflictDetectType::UseTimestamp),
+            ("use_version", ConflictDetectType::UseVersion),
+        ] {
+            let input = format!(
+                "{}\n[conflict]\ndetect_type = '{name}'\nresolve_type = 'newer_wins'\nmax_clock_skew_ms = 100\npreferred_node = 'pg_target'\n[tables.users.conflict]\nresolve_type = 'manual'\n",
+                bidirectional_toml()
+            );
+            let cfg = load_from_str(&input).unwrap();
+            let global = cfg.effective_conflict_policy(None);
+            let table = cfg.effective_conflict_policy(Some(&cfg.tables["users"]));
+            assert_eq!(global.resolve_type, ConflictResolveType::NewerWins);
+            assert_eq!(table.resolve_type, ConflictResolveType::Manual);
+            assert_eq!(table.detect_type, expected);
+            assert_eq!(table.node_priority, global.node_priority);
+            assert_eq!(table.node_priority.preferred_node, "pg_target");
+            assert_eq!(table.max_clock_skew_ms, Some(100));
+        }
+
+        let input = format!(
+            "{}\n[conflict]\nresolve_type = 'manual'\n[tables.users.conflict]\ndetect_type = 'use_timestamp'\npreferred_node = 'pg_target'\nmax_clock_skew_ms = 5\n",
+            bidirectional_toml()
+        );
+        let cfg = load_from_str(&input).unwrap();
+        let global = cfg.effective_conflict_policy(None);
+        let table = cfg.effective_conflict_policy(Some(&cfg.tables["users"]));
+        assert_eq!(global.node_priority.preferred_node, "mysql_source");
+        assert_eq!(table.node_priority.preferred_node, "pg_target");
+        assert_eq!(table.detect_type, ConflictDetectType::UseTimestamp);
+        assert_eq!(table.max_clock_skew_ms, Some(5));
+        assert_eq!(table.resolve_type, global.resolve_type);
+    }
+
+    #[test]
+    fn config_rejects_nonconvergent_policies_at_every_scope_and_redacts_parse_errors() {
+        for mode in ["FALLBACK", "IGNORE", "fallback", "ignore"] {
+            for section in [
+                format!("[conflict]\nresolve_type = '{mode}'\n"),
+                format!("[tables.users.conflict]\nresolve_type = '{mode}'\n"),
+                format!(
+                    "[conflict]\nresolve_type = '{mode}'\n[tables.users.conflict]\nresolve_type = '{mode}'\n"
+                ),
+                format!(
+                    "[conflict.mysql_source]\nresolve_type = '{mode}'\n[conflict.pg_target]\nresolve_type = '{mode}'\n"
+                ),
+            ] {
+                let input = format!("{}\n{section}", bidirectional_toml())
+                    .replace("CHANGE_ME", "secret-in-toml");
+                let error = load_from_str(&input).unwrap_err();
+                assert!(matches!(error, ConfigError::TomlParse { .. }));
+                assert!(!format!("{error:?} {error}").contains("secret-in-toml"));
+            }
+        }
+        for section in [
+            "[conflict]\ndetect_type = 'unknown'",
+            "[tables.users.conflict]\nresolve_type = 'unknown'",
+            "[payload]\nlarge_columns = 'truncated'",
+        ] {
+            assert!(matches!(
+                load_from_str(&format!("{}\n{section}", bidirectional_toml())),
+                Err(ConfigError::TomlParse { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn config_rejects_invalid_bidirectional_topology_and_policy_references() {
+        let mut cfg = load_from_str(&bidirectional_toml()).unwrap();
+        cfg.nodes
+            .insert("extra".into(), cfg.nodes["pg_target"].clone());
+        cfg.conflict.preferred_node = Some("extra".into());
+        cfg.bootstrap.authoritative_node = Some("unknown".into());
+        cfg.conflict.detect_type = ConflictDetectType::UseTimestamp;
+        cfg.tables["users"].conflict.preferred_node = Some("unknown".into());
+        let error = cfg.validate().unwrap_err();
+        assert!(
+            error
+                .errors()
+                .contains(&ValidationError::BidirectionalNodeCount { found: 3 })
+        );
+        for expected in [
+            "conflict.preferred_node",
+            "tables.users.conflict.preferred_node",
+            "bootstrap.authoritative_node",
+        ] {
+            assert!(error.errors().iter().any(|error| matches!(
+                error, ValidationError::InvalidPolicyNode { field, .. } if field == expected
+            )));
+        }
+        assert!(error.errors().iter().any(|error| matches!(
+            error, ValidationError::InvalidOption { field, .. } if field == "conflict.max_clock_skew_ms"
+        )));
+    }
+
+    #[test]
+    fn config_validates_bootstrap_strategies_and_preserves_legacy_disable_switch() {
+        let input = bidirectional_toml();
+        for (strategy, expected) in [
+            ("skip", BootstrapStrategy::Skip),
+            ("empty_target", BootstrapStrategy::EmptyTarget),
+        ] {
+            let config = load_from_str(&input.replace(
+                "[bootstrap]",
+                &format!("[bootstrap]\nstrategy = '{strategy}'"),
+            ))
+            .unwrap();
+            assert_eq!(config.bootstrap_strategy(), expected);
+        }
+        for (policy, expected) in [
+            ("authoritative_wins", ReconcilePolicy::AuthoritativeWins),
+            ("audit_only_on_pg_diff", ReconcilePolicy::AuditOnlyOnPgDiff),
+        ] {
+            let config = load_from_str(&input.replace(
+                "[bootstrap]",
+                &format!("[bootstrap]\nstrategy = 'reconcile_from_authoritative'\nauthoritative_node = 'pg_target'\nreconcile_policy = '{policy}'"),
+            )).unwrap();
+            assert_eq!(
+                config.bootstrap_strategy(),
+                BootstrapStrategy::ReconcileFromAuthoritative
+            );
+            assert_eq!(config.authoritative_node_id(), "pg_target");
+            assert_eq!(config.bootstrap.reconcile_policy, Some(expected));
+        }
+        for invalid in [
+            "strategy = 'reconcile_from_authoritative'",
+            "strategy = 'reconcile_from_authoritative'\nauthoritative_node = 'mysql_source'",
+            "strategy = 'skip'\nreconcile_policy = 'authoritative_wins'",
+            "strategy = 'reset_target'",
+            "strategy = 'reconcile_from_authoritative'\nauthoritative_node = 'mysql_source'\nreconcile_policy = 'truncate'",
+        ] {
+            assert!(
+                load_from_str(&input.replace("[bootstrap]", &format!("[bootstrap]\n{invalid}")))
+                    .is_err()
+            );
+        }
+        let mut legacy = load_minimal_config();
+        legacy.bootstrap.enabled = false;
+        legacy.validate().unwrap();
+        assert_eq!(legacy.bootstrap_strategy(), BootstrapStrategy::Skip);
+
+        let mut skip = load_from_str(&input).unwrap();
+        skip.bootstrap.strategy = BootstrapStrategy::Skip;
+        skip.bootstrap.reset_on_failure = true;
+        assert!(skip.validate().unwrap_err().errors().iter().any(|error| matches!(
+            error, ValidationError::InvalidOption { field, .. } if field == "bootstrap.reset_on_failure"
+        )));
+    }
+
+    #[test]
+    fn config_validates_payload_budgets_and_shared_generated_keys() {
+        let input = bidirectional_toml().replace(
+            "mode = \"bidirectional\"",
+            "mode = \"bidirectional\"\nacknowledge_shared_pk_collision_risk = true",
+        );
+        let input = format!(
+            "{input}\n[payload]\nlarge_columns = 'external_digest'\nmax_inline_row_bytes = 200\nexternal_read_chunk_bytes = 128\n"
+        );
+        let mut cfg = load_from_str(&input).unwrap();
+        assert_eq!(cfg.payload.large_columns, LargeColumns::ExternalDigest);
+        assert_eq!(cfg.payload.max_inline_row_bytes, 200);
+        assert_eq!(cfg.payload.external_read_chunk_bytes, 128);
+        for (field, value) in [
+            ("max_inline_row_bytes", 200),
+            ("external_read_chunk_bytes", 128),
+        ] {
+            for invalid in ["0", "4294967296"] {
+                let invalid = input.replace(
+                    &format!("{field} = {value}"),
+                    &format!("{field} = {invalid}"),
+                );
+                assert!(matches!(
+                    load_from_str(&invalid),
+                    Err(ConfigError::Validation(_))
+                ));
+            }
+        }
+        let generated = PrimaryKeyGeneration {
+            generated_columns: vec!["id".into()],
+        };
+        let supplied = PrimaryKeyGeneration {
+            generated_columns: vec![],
+        };
+        cfg.check_shared_pk_collision_risk("users", &generated, &generated)
+            .unwrap();
+        cfg.pipeline.acknowledge_shared_pk_collision_risk = false;
+        cfg.check_shared_pk_collision_risk("users", &generated, &supplied)
+            .unwrap();
+        assert!(matches!(
+            cfg.check_shared_pk_collision_risk("users", &generated, &generated),
+            Err(SyncError::ConfigurationError(_))
+        ));
+        let limits = MysqlPacketLimits {
+            source_max_allowed_packet: 256,
+            target_max_allowed_packet: 512,
+        };
+        let budget = MysqlPayloadBudget {
+            encoded_row_bytes: 200,
+            trigger_intermediate_bytes: 256,
+            outbox_packet_bytes: 250,
+            external_read_packet_bytes: Some(140),
+            target_write_packet_bytes: 512,
+        };
+        cfg.payload
+            .check_mysql_packet_budget(limits, budget)
+            .unwrap();
+        for exceeded in [
+            MysqlPayloadBudget {
+                encoded_row_bytes: 201,
+                ..budget
+            },
+            MysqlPayloadBudget {
+                trigger_intermediate_bytes: 257,
+                ..budget
+            },
+            MysqlPayloadBudget {
+                outbox_packet_bytes: 257,
+                ..budget
+            },
+            MysqlPayloadBudget {
+                external_read_packet_bytes: Some(257),
+                ..budget
+            },
+            MysqlPayloadBudget {
+                target_write_packet_bytes: 513,
+                ..budget
+            },
+        ] {
+            assert!(matches!(
+                cfg.payload.check_mysql_packet_budget(limits, exceeded),
+                Err(SyncError::PayloadLimitExceeded(_))
+            ));
+        }
+    }
+
     #[test]
     fn config_loads_spec_section_13_minimal_toml() {
         let cfg = load_minimal_config();
@@ -1304,10 +1775,10 @@ primary_key = ["id"]
 
     #[test]
     fn config_rejects_unsupported_v1_sync_modes_and_directions() {
-        for mode in ["bidirectional", "multi_master", "active_active"] {
+        for mode in ["multi_master", "active_active"] {
             let bad_toml =
                 SPEC_MINIMAL_TOML.replace("mode = \"one_way\"", &format!("mode = \"{mode}\""));
-            let err = load_from_str(&bad_toml).expect_err("non-one_way mode must fail");
+            let err = load_from_str(&bad_toml).expect_err("unsupported mode must fail");
             match err {
                 ConfigError::Validation(val_errs) => {
                     assert!(
@@ -1505,6 +1976,7 @@ primary_key = ["id"]
             deferrable_fk: false,
             require_explicit_columns: false,
             type_policy: None,
+            conflict: TableConflictConfig::default(),
         };
         cycle_cfg
             .tables

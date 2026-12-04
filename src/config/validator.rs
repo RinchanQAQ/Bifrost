@@ -9,8 +9,9 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::config::{
-    ColumnMappingConfig, DbDriver, DecimalOverflowPolicy, NodeConfig, SUPPORTED_CONFIG_VERSION,
-    SyncConfig, SyncMode, TableConfig, TlsMode, TypePolicyConfig, ZeroDatePolicy,
+    BootstrapStrategy, ColumnMappingConfig, ConflictDetectType, ConflictResolveType, DbDriver,
+    DecimalOverflowPolicy, NodeConfig, SUPPORTED_CONFIG_VERSION, SyncConfig, SyncMode, TableConfig,
+    TlsMode, TypePolicyConfig, ZeroDatePolicy,
 };
 
 /// Upper bound for identifier length matching MySQL 5.5 / PostgreSQL limits.
@@ -48,6 +49,15 @@ pub enum ValidationError {
 
     #[error("sync mode '{mode}' is not supported in V1 ({reason})")]
     UnsupportedSyncMode { mode: String, reason: &'static str },
+
+    #[error("a bidirectional V1 pipeline requires exactly two nodes, found {found}")]
+    BidirectionalNodeCount { found: usize },
+
+    #[error("{field} must name a configured pipeline endpoint, got '{node}'")]
+    InvalidPolicyNode { field: String, node: String },
+
+    #[error("invalid configuration for '{field}': {reason}")]
+    InvalidOption { field: String, reason: &'static str },
 
     #[error("node '{node}' uses unsupported driver '{driver}'")]
     UnsupportedDriver { node: String, driver: String },
@@ -245,6 +255,8 @@ pub fn validate_config(config: &SyncConfig) -> Result<(), ValidationErrors> {
     validate_nodes(config, &mut errors);
     validate_pipeline(config, &mut errors);
     validate_bootstrap(config, &mut errors);
+    validate_conflict(config, &mut errors);
+    validate_payload(config, &mut errors);
     validate_resources(config, &mut errors);
     validate_type_policy("type_policy", &config.type_policy, &mut errors);
     validate_tables(config, &mut errors);
@@ -473,19 +485,21 @@ fn validate_pipeline(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
     validate_pipeline_id(&pipeline.id, errors);
 
     match &pipeline.mode {
-        SyncMode::OneWay => {}
-        SyncMode::Bidirectional => errors.push(ValidationError::UnsupportedSyncMode {
-            mode: pipeline.mode.to_string(),
-            reason: "bidirectional replication is deferred to V2; V1 only supports 'one_way'",
-        }),
+        SyncMode::OneWay | SyncMode::Bidirectional => {}
         SyncMode::MultiMaster => errors.push(ValidationError::UnsupportedSyncMode {
             mode: pipeline.mode.to_string(),
-            reason: "multi_master replication is deferred to V2; V1 only supports 'one_way'",
+            reason: "multi_master replication is deferred to V2",
         }),
         SyncMode::Unsupported(other) => errors.push(ValidationError::UnsupportedSyncMode {
             mode: other.clone(),
-            reason: "V1 only supports 'one_way'",
+            reason: "V1 supports 'one_way' and 'bidirectional'",
         }),
+    }
+
+    if pipeline.mode == SyncMode::Bidirectional && config.nodes.len() != 2 {
+        errors.push(ValidationError::BidirectionalNodeCount {
+            found: config.nodes.len(),
+        });
     }
 
     let source_node = config.nodes.get(&pipeline.source);
@@ -590,6 +604,52 @@ fn validate_pipeline(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
 
 fn validate_bootstrap(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
     let bootstrap = &config.bootstrap;
+    validate_policy_node(
+        config,
+        "bootstrap.authoritative_node",
+        bootstrap.authoritative_node.as_deref(),
+        errors,
+    );
+    let reconcile = bootstrap.strategy == BootstrapStrategy::ReconcileFromAuthoritative;
+    if reconcile && bootstrap.authoritative_node.is_none() {
+        errors.push(ValidationError::InvalidOption {
+            field: "bootstrap.authoritative_node".into(),
+            reason: "required for 'reconcile_from_authoritative'",
+        });
+    }
+    if bootstrap.reset_on_failure && bootstrap.strategy != BootstrapStrategy::EmptyTarget {
+        errors.push(ValidationError::InvalidOption {
+            field: "bootstrap.reset_on_failure".into(),
+            reason: "only valid with 'empty_target'",
+        });
+    }
+    if bootstrap.reconcile_policy.is_some() != reconcile {
+        errors.push(ValidationError::InvalidOption {
+            field: "bootstrap.reconcile_policy".into(),
+            reason: if reconcile {
+                "required for 'reconcile_from_authoritative'"
+            } else {
+                "only valid with 'reconcile_from_authoritative'"
+            },
+        });
+    }
+    if config.pipeline.mode == SyncMode::Bidirectional
+        && !bootstrap.enabled
+        && bootstrap.strategy != BootstrapStrategy::Skip
+    {
+        errors.push(ValidationError::InvalidOption {
+            field: "bootstrap.enabled".into(),
+            reason: "use strategy = 'skip' to establish or verify the shared baseline without copying rows",
+        });
+    }
+    if config.pipeline.mode == SyncMode::OneWay
+        && config.authoritative_node_id() != config.pipeline.source
+    {
+        errors.push(ValidationError::InvalidOption {
+            field: "bootstrap.authoritative_node".into(),
+            reason: "a one-way pipeline uses its MySQL source as authority",
+        });
+    }
     if bootstrap.snapshot_batch_size == 0 {
         errors.push(ValidationError::InvalidNumericValue {
             field: "bootstrap.snapshot_batch_size".to_owned(),
@@ -607,6 +667,73 @@ fn validate_bootstrap(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
             field: "bootstrap.max_snapshot_duration_secs".to_owned(),
             reason: "must be > 0".to_owned(),
         });
+    }
+}
+
+fn validate_policy_node(
+    config: &SyncConfig,
+    field: &str,
+    node: Option<&str>,
+    errors: &mut Vec<ValidationError>,
+) {
+    if let Some(node) = node
+        && ((node != config.pipeline.source && node != config.pipeline.target)
+            || !config.nodes.contains_key(node))
+    {
+        errors.push(ValidationError::InvalidPolicyNode {
+            field: field.into(),
+            node: node.into(),
+        });
+    }
+}
+
+fn validate_conflict(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
+    let policies = std::iter::once(("conflict".into(), None)).chain(
+        config
+            .tables
+            .iter()
+            .map(|(name, table)| (format!("tables.{name}.conflict"), Some(table))),
+    );
+    for (prefix, table) in policies {
+        let preferred_node = table.map_or(config.conflict.preferred_node.as_deref(), |table| {
+            table.conflict.preferred_node.as_deref()
+        });
+        validate_policy_node(
+            config,
+            &format!("{prefix}.preferred_node"),
+            preferred_node,
+            errors,
+        );
+        let policy = config.effective_conflict_policy(table);
+        if (policy.detect_type == ConflictDetectType::UseTimestamp
+            || policy.resolve_type == ConflictResolveType::NewerWins)
+            && policy.max_clock_skew_ms.is_none()
+        {
+            errors.push(ValidationError::InvalidOption {
+                field: format!("{prefix}.max_clock_skew_ms"),
+                reason: "required for 'use_timestamp' or 'newer_wins'",
+            });
+        }
+    }
+}
+
+fn validate_payload(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
+    for (field, size) in [
+        (
+            "payload.max_inline_row_bytes",
+            config.payload.max_inline_row_bytes,
+        ),
+        (
+            "payload.external_read_chunk_bytes",
+            config.payload.external_read_chunk_bytes,
+        ),
+    ] {
+        if size == 0 || u32::try_from(size).is_err() {
+            errors.push(ValidationError::InvalidNumericValue {
+                field: field.into(),
+                reason: "must be within 1..=4294967295 bytes".into(),
+            });
+        }
     }
 }
 

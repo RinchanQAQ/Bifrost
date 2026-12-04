@@ -38,7 +38,8 @@ pub enum ConfigError {
 }
 
 /// Parses TOML text directly into [`SyncConfig`] without running env resolution
-/// or semantic validation.
+/// or semantic validation. Unknown enum values, including unsupported conflict
+/// policies at either scope, are rejected without retaining the TOML input.
 pub fn parse_from_str(input: &str) -> Result<SyncConfig, ConfigError> {
     // A TOML deserialization error may retain the entire input, including passwords.
     toml::from_str(input).map_err(|error: toml::de::Error| ConfigError::TomlParse {

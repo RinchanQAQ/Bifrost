@@ -1,4 +1,4 @@
-# Bifrost V1 Configuration Example (MySQL 5.5 -> PostgreSQL 18.7)
+# Bifrost V1 Configuration Example (MySQL 5.5 and PostgreSQL 18.7)
 #
 # Compatible with SPEC.md §13 and covers:
 # - One-way pipeline scheduling, single-consumer lease, and exponential retry
@@ -16,6 +16,7 @@ version = 1
 
 [pipeline]
 id = "mysql-to-pg"
+# Set mode = "bidirectional" to configure both directions on the same mapping.
 mode = "one_way"
 source = "mysql_source"
 target = "pg_target"
@@ -26,6 +27,9 @@ retention_days = 7
 # Local heartbeat failure budget. MySQL GET_LOCK remains connection-scoped.
 lease_ttl_secs = 30
 purge_batch_size = 1000
+# Set true if preflight detects generated primary keys on both endpoints and
+# the operator has accepted responsibility for allocating collision-free keys.
+acknowledge_shared_pk_collision_risk = false
 
 [pipeline.retry]
 initial_delay_ms = 1000
@@ -35,11 +39,27 @@ jitter_ratio = 0.1
 
 [bootstrap]
 enabled = true
+strategy = "empty_target" # empty_target | reconcile_from_authoritative | skip
+# Required with reconcile_from_authoritative. Empty-target defaults to MySQL.
+# authoritative_node = "mysql_source"
+# reconcile_policy = "audit_only_on_pg_diff" # authoritative_wins | audit_only_on_pg_diff
 snapshot_batch_size = 500
 rate_limit_rows_per_second = 5000
 reset_on_failure = false
 max_snapshot_duration_secs = 3600
 verify_after_snapshot = true
+
+[conflict]
+detect_type = "use_changed_data" # use_pk_data | use_old_data | use_timestamp | use_version
+resolve_type = "node_priority" # newer_wins | manual
+preferred_node = "mysql_source"
+# Required for use_timestamp or newer_wins. Preflight verifies the node clocks.
+# max_clock_skew_ms = 100
+
+[payload]
+large_columns = "inline" # inline | external_digest
+max_inline_row_bytes = 65536
+external_read_chunk_bytes = 65536
 
 [resources]
 max_outbox_backlog = 100000
@@ -126,6 +146,10 @@ target = "users"
 primary_key = ["id"]
 conflict_key = ["id"]
 ignore_columns = ["legacy_temp_flag"]
+
+# Optional per-field conflict override, shared by both directions.
+# [tables.users.conflict]
+# resolve_type = "manual"
 
 [tables.users.columns]
 # SPEC.md §13 shorthand form: source column name -> target PostgreSQL type
