@@ -5,3 +5,8 @@
 *.log
 /SPEC.md
 /PLAN.md
+/POC_REPORT.md
+/consistency_analysis.md
+/mysql55_compatibility.md
+/risk_register.md
+/POC_BIDIRECTIONAL_REPORT.md
