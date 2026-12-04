@@ -7,15 +7,20 @@ use mysql_async::prelude::{FromRow, Queryable};
 use mysql_async::{Conn, Row};
 use sha2::{Digest, Sha256};
 
+use crate::config::SyncConfig;
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::{
-    ColumnSchema, ForeignKeySchema, ReferentialAction, SchemaFingerprint, TableSchema, TriggerInfo,
-    TriggerTiming, UniqueConstraint,
+    ColumnSchema, ForeignKeySchema, MysqlPacketLimits, MysqlPayloadBudget, PrimaryKeyGeneration,
+    ReferentialAction, SchemaFingerprint, TableSchema, TriggerInfo, TriggerTiming,
+    UniqueConstraint,
 };
 use crate::core::models::{MAX_PK_COMPONENTS, OpType};
 use crate::core::traits::SchemaInspector;
 
 use super::{MySql55Connector, run};
+
+/// Conservative room for the one-column prepared result's header and field framing.
+pub(crate) const EXTERNAL_PACKET_OVERHEAD: u64 = 64;
 
 #[derive(Clone)]
 pub struct MySql55MetadataInspector {
@@ -101,6 +106,33 @@ impl MySql55MetadataInspector {
         }
         Ok(schema_definition)
     }
+
+    /// The peer supplies generated-key evidence from its own schema inspector, including
+    /// PostgreSQL identity/sequence defaults. Packet budget sizes include protocol overhead.
+    pub async fn check_bidirectional_preflight(
+        &self,
+        config: &SyncConfig,
+        table: &TableSchema,
+        peer_key: &PrimaryKeyGeneration,
+        budget: MysqlPayloadBudget,
+    ) -> SyncResult<()> {
+        if self
+            .preflight_table(&table.schema_name, &table.table_name)
+            .await?
+            != *table
+        {
+            return Err(SyncError::SchemaMismatch(
+                "MySQL mapping changed after inspection".into(),
+            ));
+        }
+        let mysql_key = self
+            .inspect_primary_key_generation(&table.schema_name, &table.table_name)
+            .await?;
+        config.check_shared_pk_collision_risk(&table.table_name, &mysql_key, peer_key)?;
+        config
+            .payload
+            .check_mysql_packet_budget(self.inspect_mysql_packet_limits().await?, budget)
+    }
 }
 
 #[async_trait]
@@ -159,6 +191,64 @@ impl SchemaInspector for MySql55MetadataInspector {
         .await?
         .fingerprint(schema_name, table_name)
     }
+
+    async fn inspect_primary_key_generation(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> SyncResult<PrimaryKeyGeneration> {
+        let mut conn = self.connector.get_conn().await?;
+        let raw = RawTable::read(&mut conn, self.connector.query_timeout(), schema, table).await?;
+        let definition = raw.to_schema(schema, table)?;
+        let generated_columns = raw
+            .columns
+            .iter()
+            .filter(|column| {
+                definition.primary_key.contains(&column.0)
+                    && column
+                        .10
+                        .split_ascii_whitespace()
+                        .any(|part| part.eq_ignore_ascii_case("auto_increment"))
+            })
+            .map(|column| column.0.clone())
+            .collect();
+        Ok(PrimaryKeyGeneration { generated_columns })
+    }
+
+    async fn inspect_mysql_packet_limits(&self) -> SyncResult<MysqlPacketLimits> {
+        let mut source = self.connector.get_conn().await?;
+        let (source_session, new_session): (u64, u64) = run(
+            self.connector.query_timeout(),
+            "read MySQL capture packet limits",
+            source.query_first("SELECT @@SESSION.max_allowed_packet, @@GLOBAL.max_allowed_packet"),
+        )
+        .await?
+        .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL capture packet limits".into()))?;
+        drop(source);
+        // Open a fresh connection so a pool's older per-session value cannot hide a lower
+        // server limit for new target and business sessions.
+        let target = self.connector.direct_server_info().await?;
+        Ok(MysqlPacketLimits {
+            source_max_allowed_packet: source_session.min(new_session),
+            target_max_allowed_packet: target.max_allowed_packet,
+        })
+    }
+}
+
+pub(crate) async fn verify_capture_layout(conn: &mut Conn, table: &TableSchema) -> SyncResult<()> {
+    let raw = RawTable::read(
+        conn,
+        Duration::from_secs(10),
+        &table.schema_name,
+        &table.table_name,
+    )
+    .await?;
+    if raw.to_schema(&table.schema_name, &table.table_name)? != *table {
+        return Err(SyncError::SchemaMismatch(
+            "live MySQL row capture layout has changed".into(),
+        ));
+    }
+    Ok(())
 }
 
 type ColumnRow = (

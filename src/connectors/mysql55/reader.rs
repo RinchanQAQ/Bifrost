@@ -11,22 +11,30 @@
 //!   and `INFORMATION_SCHEMA.TABLES.AUTO_INCREMENT`.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
 use indexmap::IndexMap;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Params, Pool, Row, Value};
+use mysql_async::{Conn, IsolationLevel, Params, Pool, Row, TxOpts, Value};
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 
 use crate::config::TableConfig;
+use crate::core::conflict::KeyVersionEvidence;
 use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind};
 use crate::core::metadata::{ColumnSchema, TableSchema};
 use crate::core::models::{
-    AffectedKey, ChangeRow, EventChangeMapping, MAX_PK_COMPONENTS, OpType, OutboxEvent,
-    OutboxWatermark, PkComponent, PkPayload, SourceGeneration, SyncValue,
+    AffectedKey, ChangeRow, EventCausality, EventChangeMapping, EventScope, MAX_PK_COMPONENTS,
+    OpType, OutboxEvent, OutboxWatermark, PkComponent, PkPayload, RowPayload, RowVersion,
+    SourceGeneration, SyncValue,
 };
+use crate::core::row_payload::{ExternalColumnRead, RowColumnValue};
 
 use super::MySql55Connector;
+use super::dialect::{
+    CAPTURE_VERSIONS_TABLE, MySql55RowLayout, canonical_row_bytes, is_external_column,
+};
 
 /// Default MySQL 5.5 Outbox table name (`SPEC.md` Section 7.1).
 pub const DEFAULT_OUTBOX_TABLE: &str = "sync_outbox";
@@ -57,6 +65,8 @@ pub struct MySql55ReaderConfig {
     pub outbox_meta_table: String,
     /// Inspected source table schemas keyed by source table name.
     pub table_schemas: HashMap<String, TableSchema>,
+    /// Capture layouts for a bidirectional source. Empty retains the legacy wire format.
+    pub row_layouts: HashMap<String, MySql55RowLayout>,
     /// Columns explicitly configured to map `TINYINT(1)` / integer flags to `SyncValue::Bool`
     /// (`SPEC.md` Section 10), keyed by source table name -> set of source column names.
     pub bool_columns: HashMap<String, HashSet<String>>,
@@ -74,6 +84,7 @@ impl MySql55ReaderConfig {
             outbox_table: DEFAULT_OUTBOX_TABLE.to_owned(),
             outbox_meta_table: DEFAULT_OUTBOX_META_TABLE.to_owned(),
             table_schemas: HashMap::new(),
+            row_layouts: HashMap::new(),
             bool_columns: HashMap::new(),
             session_offset: FixedOffset::east_opt(0).expect("UTC offset +00:00 is always valid"),
         }
@@ -82,6 +93,13 @@ impl MySql55ReaderConfig {
     /// Registers a single source [`TableSchema`].
     pub fn with_table_schema(mut self, schema: TableSchema) -> Self {
         self.table_schemas.insert(schema.table_name.clone(), schema);
+        self
+    }
+
+    pub fn with_row_layout(mut self, layout: MySql55RowLayout) -> Self {
+        let key = layout.table.table_name.clone();
+        self.table_schemas.insert(key.clone(), layout.table.clone());
+        self.row_layouts.insert(key, layout);
         self
     }
 
@@ -180,6 +198,7 @@ pub struct MySql55Reader {
     outbox_table: String,
     outbox_meta_table: String,
     table_schemas: HashMap<String, TableSchema>,
+    row_layouts: HashMap<String, MySql55RowLayout>,
     bool_columns: HashMap<String, HashSet<String>>,
     session_offset: FixedOffset,
 }
@@ -235,6 +254,17 @@ impl MySql55Reader {
             }
             validate_table_schema(schema, &config.schema_name)?;
         }
+        if !config.row_layouts.is_empty()
+            && (config.row_layouts.len() != config.table_schemas.len()
+                || config
+                    .row_layouts
+                    .iter()
+                    .any(|(name, layout)| config.table_schemas.get(name) != Some(&layout.table))
+                || config.outbox_table != DEFAULT_OUTBOX_TABLE
+                || config.outbox_meta_table != DEFAULT_OUTBOX_META_TABLE)
+        {
+            return Err(SyncError::ConfigurationError("bidirectional reader requires a capture layout for each mapped table and the standard Outbox tables".into()));
+        }
 
         Ok(Self {
             connection,
@@ -243,6 +273,7 @@ impl MySql55Reader {
             outbox_table: config.outbox_table,
             outbox_meta_table: config.outbox_meta_table,
             table_schemas: config.table_schemas,
+            row_layouts: config.row_layouts,
             bool_columns: config.bool_columns,
             session_offset: config.session_offset,
         })
@@ -285,6 +316,11 @@ impl MySql55Reader {
     /// Strictly scans `status = 0 AND next_attempt_at <= NOW() ORDER BY next_attempt_at, id LIMIT ?`
     /// without any `id > last_id` or `MAX(id)` checkpoint skipping.
     pub async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>> {
+        if self.is_bidirectional() {
+            return Err(SyncError::UnsupportedOperation(
+                "bidirectional readers require scoped polling".into(),
+            ));
+        }
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -308,6 +344,290 @@ impl MySql55Reader {
         Ok(events)
     }
 
+    pub(crate) fn is_bidirectional(&self) -> bool {
+        !self.row_layouts.is_empty()
+    }
+
+    /// Read the Outbox and its active generation together. The source version evidence
+    /// is local to MySQL; cross-node apply also needs the peer's durable baseline.
+    pub async fn poll_bidirectional(
+        &self,
+        scope: &EventScope,
+        limit: usize,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        let max_row = self
+            .row_layouts
+            .values()
+            .map(|layout| layout.payload.max_inline_row_bytes)
+            .max()
+            .ok_or_else(|| {
+                SyncError::UnsupportedOperation("reader has no bidirectional layouts".into())
+            })?;
+        if scope.source_generation != self.source_generation || scope.source_node_id.is_empty() {
+            return Err(SyncError::LeaseLost(
+                "poll scope differs from the active MySQL source".into(),
+            ));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let outbox = quote_qualified_table(&self.schema_name, &self.outbox_table)?;
+        let sql = format!(
+            "SELECT `id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, \
+             `origin_node_id`, `capture_generation`, IF(OCTET_LENGTH(`old_row_payload`) <= ?, `old_row_payload`, NULL), \
+             IF(OCTET_LENGTH(`new_row_payload`) <= ?, `new_row_payload`, NULL), \
+             `old_base_version`, `new_base_version`, \
+             COALESCE(OCTET_LENGTH(`old_row_payload`) > ?, 0) OR COALESCE(OCTET_LENGTH(`new_row_payload`) > ?, 0) \
+             FROM {outbox} WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= UTC_TIMESTAMP() \
+             ORDER BY `next_attempt_at`, `id` LIMIT ?"
+        );
+        let mut conn = self.get_conn().await?;
+        let mut tx = conn
+            .start_transaction(consistent_read())
+            .await
+            .map_err(map_mysql_error)?;
+        self.require_generation(&mut tx).await?;
+        let rows: Vec<Row> = tx
+            .exec(sql, (max_row, max_row, max_row, max_row, limit))
+            .await
+            .map_err(map_mysql_error)?;
+        tx.commit().await.map_err(map_mysql_error)?;
+        rows.into_iter()
+            .map(|row| self.decode_bidirectional_row(row, scope))
+            .collect()
+    }
+
+    fn decode_bidirectional_row(&self, row: Row, scope: &EventScope) -> SyncResult<OutboxEvent> {
+        let [
+            id,
+            table_name,
+            op_type,
+            old_pk_payload,
+            new_pk_payload,
+            created_at,
+            origin,
+            generation,
+            old,
+            new,
+            old_base,
+            new_base,
+            oversized,
+        ]: [Value; 13] = extract_row_values(row, 13)?
+            .try_into()
+            .expect("validated row field count");
+        if parse_required_u64(oversized, "row payload limit flag")? != 0 {
+            return Err(SyncError::PayloadLimitExceeded(
+                "MySQL Outbox row image exceeds the poll budget".into(),
+            ));
+        }
+        if parse_required_u64(generation, "sync_outbox.capture_generation")?
+            != scope.source_generation
+        {
+            return Err(SyncError::LeaseLost(
+                "MySQL Outbox event was captured in a different generation".into(),
+            ));
+        }
+        let mut event = decode_outbox_row(
+            RawOutboxRow {
+                id,
+                table_name,
+                op_type,
+                old_pk_payload,
+                new_pk_payload,
+                created_at,
+            },
+            scope.source_generation,
+            Utc.fix(),
+        )?;
+        let layout = self.row_layouts.get(&event.table_name).ok_or_else(|| {
+            SyncError::SchemaMismatch("missing capture layout for the Outbox table mapping".into())
+        })?;
+        let origin = parse_required_utf8_string(origin, "sync_outbox.origin_node_id")
+            .map_err(|_| SyncError::InvalidEventOrigin("invalid MySQL Outbox origin".into()))?;
+        if origin.trim().is_empty() {
+            return Err(SyncError::InvalidEventOrigin(
+                "empty MySQL Outbox origin".into(),
+            ));
+        }
+        event.origin_node_id = Some(origin);
+        event.old_row_payload = decode_row_image(old, layout)?;
+        event.new_row_payload = decode_row_image(new, layout)?;
+        let old_base = parse_optional_u64(old_base, "old_base_version")?;
+        let new_base = parse_optional_u64(new_base, "new_base_version")?;
+        let evidence =
+            |key: &Option<PkPayload>, image: &Option<RowPayload>, base: Option<u64>| match (
+                key, image, base,
+            ) {
+                (None, None, None) => Ok(None),
+                (Some(key), Some(_), Some(base)) if base < event.event_id => {
+                    Ok(Some(KeyVersionEvidence {
+                        key: key.clone(),
+                        baseline: [(
+                            scope.source_node_id.clone(),
+                            RowVersion {
+                                generation: scope.source_generation,
+                                version: base,
+                            },
+                        )]
+                        .into(),
+                        new_version: event.event_id,
+                    }))
+                }
+                _ => Err(SyncError::PayloadVerificationFailed(
+                    "MySQL Outbox key, image and capture version disagree".into(),
+                )),
+            };
+        let old = evidence(&event.old_pk, &event.old_row_payload, old_base)?;
+        let new = evidence(&event.new_pk, &event.new_row_payload, new_base)?;
+        let mut keys = Vec::new();
+        match (old, new) {
+            (Some(old), Some(new)) if old.key == new.key => {
+                if old != new {
+                    return Err(external_mismatch());
+                }
+                keys.push(old);
+            }
+            (old, new) => keys.extend(old.into_iter().chain(new)),
+        }
+        let changed_columns = match (&event.old_row_payload, &event.new_row_payload) {
+            (Some(old), Some(new)) => old
+                .columns
+                .iter()
+                .zip(&new.columns)
+                .enumerate()
+                .filter(|(_, (old, new))| !same_row_value(&old.value, &new.value))
+                .map(|(ordinal, _)| ordinal as u16)
+                .collect(),
+            _ => (0..layout.columns.len() as u16).collect(),
+        };
+        event.causality = Some(EventCausality {
+            keys,
+            changed_columns,
+        });
+        Ok(event)
+    }
+
+    pub async fn read_external_column(
+        &self,
+        request: &ExternalColumnRead,
+        staging: &mut (dyn Write + Send),
+    ) -> SyncResult<()> {
+        let mut verifier = request.verifier()?;
+        let layout = self
+            .row_layouts
+            .get(&request.key.table_name)
+            .ok_or_else(|| SyncError::SchemaMismatch("unknown external column mapping".into()))?;
+        let ordinal = usize::from(request.column_ordinal);
+        let (column, tag) = layout.columns.get(ordinal).ok_or_else(external_mismatch)?;
+        if !is_external_column(column)
+            || request.mapping_fingerprint != layout.fingerprint
+            || request.expected_version.version != request.event.event_id
+            || request.expected_version.generation != self.source_generation
+            || request.chunk_bytes.get() > layout.payload.external_read_chunk_bytes
+        {
+            return Err(external_mismatch());
+        }
+        let (source, predicate, key_params) =
+            row_key_predicate(&self.schema_name, &layout.table, &request.key.pk)?;
+        let key = request.key.pk.encode()?;
+        let mut conn = self.get_conn().await?;
+        let mut tx = conn
+            .start_transaction(consistent_read())
+            .await
+            .map_err(map_mysql_error)?;
+        self.require_generation(&mut tx).await?;
+
+        let outbox = quote_qualified_table(&self.schema_name, &self.outbox_table)?;
+        let wire: Vec<u8> = tx.exec_first(format!(
+            "SELECT `new_row_payload` FROM {outbox} WHERE `id` = ? AND BINARY `table_name` = BINARY ? \
+             AND BINARY `origin_node_id` = BINARY ? AND `capture_generation` = ? AND `new_pk_payload` = ? \
+             AND OCTET_LENGTH(`new_row_payload`) <= ?"
+        ), (request.event.event_id, &request.key.table_name, &request.scope.source_node_id, self.source_generation, &key, layout.payload.max_inline_row_bytes))
+            .await.map_err(map_mysql_error)?.ok_or_else(external_mismatch)?;
+        let image = decode_row_image(Value::Bytes(wire), layout)?.ok_or_else(external_mismatch)?;
+        if image.columns[ordinal].value
+            != (RowColumnValue::ExternalDigest {
+                byte_len: request.byte_len,
+                sha256: request.sha256,
+            })
+        {
+            return Err(external_mismatch());
+        }
+        let versions = quote_qualified_table(&self.schema_name, CAPTURE_VERSIONS_TABLE)?;
+        let key_digest: [u8; 32] = Sha256::digest(&key).into();
+        let version: u64 = tx.exec_first(format!(
+            "SELECT `local_version` FROM {versions} WHERE `table_name` = ? AND `key_digest` = ? \
+             AND `key_payload` = ? AND `source_generation` = ? AND `current_image` = 1"
+        ), (request.key.table_name.as_bytes(), key_digest.as_slice(), &key, self.source_generation))
+            .await.map_err(map_mysql_error)?.ok_or_else(external_mismatch)?;
+        if version != request.expected_version.version {
+            return Err(external_mismatch());
+        }
+        let packet: u64 = tx
+            .query_first("SELECT @@SESSION.max_allowed_packet")
+            .await
+            .map_err(map_mysql_error)?
+            .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL packet limit".into()))?;
+        if (request.chunk_bytes.get() as u64)
+            .saturating_add(super::metadata::EXTERNAL_PACKET_OVERHEAD)
+            > packet
+        {
+            return Err(SyncError::PayloadLimitExceeded(
+                "external MySQL chunk exceeds max_allowed_packet".into(),
+            ));
+        }
+        let reference = quote_mysql_identifier(&column.name)?;
+        let bytes = canonical_row_bytes(&reference, *tag);
+        let len: Option<u64> = tx
+            .exec_first(
+                format!("SELECT OCTET_LENGTH({bytes}) FROM {source} WHERE {predicate}"),
+                Params::Positional(key_params.clone()),
+            )
+            .await
+            .map_err(map_mysql_error)?
+            .ok_or_else(external_mismatch)?;
+        if len != Some(request.byte_len) {
+            return Err(external_mismatch());
+        }
+        let chunk_sql = format!("SELECT SUBSTRING({bytes}, ?, ?) FROM {source} WHERE {predicate}");
+        let mut offset = 0;
+        while offset < request.byte_len {
+            let remaining = request.byte_len - offset;
+            let len = remaining.min(request.chunk_bytes.get() as u64);
+            let mut params = vec![Value::UInt(offset + 1), Value::UInt(len)];
+            params.extend_from_slice(&key_params);
+            let chunk: Vec<u8> = tx
+                .exec_first(&chunk_sql, Params::Positional(params))
+                .await
+                .map_err(map_mysql_error)?
+                .ok_or_else(external_mismatch)?;
+            if chunk.len() as u64 != len {
+                return Err(external_mismatch());
+            }
+            verifier.update(&chunk)?;
+            staging
+                .write_all(&chunk)
+                .map_err(|error| SyncError::SerializationError(error.into()))?;
+            offset += len;
+        }
+        verifier.finish(RowVersion {
+            generation: self.source_generation,
+            version,
+        })?;
+        tx.commit().await.map_err(map_mysql_error)
+    }
+
+    async fn require_generation(&self, conn: &mut impl Queryable) -> SyncResult<()> {
+        let meta =
+            read_outbox_meta_on_conn(conn, &self.schema_name, &self.outbox_meta_table).await?;
+        if meta.source_generation != self.source_generation {
+            return Err(SyncError::LeaseLost(
+                "MySQL Outbox generation changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolves every primary key affected by `event` against current committed MySQL state
     /// (`SPEC.md` Sections 3.5 & 6.5).
     ///
@@ -316,6 +636,11 @@ impl MySql55Reader {
     /// - Existing source rows produce `OpType::Update` (UPSERT); missing rows produce `OpType::Delete`.
     /// - Guarantees a non-empty `Vec<EventChangeMapping>` whose keys match `event.affected_keys()`.
     pub async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>> {
+        if event.origin_node_id.is_some() || self.is_bidirectional() {
+            return Err(SyncError::UnsupportedOperation(
+                "bidirectional row images cannot use one-way current-row resolution".into(),
+            ));
+        }
         validate_event_for_resolution(event, self.source_generation)?;
 
         let table_schema = self.table_schemas.get(&event.table_name).ok_or_else(|| {
@@ -429,7 +754,7 @@ impl MySql55Reader {
 }
 
 async fn read_outbox_meta_on_conn(
-    conn: &mut mysql_async::Conn,
+    conn: &mut impl Queryable,
     schema_name: &str,
     meta_table: &str,
 ) -> SyncResult<OutboxMetaRecord> {
@@ -448,6 +773,50 @@ async fn read_outbox_meta_on_conn(
         source_generation,
         high_water_mark,
     })
+}
+
+fn consistent_read() -> TxOpts {
+    let mut opts = TxOpts::default();
+    opts.with_isolation_level(IsolationLevel::RepeatableRead)
+        .with_consistent_snapshot(true);
+    opts
+}
+
+fn external_mismatch() -> SyncError {
+    SyncError::PayloadVerificationFailed(
+        "MySQL external read does not match the event key, version or digest".into(),
+    )
+}
+
+fn decode_row_image(value: Value, layout: &MySql55RowLayout) -> SyncResult<Option<RowPayload>> {
+    match value {
+        Value::NULL => Ok(None),
+        Value::Bytes(bytes) => {
+            let row = RowPayload::decode(&bytes, &layout.fingerprint, layout.limits())?;
+            row.validate_column_types(
+                &layout
+                    .columns
+                    .iter()
+                    .map(|(_, tag)| *tag)
+                    .collect::<Vec<_>>(),
+            )?;
+            Ok(Some(row))
+        }
+        _ => Err(SyncError::DataConversionError(
+            "invalid MySQL binary row image".into(),
+        )),
+    }
+}
+
+fn same_row_value(old: &RowColumnValue, new: &RowColumnValue) -> bool {
+    match (old, new) {
+        (RowColumnValue::Inline(bytes), RowColumnValue::ExternalDigest { byte_len, sha256 })
+        | (RowColumnValue::ExternalDigest { byte_len, sha256 }, RowColumnValue::Inline(bytes)) => {
+            let hash: [u8; 32] = Sha256::digest(bytes).into();
+            bytes.len() as u64 == *byte_len && &hash == sha256
+        }
+        _ => old == new,
+    }
 }
 
 /// Validates a MySQL 5.5 identifier (non-empty, `<= 64` BMP characters, no NUL/control chars,
@@ -543,6 +912,24 @@ pub fn build_row_lookup_query(
     table: &TableSchema,
     pk: &PkPayload,
 ) -> SyncResult<LookupQuery> {
+    let (qualified_table, predicate, params) = row_key_predicate(default_schema, table, pk)?;
+    let select_cols = table
+        .columns
+        .iter()
+        .map(|column| quote_mysql_identifier(&column.name))
+        .collect::<SyncResult<Vec<_>>>()?;
+    let sql = format!(
+        "SELECT {} FROM {qualified_table} WHERE {predicate} LIMIT 1",
+        select_cols.join(", ")
+    );
+    Ok(LookupQuery { sql, params })
+}
+
+fn row_key_predicate(
+    default_schema: &str,
+    table: &TableSchema,
+    pk: &PkPayload,
+) -> SyncResult<(String, String, Vec<Value>)> {
     validate_table_schema(table, default_schema)?;
     pk.encode()?;
 
@@ -562,11 +949,6 @@ pub fn build_row_lookup_query(
     };
     let qualified_table = quote_qualified_table(effective_schema, &table.table_name)?;
 
-    let mut select_cols = Vec::with_capacity(table.columns.len());
-    for col in &table.columns {
-        select_cols.push(quote_mysql_identifier(&col.name)?);
-    }
-
     let mut predicates = Vec::with_capacity(table.primary_key.len());
     let mut params = Vec::with_capacity(table.primary_key.len());
 
@@ -580,13 +962,7 @@ pub fn build_row_lookup_query(
         params.push(param);
     }
 
-    let sql = format!(
-        "SELECT {} FROM {qualified_table} WHERE {} LIMIT 1",
-        select_cols.join(", "),
-        predicates.join(" AND ")
-    );
-
-    Ok(LookupQuery { sql, params })
+    Ok((qualified_table, predicates.join(" AND "), params))
 }
 
 fn build_pk_predicate(quoted_col: &str, component: &PkComponent) -> (String, Value) {

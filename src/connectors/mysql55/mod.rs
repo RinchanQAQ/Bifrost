@@ -6,7 +6,7 @@ pub mod metadata;
 pub mod reader;
 pub mod trigger;
 
-use std::{fmt, future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, future::Future, io::Write, path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
@@ -19,9 +19,10 @@ use tokio::{sync::Mutex, time::timeout};
 use crate::config::{DbDriver, NodeConfig, SecretString, TlsConfig, TlsMode};
 use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind};
 use crate::core::models::{
-    AckedEvents, ApplyContext, CleanedEvents, CommittedEvents, EventChangeMapping, EventIdentity,
-    OutboxEvent, OutboxWatermark,
+    AckedEvents, ApplyContext, BidirectionalApplyContext, CleanedEvents, CommittedEvents,
+    EventChangeMapping, EventIdentity, OutboxEvent, OutboxWatermark,
 };
+use crate::core::row_payload::ExternalColumnRead;
 use crate::core::traits::{DbConnector, SourceReader};
 
 use self::acker::{AckerConfig, MAX_RETRY_DELAY_SECS, MySql55Acker, TransitionOutcome};
@@ -145,6 +146,18 @@ impl MySql55Connector {
         acker.validate()?;
         let reader = self.reader(config)?;
         lease.check().await?;
+        if reader.is_bidirectional() {
+            let conn = lease
+                .conn
+                .as_mut()
+                .ok_or_else(|| lease_lost("MySQL lease is closed"))?;
+            run(
+                lease.deadline,
+                "set UTC scheduling on MySQL bidirectional lease",
+                conn.query_drop("SET SESSION time_zone = '+00:00'"),
+            )
+            .await?;
+        }
         reader.outbox_watermark().await?;
         lease.check().await?;
         Ok(MySql55SourceReader {
@@ -192,6 +205,11 @@ impl MySql55Connector {
 
     pub async fn server_info(&self) -> SyncResult<MySql55ServerInfo> {
         let mut conn = self.get_conn().await?;
+        read_server_info(&mut conn, self.query_timeout()).await
+    }
+
+    async fn direct_server_info(&self) -> SyncResult<MySql55ServerInfo> {
+        let mut conn = self.direct_conn(self.opts.clone()).await?;
         read_server_info(&mut conn, self.query_timeout()).await
     }
 
@@ -620,6 +638,48 @@ impl SourceReader for MySql55SourceReader {
     async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>> {
         self.check_lease().await?;
         self.reader.resolve_event(event).await
+    }
+
+    async fn poll_bidirectional(
+        &self,
+        context: &BidirectionalApplyContext,
+        limit: usize,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        if context.apply_context() != &self.acker.active_context {
+            return Err(lease_lost(
+                "MySQL bidirectional poll scope or epoch changed",
+            ));
+        }
+        let mut lease = self.lease.lock().await;
+        lease.check().await?;
+        let events = timeout(
+            lease.deadline,
+            self.reader
+                .poll_bidirectional(&self.acker.active_context.scope, limit),
+        )
+        .await
+        .map_err(|_| SyncError::ConnectionError("MySQL bidirectional poll timed out".into()))??;
+        lease.check().await?;
+        Ok(events)
+    }
+
+    async fn read_external_column(
+        &self,
+        request: &ExternalColumnRead,
+        staging: &mut (dyn Write + Send),
+    ) -> SyncResult<()> {
+        if request.scope != self.acker.active_context.scope {
+            return Err(lease_lost("MySQL external column read scope changed"));
+        }
+        let mut lease = self.lease.lock().await;
+        lease.check().await?;
+        timeout(
+            lease.deadline,
+            self.reader.read_external_column(request, staging),
+        )
+        .await
+        .map_err(|_| SyncError::ConnectionError("MySQL external column read timed out".into()))??;
+        lease.check().await
     }
 
     async fn ack_events(&self, committed: &CommittedEvents) -> SyncResult<()> {

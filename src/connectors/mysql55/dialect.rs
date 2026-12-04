@@ -1,12 +1,89 @@
-//! MySQL 5.5 system tables and PkPayload v1 SQL encoding.
+//! MySQL 5.5 system tables and binary capture payload SQL encoding.
 
+use std::fmt::Write;
+
+use crate::config::{LargeColumns, PayloadConfig};
 use crate::core::errors::{SyncError, SyncResult};
+use crate::core::metadata::{ColumnSchema, MappingFingerprint, TableSchema};
 use crate::core::models::{MAX_PK_COMPONENTS, PK_PAYLOAD_VERSION, PkTypeTag};
+use crate::core::row_payload::{ROW_PAYLOAD_VERSION, RowPayloadLimits, RowTypeTag};
 use crate::core::traits::DdlDialect;
 
 pub const OUTBOX_TABLE: &str = "sync_outbox";
 pub const OUTBOX_META_TABLE: &str = "sync_outbox_meta";
 pub const TRIGGER_REGISTRY_TABLE: &str = "sync_trigger_registry";
+pub const CAPTURE_VERSIONS_TABLE: &str = "sync_capture_versions";
+
+/// Stable ordered source columns and wire types for one mapped table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySql55RowLayout {
+    pub(crate) table: TableSchema,
+    pub(crate) columns: Vec<(ColumnSchema, RowTypeTag)>,
+    pub(crate) fingerprint: MappingFingerprint,
+    pub(crate) payload: PayloadConfig,
+}
+
+impl MySql55RowLayout {
+    pub fn new(
+        table: &TableSchema,
+        mapped_columns: &[&str],
+        fingerprint: MappingFingerprint,
+        payload: PayloadConfig,
+    ) -> SyncResult<Self> {
+        if mapped_columns.is_empty()
+            || mapped_columns.len() > usize::from(u16::MAX)
+            || payload.max_inline_row_bytes == 0
+            || payload.external_read_chunk_bytes == 0
+            || u32::try_from(payload.max_inline_row_bytes).is_err()
+            || u32::try_from(payload.external_read_chunk_bytes).is_err()
+        {
+            return Err(SyncError::ConfigurationError(
+                "invalid MySQL row layout or payload budget".into(),
+            ));
+        }
+        let mut columns = Vec::with_capacity(mapped_columns.len());
+        let mut names = std::collections::HashSet::new();
+        for name in mapped_columns {
+            if !names.insert(*name) {
+                return Err(SyncError::ConfigurationError(
+                    "mapped MySQL column appears twice".into(),
+                ));
+            }
+            let column = table
+                .columns
+                .iter()
+                .find(|column| column.name == *name)
+                .ok_or_else(|| {
+                    SyncError::SchemaMismatch(format!("missing mapped MySQL column {name:?}"))
+                })?;
+            MySql55Dialect.quote_identifier(name)?;
+            columns.push((column.clone(), row_type(column)?));
+        }
+        if table
+            .primary_key
+            .iter()
+            .any(|key| !names.contains(key.as_str()))
+        {
+            return Err(SyncError::ConfigurationError(
+                "row layout must contain all primary key columns".into(),
+            ));
+        }
+        Ok(Self {
+            table: table.clone(),
+            columns,
+            fingerprint,
+            payload,
+        })
+    }
+
+    pub(crate) fn limits(&self) -> RowPayloadLimits {
+        RowPayloadLimits {
+            max_columns: self.columns.len() as u16,
+            max_column_bytes: self.payload.max_inline_row_bytes,
+            max_row_bytes: self.payload.max_inline_row_bytes,
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MySql55Dialect;
@@ -48,11 +125,26 @@ impl DdlDialect for MySql55Dialect {
     }
 
     fn create_system_tables_sql(&self, schema_name: &str) -> SyncResult<Vec<String>> {
+        self.system_tables(schema_name, false)
+    }
+
+    fn create_bidirectional_system_tables_sql(&self, schema_name: &str) -> SyncResult<Vec<String>> {
+        self.system_tables(schema_name, true)
+    }
+}
+
+impl MySql55Dialect {
+    fn system_tables(&self, schema_name: &str, bidirectional: bool) -> SyncResult<Vec<String>> {
         let outbox = self.qualified_name(schema_name, OUTBOX_TABLE)?;
         let meta = self.qualified_name(schema_name, OUTBOX_META_TABLE)?;
         let registry = self.qualified_name(schema_name, TRIGGER_REGISTRY_TABLE)?;
+        let capture_fields = if bidirectional {
+            "   `origin_node_id` VARCHAR(128) NOT NULL,\n   `capture_generation` BIGINT UNSIGNED NOT NULL,\n   `old_row_payload` LONGBLOB NULL,\n   `new_row_payload` LONGBLOB NULL,\n   `old_base_version` BIGINT UNSIGNED NULL,\n   `new_base_version` BIGINT UNSIGNED NULL,\n"
+        } else {
+            ""
+        };
 
-        Ok(vec![
+        let mut statements = vec![
             format!(
                 "CREATE TABLE IF NOT EXISTS {outbox} (
    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -60,7 +152,7 @@ impl DdlDialect for MySql55Dialect {
    `op_type` CHAR(1) CHARACTER SET ascii NOT NULL,
    `old_pk_payload` MEDIUMBLOB NULL,
    `new_pk_payload` MEDIUMBLOB NULL,
-   `status` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+{capture_fields}   `status` TINYINT UNSIGNED NOT NULL DEFAULT 0,
    `attempts` INT UNSIGNED NOT NULL DEFAULT 0,
    `created_at` DATETIME NOT NULL,
    `next_attempt_at` DATETIME NOT NULL,
@@ -88,11 +180,24 @@ impl DdlDialect for MySql55Dialect {
     PRIMARY KEY (`trigger_schema`, `trigger_name`)
 ) ENGINE=InnoDB"
             ),
-        ])
+        ];
+        if bidirectional {
+            let versions = self.qualified_name(schema_name, CAPTURE_VERSIONS_TABLE)?;
+            statements.push(format!(
+                "CREATE TABLE IF NOT EXISTS {versions} (
+   `table_name` VARBINARY(256) NOT NULL,
+   `key_digest` BINARY(32) NOT NULL,
+   `key_payload` VARBINARY(3154) NOT NULL,
+   `source_generation` BIGINT UNSIGNED NOT NULL,
+   `local_version` BIGINT UNSIGNED NOT NULL,
+   `current_image` TINYINT UNSIGNED NOT NULL,
+   PRIMARY KEY (`table_name`, `key_digest`)
+) ENGINE=InnoDB"
+            ));
+        }
+        Ok(statements)
     }
-}
 
-impl MySql55Dialect {
     pub fn qualified_name(&self, schema: &str, name: &str) -> SyncResult<String> {
         Ok(format!(
             "{}.{}",
@@ -146,8 +251,6 @@ impl MySql55Dialect {
 
     /// UTF-8 literal independent of the session's string escaping rules.
     pub(crate) fn text_literal(&self, value: &str) -> String {
-        use std::fmt::Write;
-
         let mut sql = String::from("CONVERT(X'");
         for byte in value.bytes() {
             write!(sql, "{byte:02X}").expect("writing to a String cannot fail");
@@ -155,6 +258,116 @@ impl MySql55Dialect {
         sql.push_str("' USING utf8mb4)");
         sql
     }
+
+    /// Encode exactly RowPayload v1. A NULL result signals a value that cannot be framed
+    /// within the configured budget. The capture trigger must reject the transaction.
+    pub fn row_payload_sql(
+        &self,
+        row: TriggerRow,
+        layout: &MySql55RowLayout,
+    ) -> SyncResult<String> {
+        let mut header = format!("X'{ROW_PAYLOAD_VERSION:02X}{:04X}", layout.columns.len());
+        for byte in layout.fingerprint.0 {
+            write!(header, "{byte:02X}").unwrap();
+        }
+        header.push('\'');
+        let mut inline = vec![header.clone()];
+        let mut external = vec![header];
+        let mut inline_len = vec!["35".to_owned()];
+        let mut external_len = inline_len.clone();
+        for (column, tag) in &layout.columns {
+            let reference = self.row_column(row, &column.name)?;
+            let bytes = canonical_row_bytes(&reference, *tag);
+            let len = format!("OCTET_LENGTH({bytes})");
+            let null = format!("X'{:02X}0000000000'", *tag as u8);
+            let body = format!(
+                "CONCAT(X'{:02X}01', UNHEX(LPAD(HEX({len}), 8, '0')), {bytes})",
+                *tag as u8
+            );
+            inline.push(format!("IF({reference} IS NULL, {null}, {body})"));
+            inline_len.push(format!("6 + COALESCE({len}, 0)"));
+            if is_external_column(column) {
+                let digest = format!(
+                    "CONCAT(X'{:02X}0200000028', UNHEX(LPAD(HEX({len}), 16, '0')), UNHEX(SHA2({bytes}, 256)))",
+                    *tag as u8
+                );
+                external.push(format!(
+                    "IF({reference} IS NULL, {null}, IF({len} > 40, {digest}, {body}))"
+                ));
+                external_len.push(format!("6 + LEAST(COALESCE({len}, 0), 40)"));
+            } else {
+                external.push(inline.last().unwrap().clone());
+                external_len.push(inline_len.last().unwrap().clone());
+            }
+        }
+        let limit = layout.payload.max_inline_row_bytes;
+        let fallback = match layout.payload.large_columns {
+            LargeColumns::Inline => "NULL".into(),
+            LargeColumns::ExternalDigest => format!(
+                "IF({} <= {limit}, CONCAT({}), NULL)",
+                external_len.join(" + "),
+                external.join(", ")
+            ),
+        };
+        Ok(format!(
+            "IF({} <= {limit}, CONCAT({}), {fallback})",
+            inline_len.join(" + "),
+            inline.join(", ")
+        ))
+    }
+}
+
+pub(crate) fn is_external_column(column: &ColumnSchema) -> bool {
+    matches!(
+        column.data_type.as_str(),
+        "tinytext"
+            | "text"
+            | "mediumtext"
+            | "longtext"
+            | "tinyblob"
+            | "blob"
+            | "mediumblob"
+            | "longblob"
+    )
+}
+
+pub(crate) fn canonical_row_bytes(reference: &str, tag: RowTypeTag) -> String {
+    let expression = match tag {
+        RowTypeTag::Text => format!("CONVERT({reference} USING utf8mb4)"),
+        RowTypeTag::Bytes => reference.to_owned(),
+        RowTypeTag::Timestamp => {
+            format!("CAST(UNIX_TIMESTAMP({reference}) AS CHAR CHARACTER SET ascii)")
+        }
+        _ => format!("CAST({reference} AS CHAR CHARACTER SET ascii)"),
+    };
+    format!("CAST({expression} AS BINARY)")
+}
+
+fn row_type(column: &ColumnSchema) -> SyncResult<RowTypeTag> {
+    use RowTypeTag::*;
+    Ok(match column.data_type.as_str() {
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+            if column.unsigned {
+                U64
+            } else {
+                I64
+            }
+        }
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
+        | "time" | "year" => Text,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit" => Bytes,
+        "date" => Date,
+        "datetime" => DateTime,
+        "timestamp" => Timestamp,
+        "decimal" | "numeric" => Decimal,
+        "float" | "double" => F64,
+        _ => {
+            return Err(SyncError::UnsupportedOperation(format!(
+                "unsupported MySQL row image type {}",
+                column.data_type
+            )));
+        }
+    })
 }
 
 #[cfg(test)]

@@ -8,10 +8,12 @@ use crate::core::metadata::{
     ColumnSchema, TableSchema, TriggerFingerprint, TriggerInfo, TriggerTiming,
 };
 use crate::core::models::{EventScope, MAX_PK_CONTENT_BYTES, OpType, PkTypeTag};
+use crate::core::row_payload::RowTypeTag;
 use crate::core::traits::DdlDialect;
 
 use super::dialect::{
-    MySql55Dialect, OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE, TriggerRow,
+    CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout, OUTBOX_META_TABLE, OUTBOX_TABLE,
+    TRIGGER_REGISTRY_TABLE, TriggerRow,
 };
 
 const SQL_MODE: &str = "STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES";
@@ -40,11 +42,64 @@ pub struct GeneratedTrigger {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TriggerGenerator;
 
+/// Capture configuration for one mapping. The applying username is reserved for the
+/// dedicated replication writer. Only that account may supply the opposite node's origin.
+#[derive(Debug, Clone)]
+pub struct BidirectionalCapture {
+    pub layout: MySql55RowLayout,
+    pub peer_node_id: String,
+    pub apply_username: String,
+}
+
+impl BidirectionalCapture {
+    fn validate(&self, table: &TableSchema, scope: &EventScope) -> SyncResult<()> {
+        if &self.layout.table != table
+            || scope.source_generation == 0
+            || scope.source_node_id.trim().is_empty()
+            || self.peer_node_id.trim().is_empty()
+            || scope.source_node_id.chars().count() > 128
+            || self.peer_node_id.chars().count() > 128
+            || scope.source_node_id == self.peer_node_id
+            || self.apply_username.is_empty()
+            || self.apply_username.len() > 16
+            || !self
+                .apply_username
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(SyncError::ConfigurationError(
+                "invalid MySQL bidirectional capture layout, node IDs or writer account".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl TriggerGenerator {
     pub fn generate(
         &self,
         table: &TableSchema,
         outbox_schema: &str,
+    ) -> SyncResult<[GeneratedTrigger; 3]> {
+        self.generate_with_capture(table, outbox_schema, None)
+    }
+
+    pub fn generate_bidirectional(
+        &self,
+        table: &TableSchema,
+        outbox_schema: &str,
+        scope: &EventScope,
+        capture: &BidirectionalCapture,
+    ) -> SyncResult<[GeneratedTrigger; 3]> {
+        capture.validate(table, scope)?;
+        self.generate_with_capture(table, outbox_schema, Some((scope, capture)))
+    }
+
+    fn generate_with_capture(
+        &self,
+        table: &TableSchema,
+        outbox_schema: &str,
+        capture: Option<(&EventScope, &BidirectionalCapture)>,
     ) -> SyncResult<[GeneratedTrigger; 3]> {
         reject_system_table(table, outbox_schema)?;
         let dialect = MySql55Dialect;
@@ -92,16 +147,28 @@ impl TriggerGenerator {
                 ),
                 OpType::Delete => (old_var.as_str(), "NULL", old.as_str(), ""),
             };
-            let action_statement = format!(
-                "BEGIN\n\
-                 DECLARE {old_var} MEDIUMBLOB;\n\
-                 DECLARE {new_var} MEDIUMBLOB;\n\
-                 {old_statements}{new_statements}\
+            let capture_sql = if let Some((scope, capture)) = capture {
+                let versions = dialect.qualified_name(outbox_schema, CAPTURE_VERSIONS_TABLE)?;
+                bidirectional_action(
+                    capture,
+                    scope,
+                    &versions,
+                    &outbox,
+                    &table_literal,
+                    event,
+                    (old_statements, new_statements),
+                )?
+            } else {
+                format!(
+                    "{old_statements}{new_statements}\
                  INSERT INTO {outbox} \
                  (`table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, `next_attempt_at`) \
-                 VALUES ({table_literal}, '{}', {old_value}, {new_value}, NOW(), NOW());\n\
-                 END",
-                event_code(event)
+                 VALUES ({table_literal}, '{}', {old_value}, {new_value}, NOW(), NOW());\n",
+                    event_code(event)
+                )
+            };
+            let action_statement = format!(
+                "BEGIN\nDECLARE {old_var} MEDIUMBLOB;\nDECLARE {new_var} MEDIUMBLOB;\n{capture_sql}END"
             );
             let create_sql = format!(
                 "CREATE DEFINER = CURRENT_USER TRIGGER {qualified_trigger} AFTER {} \
@@ -124,11 +191,110 @@ impl TriggerGenerator {
     }
 }
 
+fn bidirectional_action(
+    capture: &BidirectionalCapture,
+    scope: &EventScope,
+    versions: &str,
+    outbox: &str,
+    table: &str,
+    event: OpType,
+    (old_pk, new_pk): (&str, &str),
+) -> SyncResult<String> {
+    let dialect = MySql55Dialect;
+    let username = dialect.text_literal(&capture.apply_username);
+    let local = dialect.text_literal(&scope.source_node_id);
+    let peer = dialect.text_literal(&capture.peer_node_id);
+    let generation = scope.source_generation;
+    // CURRENT_USER() inside a trigger identifies its definer. USER() identifies the client.
+    // Strip only the final @host, so a username containing @ cannot match a writer prefix.
+    let writer = format!(
+        "BINARY LEFT(bifrost_client, CHAR_LENGTH(bifrost_client) - CHAR_LENGTH(SUBSTRING_INDEX(bifrost_client, '@', -1)) - 1) = BINARY {username}"
+    );
+    let mut images = String::new();
+    let mut record_versions = String::new();
+    let mut invalidate = String::new();
+    for (row, side, present) in [
+        (TriggerRow::Old, "old", event != OpType::Insert),
+        (TriggerRow::New, "new", event != OpType::Delete),
+    ] {
+        if !present {
+            continue;
+        }
+        let pk = format!("bifrost_{side}_pk");
+        let row_image = format!("bifrost_{side}_row");
+        let digest = format!("UNHEX(SHA2({pk}, 256))");
+        let key_match = format!(
+            "`table_name` = {table} AND `key_digest` = {digest} AND `key_payload` = {pk} AND `source_generation` = {generation}"
+        );
+        let expression = dialect.row_payload_sql(row, &capture.layout)?;
+        images.push_str(&format!(
+            "SET {row_image} = {expression};\n\
+             IF {row_image} IS NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid or oversized Bifrost row payload'; END IF;\n\
+             SET bifrost_{side}_base = COALESCE((SELECT `local_version` FROM {versions} WHERE {key_match} FOR UPDATE), 0);\n"
+        ));
+        for (column, tag) in &capture.layout.columns {
+            let reference = dialect.row_column(row, &column.name)?;
+            if *tag == RowTypeTag::Text
+                && let Some(charset) = &column.character_set
+            {
+                let charset = dialect.quote_identifier(charset)?;
+                images.push_str(&format!("IF NOT (BINARY CONVERT(CONVERT({reference} USING utf8mb4) USING {charset}) <=> BINARY {reference}) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Lossy Bifrost text payload'; END IF;\n"));
+            }
+        }
+        let current = u8::from(row == TriggerRow::New);
+        record_versions.push_str(&format!(
+            "INSERT INTO {versions} (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`) \
+             VALUES ({table}, {digest}, {pk}, {generation}, bifrost_event_id, {current}) \
+             ON DUPLICATE KEY UPDATE `key_payload` = VALUES(`key_payload`), `source_generation` = VALUES(`source_generation`), \
+             `local_version` = VALUES(`local_version`), `current_image` = VALUES(`current_image`);\n"
+        ));
+        invalidate.push_str(&format!(
+            "UPDATE {versions} SET `current_image` = 0 WHERE {key_match};\n"
+        ));
+    }
+    Ok(format!(
+        "DECLARE bifrost_old_row LONGBLOB DEFAULT NULL;\n\
+         DECLARE bifrost_new_row LONGBLOB DEFAULT NULL;\n\
+         DECLARE bifrost_old_base BIGINT UNSIGNED DEFAULT NULL;\n\
+         DECLARE bifrost_new_base BIGINT UNSIGNED DEFAULT NULL;\n\
+         DECLARE bifrost_event_id BIGINT UNSIGNED;\n\
+         DECLARE bifrost_writer BOOLEAN;\n\
+         DECLARE bifrost_client VARCHAR(288) CHARACTER SET utf8mb4;\n\
+         DECLARE bifrost_origin VARCHAR(128) CHARACTER SET utf8mb4;\n\
+         SET bifrost_client = USER();\n\
+         SET bifrost_writer = ({writer});\n\
+         IF bifrost_writer THEN\n\
+             IF NOT (BINARY @bifrost_origin_node <=> BINARY {peer}) THEN\n\
+                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Missing or invalid Bifrost writer origin';\n\
+             END IF;\n\
+             SET bifrost_origin = @bifrost_origin_node;\n\
+         ELSE\n\
+             SET bifrost_origin = {local};\n\
+         END IF;\n\
+         {old_pk}{new_pk}\
+         IF COALESCE(@bifrost_applying, 0) = 0 OR NOT bifrost_writer OR NOT (BINARY @bifrost_applying <=> BINARY '1') THEN\n\
+             {images}\
+             INSERT INTO {outbox} (`table_name`, `op_type`, `origin_node_id`, `capture_generation`, `old_pk_payload`, `new_pk_payload`, `old_row_payload`, `new_row_payload`, `old_base_version`, `new_base_version`, `created_at`, `next_attempt_at`)\n\
+             VALUES ({table}, '{}', bifrost_origin, {generation}, bifrost_old_pk, bifrost_new_pk, bifrost_old_row, bifrost_new_row, bifrost_old_base, bifrost_new_base, UTC_TIMESTAMP(), UTC_TIMESTAMP());\n\
+             SET bifrost_event_id = LAST_INSERT_ID();\n\
+             {record_versions}\
+         ELSE\n\
+             {invalidate}\
+         END IF;\n",
+        event_code(event)
+    ))
+}
+
 fn reject_system_table(table: &TableSchema, outbox_schema: &str) -> SyncResult<()> {
     if table.schema_name.eq_ignore_ascii_case(outbox_schema)
-        && [OUTBOX_TABLE, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE]
-            .iter()
-            .any(|name| table.table_name.eq_ignore_ascii_case(name))
+        && [
+            OUTBOX_TABLE,
+            OUTBOX_META_TABLE,
+            TRIGGER_REGISTRY_TABLE,
+            CAPTURE_VERSIONS_TABLE,
+        ]
+        .iter()
+        .any(|name| table.table_name.eq_ignore_ascii_case(name))
     {
         return Err(SyncError::ConfigurationError(
             "system tables cannot be capture sources".into(),
@@ -280,6 +446,7 @@ type TriggerResult<T> = Result<T, TriggerError>;
 #[derive(Debug, Clone)]
 pub struct TriggerManager {
     outbox_schema: String,
+    capture: Option<BidirectionalCapture>,
 }
 
 pub use TriggerManager as MySql55TriggerManager;
@@ -289,7 +456,26 @@ impl TriggerManager {
         MySql55Dialect.quote_identifier(outbox_schema)?;
         Ok(Self {
             outbox_schema: outbox_schema.into(),
+            capture: None,
         })
+    }
+
+    pub fn with_bidirectional_capture(mut self, capture: BidirectionalCapture) -> Self {
+        self.capture = Some(capture);
+        self
+    }
+
+    fn generate(
+        &self,
+        table: &TableSchema,
+        scope: &EventScope,
+    ) -> SyncResult<[GeneratedTrigger; 3]> {
+        match &self.capture {
+            Some(capture) => {
+                TriggerGenerator.generate_bidirectional(table, &self.outbox_schema, scope, capture)
+            }
+            None => TriggerGenerator.generate(table, &self.outbox_schema),
+        }
     }
 
     pub async fn inspect(
@@ -330,7 +516,7 @@ impl TriggerManager {
         scope: &EventScope,
         installed: &mut Vec<String>,
     ) -> TriggerResult<()> {
-        let generated = TriggerGenerator.generate(table, &self.outbox_schema)?;
+        let generated = self.generate(table, scope)?;
         require_innodb(conn, &table.schema_name, &table.table_name).await?;
         let live = self
             .inspect(conn, &table.schema_name, &table.table_name)
@@ -354,6 +540,7 @@ impl TriggerManager {
         configure_install_session(conn).await?;
         let definer = require_install_privileges(conn, table).await?;
         require_live_primary_key(conn, table).await?;
+        self.verify_bidirectional_setup(conn, table).await?;
         let database_collation = database_collation(conn, &table.schema_name).await?;
         for expected in &generated {
             if let Some(trigger) = occupant(&live, expected) {
@@ -418,9 +605,10 @@ impl TriggerManager {
         table: &TableSchema,
         scope: &EventScope,
     ) -> TriggerResult<()> {
-        let generated = TriggerGenerator.generate(table, &self.outbox_schema)?;
+        let generated = self.generate(table, scope)?;
         require_innodb(conn, &table.schema_name, &table.table_name).await?;
         require_live_primary_key(conn, table).await?;
+        self.verify_bidirectional_setup(conn, table).await?;
         let existing = self
             .inspect(conn, &table.schema_name, &table.table_name)
             .await?;
@@ -547,13 +735,65 @@ impl TriggerManager {
 
     async fn probe_outbox(&self, conn: &mut Conn) -> TriggerResult<()> {
         let outbox = self.system_table(OUTBOX_TABLE)?;
+        let (columns, values) = if self.capture.is_some() {
+            (
+                ", `origin_node_id`, `capture_generation`",
+                ", 'bifrost_probe', 1",
+            )
+        } else {
+            ("", "")
+        };
         // Opening the INSERT path checks write privileges and required columns without
         // allocating an event ID or running any triggers on the Outbox itself.
         conn.query_drop(format!(
             "INSERT INTO {outbox} \
-             (`table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, `next_attempt_at`) \
-             SELECT 'bifrost_probe', 'I', NULL, UNHEX('01010400000000'), NOW(), NOW() FROM DUAL WHERE FALSE"
+             (`table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, `next_attempt_at`{columns}) \
+             SELECT 'bifrost_probe', 'I', NULL, UNHEX('01010400000000'), NOW(), NOW(){values} FROM DUAL WHERE FALSE"
         )).await.map_err(|e| database("check Outbox write access as trigger definer", e))
+    }
+
+    async fn verify_bidirectional_setup(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+    ) -> TriggerResult<()> {
+        let Some(capture) = &self.capture else {
+            return Ok(());
+        };
+        require_innodb(conn, &self.outbox_schema, CAPTURE_VERSIONS_TABLE).await?;
+        let outbox = self.system_table(OUTBOX_TABLE)?;
+        let legacy: Option<u8> = conn.query_first(format!(
+            "SELECT 1 FROM {outbox} WHERE `status` <> 1 AND (`origin_node_id` = '' OR \
+             (`op_type` <> 'I' AND `old_row_payload` IS NULL) OR (`op_type` <> 'D' AND `new_row_payload` IS NULL)) LIMIT 1"
+        )).await.map_err(|e| database("verify bidirectional Outbox columns and drained legacy events", e))?;
+        if legacy.is_some() {
+            return Err(SyncError::SchemaMismatch(
+                "drain the legacy Outbox before enabling bidirectional capture".into(),
+            )
+            .into());
+        }
+        // USER() is the presented username. Exclude anonymous authentication and proxy
+        // mappings for the writer. Inside a MySQL 5.5 DEFINER trigger @@proxy_user reflects
+        // the switched security context and cannot establish the caller's identity.
+        let users: Option<(bool, bool, bool)> = conn
+            .exec_first(
+                "SELECT EXISTS(SELECT 1 FROM mysql.user WHERE User = ''), \
+                 EXISTS(SELECT 1 FROM mysql.user WHERE BINARY User = BINARY ?), \
+                 EXISTS(SELECT 1 FROM mysql.proxies_priv WHERE BINARY User = BINARY ? OR BINARY Proxied_user = BINARY ?)",
+                (&capture.apply_username, &capture.apply_username, &capture.apply_username),
+            )
+            .await
+            .map_err(|e| {
+                database(
+                    "verify dedicated writer, anonymous and proxy accounts",
+                    e,
+                )
+            })?;
+        if users != Some((false, true, false)) {
+            return Err(SyncError::AuthenticationError("bidirectional capture requires an existing non-proxied writer and no anonymous MySQL accounts".into()).into());
+        }
+        super::metadata::verify_capture_layout(conn, table).await?;
+        Ok(())
     }
 
     async fn probe_registry(&self, conn: &mut Conn) -> TriggerResult<()> {
