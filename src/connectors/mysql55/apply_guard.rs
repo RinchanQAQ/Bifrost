@@ -1,18 +1,20 @@
 //! Session context for a single fenced MySQL write. The caller owns the transaction.
 
 use mysql_async::{Conn, Params, Row, Value, prelude::Queryable};
+use sha2::{Digest, Sha256};
 
 use crate::core::conflict::PeerImageEvidence;
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::models::{OpType, PkPayload, RowVersion};
+use crate::core::row_payload::RowPayloadLimits;
 use crate::core::traits::DdlDialect;
 
 use super::{dialect::MySql55Dialect, mysql_error};
 
 const SELECT_CONTEXT: &str = "SELECT @bifrost_applying, @bifrost_origin_node, @bifrost_apply_table, \
-    @bifrost_apply_op, @bifrost_apply_old_pk, @bifrost_apply_new_pk, @bifrost_peer_baseline";
+    @bifrost_apply_op, @bifrost_apply_old_pk, @bifrost_apply_new_pk, @bifrost_peer_baseline, @bifrost_peer_row_payload";
 const SET_CONTEXT: &str = "SET @bifrost_applying = ?, @bifrost_origin_node = ?, @bifrost_apply_table = ?, \
-    @bifrost_apply_op = ?, @bifrost_apply_old_pk = ?, @bifrost_apply_new_pk = ?, @bifrost_peer_baseline = ?";
+    @bifrost_apply_op = ?, @bifrost_apply_old_pk = ?, @bifrost_apply_new_pk = ?, @bifrost_peer_baseline = ?, @bifrost_peer_row_payload = ?";
 
 /// Confirmed peer image and exact keys of the business statement that incorporates it.
 pub struct ApplyStatement<'a> {
@@ -23,7 +25,7 @@ pub struct ApplyStatement<'a> {
     pub new_key: Option<&'a PkPayload>,
     pub origin: &'a str,
     pub peer_version: RowVersion,
-    pub peer_image: PeerImageEvidence,
+    pub peer_image: &'a PeerImageEvidence,
 }
 
 /// Restore the previous context even when the DML fails. Uncertain setup or restore consumes
@@ -91,6 +93,16 @@ impl ApplyStatement<'_> {
         let encode_key = |key: Option<&PkPayload>| -> SyncResult<Value> {
             Ok(key.map(PkPayload::encode).transpose()?.into())
         };
+        let bytes = self.peer_image.row.as_ref().map(|row| {
+            if row.mapping_fingerprint != self.peer_image.mapping_fingerprint {
+                return Err(SyncError::SchemaMismatch("peer row does not match the guarded mapping".into()));
+            }
+            row.encode(RowPayloadLimits { max_columns: u16::MAX, max_column_bytes: u32::MAX as usize, max_row_bytes: u32::MAX as usize })
+        }).transpose()?;
+        let digest = bytes.as_ref().map_or_else(PeerImageEvidence::tombstone_digest, |bytes| Sha256::digest(bytes).into());
+        if digest != self.peer_image.image_digest || (self.op == OpType::Delete) != bytes.is_none() {
+            return Err(SyncError::PayloadVerificationFailed("guarded MySQL write has inconsistent peer row evidence".into()));
+        }
         let mut peer = Vec::with_capacity(80);
         peer.extend(self.peer_version.generation.to_be_bytes());
         peer.extend(self.peer_version.version.to_be_bytes());
@@ -104,6 +116,7 @@ impl ApplyStatement<'_> {
             encode_key(self.old_key)?,
             encode_key(self.new_key)?,
             Value::Bytes(peer),
+            bytes.into(),
         ])
     }
 }

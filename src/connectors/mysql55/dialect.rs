@@ -26,6 +26,8 @@ pub(crate) const BIDIRECTIONAL_OUTBOX_COLUMNS: &[(&str, &str)] = &[
     ("new_base_version", "BIGINT UNSIGNED NULL"),
     ("old_peer_baseline", "VARBINARY(80) NULL"),
     ("new_peer_baseline", "VARBINARY(80) NULL"),
+    ("old_peer_row_payload", "LONGBLOB NULL"),
+    ("new_peer_row_payload", "LONGBLOB NULL"),
 ];
 
 /// Stable ordered source columns and wire types for one mapped table.
@@ -209,6 +211,7 @@ impl MySql55Dialect {
    `local_version` BIGINT UNSIGNED NOT NULL,
    `current_image` TINYINT UNSIGNED NOT NULL,
    `peer_baseline` VARBINARY(80) NULL,
+   `peer_row_payload` LONGBLOB NULL,
    PRIMARY KEY (`table_name`, `key_digest`)
 ) ENGINE=InnoDB"
             ));
@@ -322,8 +325,9 @@ impl MySql55Dialect {
         }
         let configured_limit = layout.payload.max_inline_row_bytes;
         let overhead = super::reader::POLL_PACKET_OVERHEAD;
+        let images = super::reader::POLL_IMAGE_COUNT;
         let limit = format!(
-            "LEAST({configured_limit}, GREATEST(0, FLOOR((CAST(@@SESSION.max_allowed_packet AS SIGNED) - {overhead}) / 2)))"
+            "LEAST({configured_limit}, GREATEST(0, FLOOR((CAST(@@SESSION.max_allowed_packet AS SIGNED) - {overhead}) / {images})))"
         );
         let fallback = match layout.payload.large_columns {
             LargeColumns::Inline => "NULL".into(),

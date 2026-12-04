@@ -627,7 +627,14 @@ impl BidirectionalApplyContext {
                     .is_some_and(|peer| peer.generation != 0)
                 || !evidence
                     .peer_image
-                    .is_some_and(|peer| peer.mapping_fingerprint == image.mapping_fingerprint)
+                    .as_ref()
+                    .is_some_and(|peer| {
+                        peer.mapping_fingerprint == image.mapping_fingerprint
+                            && peer.row.as_ref().map_or_else(
+                                || peer.image_digest == crate::core::conflict::PeerImageEvidence::tombstone_digest(),
+                                |row| row.mapping_fingerprint == peer.mapping_fingerprint,
+                            )
+                    })
                 || !baseline.is_some_and(|version| {
                     version.generation == event.source_generation
                         && version.version < evidence.new_version
@@ -1073,7 +1080,8 @@ mod tests {
                     ]),
                     peer_image: Some(crate::core::conflict::PeerImageEvidence {
                         mapping_fingerprint: MappingFingerprint([0; 32]),
-                        image_digest: [0; 32],
+                        image_digest: crate::core::conflict::PeerImageEvidence::tombstone_digest(),
+                        row: None,
                     }),
                     new_version: 2,
                 })

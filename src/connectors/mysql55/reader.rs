@@ -376,13 +376,17 @@ impl MySql55Reader {
             return Ok(Vec::new());
         }
         let outbox = quote_qualified_table(&self.schema_name, &self.outbox_table)?;
-        let pair_len = "(COALESCE(OCTET_LENGTH(`old_row_payload`), 0) + COALESCE(OCTET_LENGTH(`new_row_payload`), 0))";
+        let images = ["old_row_payload", "new_row_payload", "old_peer_row_payload", "new_peer_row_payload"];
+        let lengths = images.map(|image| format!("COALESCE(OCTET_LENGTH(`{image}`), 0)"));
+        let all_lengths = lengths.join(" + ");
+        let each_length = lengths.map(|len| format!("{len} <= {max_row}")).join(" AND ");
+        let fits = format!("{all_lengths} <= ? AND {each_length}");
+        let bounded_images = images.map(|image| format!("IF({fits}, `{image}`, NULL)")).join(", ");
         let sql = format!(
             "SELECT `id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, \
-             `origin_node_id`, `peer_node_id`, `capture_generation`, IF({pair_len} <= ? AND OCTET_LENGTH(`old_row_payload`) <= ?, `old_row_payload`, NULL), \
-             IF({pair_len} <= ? AND OCTET_LENGTH(`new_row_payload`) <= ?, `new_row_payload`, NULL), \
+             `origin_node_id`, `peer_node_id`, `capture_generation`, {bounded_images}, \
              `old_base_version`, `new_base_version`, `old_peer_baseline`, `new_peer_baseline`, \
-             {pair_len} > ? OR COALESCE(OCTET_LENGTH(`old_row_payload`) > ?, 0) OR COALESCE(OCTET_LENGTH(`new_row_payload`) > ?, 0) \
+             NOT ({fits}) \
              FROM {outbox} WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= UTC_TIMESTAMP() \
              ORDER BY `next_attempt_at`, `id` LIMIT ?"
         );
@@ -397,8 +401,8 @@ impl MySql55Reader {
             .await
             .map_err(map_mysql_error)?
             .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL packet limit".into()))?;
-        // Check the pair before sending either LONGBLOB in the prepared result row.
-        let pair_budget = packet_limit
+        // Check every image before sending any LONGBLOB in the prepared result row.
+        let image_budget = packet_limit
             .checked_sub(POLL_PACKET_OVERHEAD)
             .ok_or_else(|| {
                 SyncError::PayloadLimitExceeded(
@@ -409,13 +413,7 @@ impl MySql55Reader {
             .exec(
                 sql,
                 (
-                    pair_budget,
-                    max_row,
-                    pair_budget,
-                    max_row,
-                    pair_budget,
-                    max_row,
-                    max_row,
+                    image_budget, image_budget, image_budget, image_budget, image_budget,
                     limit,
                 ),
             )
@@ -445,17 +443,19 @@ impl MySql55Reader {
             generation,
             old,
             new,
+            old_peer_row,
+            new_peer_row,
             old_base,
             new_base,
             old_peer,
             new_peer,
             oversized,
-        ]: [Value; 16] = extract_row_values(row, 16)?
+        ]: [Value; 18] = extract_row_values(row, 18)?
             .try_into()
             .expect("validated row field count");
         if parse_required_u64(oversized, "row payload limit flag")? != 0 {
             return Err(SyncError::PayloadLimitExceeded(
-                "MySQL Outbox image pair exceeds the configured row limit or max_allowed_packet; recapture via external digests or increase the packet limit before retrying".into(),
+                "MySQL Outbox images exceed the configured row limit or max_allowed_packet; recapture via external digests or increase the packet limit before retrying".into(),
             ));
         }
         if parse_required_utf8_string(captured_peer, "sync_outbox.peer_node_id")? != peer_node_id {
@@ -500,9 +500,9 @@ impl MySql55Reader {
         let evidence = |key: &Option<PkPayload>,
                         image: &Option<RowPayload>,
                         base: Option<u64>,
-                        peer: Value| match (key, image, base, peer) {
-            (None, None, None, Value::NULL) => Ok(None),
-            (Some(key), Some(_), Some(base), peer) if base < event.event_id => {
+                        peer: Value, peer_row: Value| match (key, image, base, peer, peer_row) {
+            (None, None, None, Value::NULL, Value::NULL) => Ok(None),
+            (Some(key), Some(_), Some(base), peer, peer_row) if base < event.event_id => {
                 let mut baseline = std::collections::BTreeMap::from([(
                     scope.source_node_id.clone(),
                     RowVersion {
@@ -511,7 +511,7 @@ impl MySql55Reader {
                     },
                 )]);
                 let peer_image =
-                    decode_peer_baseline(peer, layout.fingerprint)?.map(|(version, image)| {
+                    decode_peer_baseline(peer, peer_row, layout)?.map(|(version, image)| {
                         baseline.insert(peer_node_id.to_owned(), version);
                         image
                     });
@@ -526,8 +526,8 @@ impl MySql55Reader {
                 "MySQL Outbox key, image and capture version disagree".into(),
             )),
         };
-        let old = evidence(&event.old_pk, &event.old_row_payload, old_base, old_peer)?;
-        let new = evidence(&event.new_pk, &event.new_row_payload, new_base, new_peer)?;
+        let old = evidence(&event.old_pk, &event.old_row_payload, old_base, old_peer, old_peer_row)?;
+        let new = evidence(&event.new_pk, &event.new_row_payload, new_base, new_peer, new_peer_row)?;
         let mut keys = Vec::new();
         match (old, new) {
             (Some(old), Some(new)) if old.key == new.key => {
@@ -834,13 +834,15 @@ fn consistent_read() -> TxOpts {
 // Two bounded PkPayloads, three UTF-8 identifiers, two peer baselines and framing.
 pub(crate) const POLL_PACKET_OVERHEAD: u64 =
     2 * MAX_PK_PAYLOAD_BYTES as u64 + 3 * 512 + 2 * 80 + 256;
+pub(crate) const POLL_IMAGE_COUNT: u64 = 4;
 
 fn decode_peer_baseline(
     value: Value,
-    fingerprint: MappingFingerprint,
+    peer_row: Value,
+    layout: &MySql55RowLayout,
 ) -> SyncResult<Option<(RowVersion, PeerImageEvidence)>> {
     let bytes = match value {
-        Value::NULL => return Ok(None),
+        Value::NULL if peer_row == Value::NULL => return Ok(None),
         Value::Bytes(bytes) if bytes.len() == 80 => bytes,
         _ => {
             return Err(SyncError::PayloadVerificationFailed(
@@ -850,19 +852,29 @@ fn decode_peer_baseline(
     };
     let generation = u64::from_be_bytes(bytes[..8].try_into().unwrap());
     let version = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-    if generation == 0 || bytes[16..48] != fingerprint.0 {
+    if generation == 0 || bytes[16..48] != layout.fingerprint.0 {
         return Err(SyncError::SchemaMismatch(
             "captured peer baseline has no generation or a different mapping fingerprint".into(),
         ));
     }
+    let digest = match &peer_row {
+        Value::Bytes(row) => Sha256::digest(row).into(),
+        Value::NULL => PeerImageEvidence::tombstone_digest(),
+        _ => return Err(SyncError::PayloadVerificationFailed("invalid captured MySQL peer row".into())),
+    };
+    if bytes[48..] != digest {
+        return Err(SyncError::PayloadVerificationFailed("captured MySQL peer row does not match its digest".into()));
+    }
+    let row = decode_row_image(peer_row, layout)?;
     Ok(Some((
         RowVersion {
             generation,
             version,
         },
         PeerImageEvidence {
-            mapping_fingerprint: fingerprint,
-            image_digest: bytes[48..].try_into().unwrap(),
+            mapping_fingerprint: layout.fingerprint,
+            image_digest: digest,
+            row,
         },
     )))
 }

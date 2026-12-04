@@ -238,7 +238,10 @@ fn bidirectional_action(
              IF {row_image} IS NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid or oversized Bifrost row payload'; END IF;\n\
              SET bifrost_{side}_base = COALESCE((SELECT `local_version` FROM {versions} WHERE {key_match} FOR UPDATE), 0);\n"
         ));
-        images.push_str(&format!("SET bifrost_{side}_peer = (SELECT `peer_baseline` FROM {versions} WHERE {key_match} FOR UPDATE);\n"));
+        images.push_str(&format!(
+            "SET bifrost_{side}_peer = (SELECT `peer_baseline` FROM {versions} WHERE {key_match} FOR UPDATE);\n\
+             SET bifrost_{side}_peer_row = (SELECT `peer_row_payload` FROM {versions} WHERE {key_match} FOR UPDATE);\n"
+        ));
         for (column, tag) in &capture.layout.columns {
             let reference = dialect.row_column(row, &column.name)?;
             if *tag == RowTypeTag::Text
@@ -253,6 +256,7 @@ fn bidirectional_action(
             "INSERT INTO {versions} (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`) \
              VALUES ({table}, {digest}, {pk}, {generation}, bifrost_event_id, {current}) \
              ON DUPLICATE KEY UPDATE `peer_baseline` = IF(`source_generation` = {generation} AND `key_payload` = {pk}, `peer_baseline`, NULL), \
+             `peer_row_payload` = IF(`source_generation` = {generation} AND `key_payload` = {pk}, `peer_row_payload`, NULL), \
              `key_payload` = VALUES(`key_payload`), `source_generation` = VALUES(`source_generation`), \
              `local_version` = VALUES(`local_version`), `current_image` = VALUES(`current_image`);\n"
         ));
@@ -261,11 +265,13 @@ fn bidirectional_action(
         } else {
             "@bifrost_peer_baseline"
         };
+        let peer_row = if row == TriggerRow::Old { "NULL" } else { "@bifrost_peer_row_payload" };
         invalidate.push_str(&format!(
-            "INSERT INTO {versions} (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`, `peer_baseline`) \
-             VALUES ({table}, {digest}, {pk}, {generation}, 0, 0, {confirmed_peer}) \
+            "INSERT INTO {versions} (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`, `peer_baseline`, `peer_row_payload`) \
+             VALUES ({table}, {digest}, {pk}, {generation}, 0, 0, {confirmed_peer}, {peer_row}) \
              ON DUPLICATE KEY UPDATE `local_version` = IF(`source_generation` = {generation} AND `key_payload` = {pk}, `local_version`, 0), \
-             `key_payload` = VALUES(`key_payload`), `source_generation` = {generation}, `current_image` = 0, `peer_baseline` = VALUES(`peer_baseline`);\n"
+             `key_payload` = VALUES(`key_payload`), `source_generation` = {generation}, `current_image` = 0, \
+             `peer_baseline` = VALUES(`peer_baseline`), `peer_row_payload` = VALUES(`peer_row_payload`);\n"
         ));
     }
     let qualified_scope = dialect.text_literal(&format!(
@@ -280,6 +286,9 @@ fn bidirectional_action(
         .map(|byte| format!("{byte:02x}"))
         .collect::<Vec<_>>()
         .join("");
+    let max_peer_row = capture.layout.payload.max_inline_row_bytes;
+    let overhead = super::reader::POLL_PACKET_OVERHEAD;
+    let image_count = super::reader::POLL_IMAGE_COUNT;
     Ok(format!(
         "DECLARE bifrost_old_row LONGBLOB DEFAULT NULL;\n\
          DECLARE bifrost_new_row LONGBLOB DEFAULT NULL;\n\
@@ -287,6 +296,8 @@ fn bidirectional_action(
          DECLARE bifrost_new_base BIGINT UNSIGNED DEFAULT NULL;\n\
          DECLARE bifrost_old_peer VARBINARY(80) DEFAULT NULL;\n\
          DECLARE bifrost_new_peer VARBINARY(80) DEFAULT NULL;\n\
+         DECLARE bifrost_old_peer_row LONGBLOB DEFAULT NULL;\n\
+         DECLARE bifrost_new_peer_row LONGBLOB DEFAULT NULL;\n\
          DECLARE bifrost_event_id BIGINT UNSIGNED;\n\
          DECLARE bifrost_writer BOOLEAN;\n\
          DECLARE bifrost_scoped BOOLEAN;\n\
@@ -311,12 +322,15 @@ fn bidirectional_action(
          END IF;\n\
          IF COALESCE(@bifrost_applying, 0) = 0 OR NOT bifrost_writer OR NOT bifrost_scoped OR NOT (BINARY @bifrost_applying <=> BINARY '1') THEN\n\
              {images}\
-             INSERT INTO {outbox} (`table_name`, `op_type`, `origin_node_id`, `peer_node_id`, `capture_generation`, `old_pk_payload`, `new_pk_payload`, `old_row_payload`, `new_row_payload`, `old_base_version`, `new_base_version`, `old_peer_baseline`, `new_peer_baseline`, `created_at`, `next_attempt_at`)\n\
-             VALUES ({table}, '{op}', bifrost_origin, {peer}, {generation}, bifrost_old_pk, bifrost_new_pk, bifrost_old_row, bifrost_new_row, bifrost_old_base, bifrost_new_base, bifrost_old_peer, bifrost_new_peer, UTC_TIMESTAMP(), UTC_TIMESTAMP());\n\
+             INSERT INTO {outbox} (`table_name`, `op_type`, `origin_node_id`, `peer_node_id`, `capture_generation`, `old_pk_payload`, `new_pk_payload`, `old_row_payload`, `new_row_payload`, `old_base_version`, `new_base_version`, `old_peer_baseline`, `new_peer_baseline`, `old_peer_row_payload`, `new_peer_row_payload`, `created_at`, `next_attempt_at`)\n\
+             VALUES ({table}, '{op}', bifrost_origin, {peer}, {generation}, bifrost_old_pk, bifrost_new_pk, bifrost_old_row, bifrost_new_row, bifrost_old_base, bifrost_new_base, bifrost_old_peer, bifrost_new_peer, bifrost_old_peer_row, bifrost_new_peer_row, UTC_TIMESTAMP(), UTC_TIMESTAMP());\n\
              SET bifrost_event_id = LAST_INSERT_ID();\n\
              {record_versions}\
          ELSE\n\
-             IF NOT (OCTET_LENGTH(@bifrost_peer_baseline) <=> 80) OR NOT (BINARY SUBSTRING(@bifrost_peer_baseline, 17, 32) <=> X'{fingerprint}') THEN\n\
+             IF NOT (OCTET_LENGTH(@bifrost_peer_baseline) <=> 80) OR NOT (BINARY SUBSTRING(@bifrost_peer_baseline, 17, 32) <=> X'{fingerprint}')\n\
+                OR NOT (('{op}' = 'D') <=> (@bifrost_peer_row_payload IS NULL))\n\
+                OR NOT (SUBSTRING(@bifrost_peer_baseline, 49, 32) <=> UNHEX(SHA2(COALESCE(@bifrost_peer_row_payload, 'bifrost/tombstone/v1'), 256)))\n\
+                OR COALESCE(OCTET_LENGTH(@bifrost_peer_row_payload), 0) > LEAST({max_peer_row}, GREATEST(0, FLOOR((CAST(@@SESSION.max_allowed_packet AS SIGNED) - {overhead}) / {image_count}))) THEN\n\
                  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Missing or invalid Bifrost peer baseline';\n\
              END IF;\n\
              {invalidate}\

@@ -204,7 +204,8 @@ async fn exercise_bidirectional_fixture(
         ensure!(matches!(incompatible.verify(&mut install, &table, &scope).await, Err(TriggerError::Conflict(_))));
         install.query_drop("CREATE TABLE nested_items (id BIGINT PRIMARY KEY) ENGINE=InnoDB").await?;
         let nested_table = inspector.preflight_table(schema, "nested_items").await?;
-        let nested_layout = MySql55RowLayout::new(&nested_table, &["id"], fingerprint, PayloadConfig::default())?;
+        let nested_payload = PayloadConfig { max_inline_row_bytes: 64 * 1024 * 1024, ..PayloadConfig::default() };
+        let nested_layout = MySql55RowLayout::new(&nested_table, &["id"], fingerprint, nested_payload)?;
         TriggerManager::new(schema)?.with_bidirectional_capture(BidirectionalCapture { layout: nested_layout.clone(), ..capture })
             .install(&mut install, &nested_table, &scope).await?;
         install.query_drop("CREATE TRIGGER fixture_nested BEFORE UPDATE ON items FOR EACH ROW BEGIN IF NEW.note = 'nested' THEN INSERT INTO nested_items VALUES (NEW.id); END IF; END").await?;
@@ -349,10 +350,11 @@ async fn exercise_bidirectional_capture(
     applying
         .query_drop("SET @bifrost_applying = 0, @bifrost_origin_node = 'pg'")
         .await?;
-    let peer_image = PeerImageEvidence {
-        mapping_fingerprint: fingerprint,
-        image_digest: Sha256::digest(&raw).into(),
-    };
+    let limits = RowPayloadLimits { max_columns: 4, max_column_bytes: 140, max_row_bytes: 140 };
+    let mut peer_row = expected.clone();
+    peer_row.columns[2].value = RowColumnValue::Inline(Vec::new());
+    let peer_bytes = peer_row.encode(limits)?;
+    let peer_image = confirmed_peer_image(peer_row.clone(), &peer_bytes);
     let guard = ApplyStatement {
         schema: &context.apply_context().scope.pipeline_id,
         table: "items",
@@ -364,7 +366,7 @@ async fn exercise_bidirectional_capture(
             generation: 13,
             version: 21,
         },
-        peer_image,
+        peer_image: &peer_image,
     };
     let update = "UPDATE items SET note = '' WHERE id = 1 AND note IS NULL";
     applying.query_drop("START TRANSACTION").await?;
@@ -397,11 +399,11 @@ async fn exercise_bidirectional_capture(
     context.validate_event(&captured)?;
     let evidence = &captured.causality.as_ref().context("causal evidence")?.keys[0];
     ensure!(
-        evidence.baseline["pg"] == guard.peer_version && evidence.peer_image == Some(peer_image)
+        evidence.baseline["pg"] == guard.peer_version && evidence.peer_image.as_ref() == Some(&peer_image)
     );
-    let (old_peer, new_peer): (Vec<u8>, Vec<u8>) = business
+    let (old_peer, new_peer, old_peer_row, new_peer_row): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = business
         .exec_first(
-            "SELECT old_peer_baseline, new_peer_baseline FROM sync_outbox WHERE id = ?",
+            "SELECT old_peer_baseline, new_peer_baseline, old_peer_row_payload, new_peer_row_payload FROM sync_outbox WHERE id = ?",
             (captured.event_id,),
         )
         .await?
@@ -412,6 +414,7 @@ async fn exercise_bidirectional_capture(
     peer_wire.extend(fingerprint.0);
     peer_wire.extend(peer_image.image_digest);
     ensure!(old_peer == peer_wire && new_peer == peer_wire);
+    ensure!(old_peer_row == peer_bytes && new_peer_row == peer_bytes);
     let batch = ApplyBatch::new(
         context.apply_context().scope.clone(),
         vec![captured.clone()],
@@ -451,15 +454,15 @@ async fn exercise_bidirectional_capture(
         .await?;
     ensure!(pending == Some(0));
 
+    peer_row.columns[1].value = RowColumnValue::Inline(b"peer-next".to_vec());
+    let refreshed_bytes = peer_row.encode(limits)?;
+    let refreshed_image = confirmed_peer_image(peer_row, &refreshed_bytes);
     let refreshed_guard = ApplyStatement {
         peer_version: RowVersion {
             generation: 13,
             version: 22,
         },
-        peer_image: PeerImageEvidence {
-            mapping_fingerprint: fingerprint,
-            image_digest: Sha256::digest(b"different confirmed peer image").into(),
-        },
+        peer_image: &refreshed_image,
         ..guard
     };
     let (applying, changed) = execute_guarded_statement(
@@ -554,9 +557,14 @@ async fn exercise_bidirectional_capture(
             .value
             == RowColumnValue::Inline(vec![0, 255])
     );
+    let mut nested_row = replica.new_row_payload.clone().context("replica row for nested proof")?;
+    nested_row.columns[2].value = RowColumnValue::Inline(b"nested".to_vec());
+    let nested_bytes = nested_row.encode(limits)?;
+    let nested_image = confirmed_peer_image(nested_row, &nested_bytes);
     let nested_guard = ApplyStatement {
         old_key: Some(&key),
         new_key: Some(&key),
+        peer_image: &nested_image,
         ..guard
     };
     let (mut applying, stale) = execute_guarded_statement(
@@ -646,12 +654,16 @@ async fn exercise_bidirectional_capture(
 }
 
 async fn assert_clean_guard(conn: &mut Conn) -> Result<()> {
-    let clean: Option<u8> = conn.query_first("SELECT @bifrost_applying IS NULL AND @bifrost_origin_node IS NULL AND @bifrost_apply_table IS NULL AND @bifrost_peer_baseline IS NULL").await?;
+    let clean: Option<u8> = conn.query_first("SELECT @bifrost_applying IS NULL AND @bifrost_origin_node IS NULL AND @bifrost_apply_table IS NULL AND @bifrost_peer_baseline IS NULL AND @bifrost_peer_row_payload IS NULL").await?;
     ensure!(
         clean == Some(1),
         "guard state leaked into a reused or reconnected session"
     );
     Ok(())
+}
+
+fn confirmed_peer_image(row: RowPayload, encoded: &[u8]) -> PeerImageEvidence {
+    PeerImageEvidence { mapping_fingerprint: row.mapping_fingerprint, image_digest: Sha256::digest(encoded).into(), row: Some(row) }
 }
 
 async fn exercise_capture_migration(
@@ -747,11 +759,11 @@ async fn verify_paired_packet_budget(
         .query_first("SELECT @@SESSION.max_allowed_packet")
         .await?
         .context("session packet limit")?;
-    let each = packet / 2 + 1;
-    conn.exec_drop("INSERT INTO sync_outbox (table_name, op_type, origin_node_id, peer_node_id, capture_generation, old_row_payload, new_row_payload, created_at, next_attempt_at) VALUES ('items', 'U', 'mysql', 'pg', ?, REPEAT(X'41', ?), REPEAT(X'42', ?), UTC_TIMESTAMP(), UTC_TIMESTAMP())", (GENERATION, each, each)).await?;
+    let each = packet / 4 + 1;
+    conn.exec_drop("INSERT INTO sync_outbox (table_name, op_type, origin_node_id, peer_node_id, capture_generation, old_row_payload, new_row_payload, old_peer_row_payload, new_peer_row_payload, created_at, next_attempt_at) VALUES ('nested_items', 'U', 'mysql', 'pg', ?, REPEAT(X'41', ?), REPEAT(X'42', ?), REPEAT(X'43', ?), REPEAT(X'44', ?), UTC_TIMESTAMP(), UTC_TIMESTAMP())", (GENERATION, each, each, each, each)).await?;
     let id = conn.last_insert_id().context("oversized fixture ID")?;
-    let stored: Option<(u64, u64, u8)> = conn.exec_first("SELECT OCTET_LENGTH(old_row_payload), OCTET_LENGTH(new_row_payload), status FROM sync_outbox WHERE id = ?", (id,)).await?;
-    ensure!(stored == Some((each, each, 0)));
+    let stored: Option<(u64, u64, u64, u64, u8)> = conn.exec_first("SELECT OCTET_LENGTH(old_row_payload), OCTET_LENGTH(new_row_payload), OCTET_LENGTH(old_peer_row_payload), OCTET_LENGTH(new_peer_row_payload), status FROM sync_outbox WHERE id = ?", (id,)).await?;
+    ensure!(stored == Some((each, each, each, each, 0)));
     let result = source.poll_bidirectional(context, 10).await;
     conn.exec_drop(
         "UPDATE sync_outbox SET status = 1 WHERE id = ? AND status = 0",

@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::metadata::MappingFingerprint;
 use super::models::{OpType, PkPayload, SourceGeneration};
+use super::row_payload::RowPayload;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,16 +53,23 @@ pub struct RowVersion {
 pub struct KeyVersionEvidence {
     pub key: PkPayload,
     pub baseline: BTreeMap<String, RowVersion>,
-    /// Digest of the peer image (or tombstone) that was actually incorporated for this key.
+    /// The confirmed peer image or tombstone that was incorporated for this key.
     pub peer_image: Option<PeerImageEvidence>,
     /// Local node's new version. Its generation is `OutboxEvent::source_generation`.
     pub new_version: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerImageEvidence {
     pub mapping_fingerprint: MappingFingerprint,
     pub image_digest: [u8; 32],
+    pub row: Option<RowPayload>,
+}
+
+impl PeerImageEvidence {
+    pub fn tombstone_digest() -> [u8; 32] {
+        Sha256::digest(b"bifrost/tombstone/v1").into()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

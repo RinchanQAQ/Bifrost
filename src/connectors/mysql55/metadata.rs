@@ -130,12 +130,12 @@ impl MySql55MetadataInspector {
             .await?;
         config.check_shared_pk_collision_risk(&table.table_name, &mysql_key, peer_key)?;
         let limits = self.inspect_mysql_packet_limits().await?;
-        let pair = budget
+        let images = budget
             .encoded_row_bytes
-            .saturating_mul(2)
+            .saturating_mul(super::reader::POLL_IMAGE_COUNT)
             .saturating_add(super::reader::POLL_PACKET_OVERHEAD);
-        if pair > limits.source_max_allowed_packet {
-            return Err(SyncError::PayloadLimitExceeded("MySQL old/new image pair plus protocol envelope exceeds max_allowed_packet; configure external digests or a larger packet budget".into()));
+        if images > limits.source_max_allowed_packet {
+            return Err(SyncError::PayloadLimitExceeded("MySQL local and peer image pairs plus the protocol envelope exceed max_allowed_packet; configure external digests or a larger packet budget".into()));
         }
         config.payload.check_mysql_packet_budget(limits, budget)
     }
