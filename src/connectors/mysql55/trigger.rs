@@ -265,7 +265,11 @@ fn bidirectional_action(
         } else {
             "@bifrost_peer_baseline"
         };
-        let peer_row = if row == TriggerRow::Old { "NULL" } else { "@bifrost_peer_row_payload" };
+        let peer_row = if row == TriggerRow::Old {
+            "NULL"
+        } else {
+            "@bifrost_peer_row_payload"
+        };
         invalidate.push_str(&format!(
             "INSERT INTO {versions} (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`, `peer_baseline`, `peer_row_payload`) \
              VALUES ({table}, {digest}, {pk}, {generation}, 0, 0, {confirmed_peer}, {peer_row}) \

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::config::TableConfig;
 use crate::core::conflict::{KeyVersionEvidence, PeerImageEvidence};
 use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind};
-use crate::core::metadata::{ColumnSchema, MappingFingerprint, TableSchema};
+use crate::core::metadata::{ColumnSchema, TableSchema};
 use crate::core::models::{
     AffectedKey, ChangeRow, EventCausality, EventChangeMapping, EventScope, MAX_PK_COMPONENTS,
     MAX_PK_PAYLOAD_BYTES, OpType, OutboxEvent, OutboxWatermark, PkComponent, PkPayload, RowPayload,
@@ -376,12 +376,21 @@ impl MySql55Reader {
             return Ok(Vec::new());
         }
         let outbox = quote_qualified_table(&self.schema_name, &self.outbox_table)?;
-        let images = ["old_row_payload", "new_row_payload", "old_peer_row_payload", "new_peer_row_payload"];
+        let images = [
+            "old_row_payload",
+            "new_row_payload",
+            "old_peer_row_payload",
+            "new_peer_row_payload",
+        ];
         let lengths = images.map(|image| format!("COALESCE(OCTET_LENGTH(`{image}`), 0)"));
         let all_lengths = lengths.join(" + ");
-        let each_length = lengths.map(|len| format!("{len} <= {max_row}")).join(" AND ");
+        let each_length = lengths
+            .map(|len| format!("{len} <= {max_row}"))
+            .join(" AND ");
         let fits = format!("{all_lengths} <= ? AND {each_length}");
-        let bounded_images = images.map(|image| format!("IF({fits}, `{image}`, NULL)")).join(", ");
+        let bounded_images = images
+            .map(|image| format!("IF({fits}, `{image}`, NULL)"))
+            .join(", ");
         let sql = format!(
             "SELECT `id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, \
              `origin_node_id`, `peer_node_id`, `capture_generation`, {bounded_images}, \
@@ -413,7 +422,11 @@ impl MySql55Reader {
             .exec(
                 sql,
                 (
-                    image_budget, image_budget, image_budget, image_budget, image_budget,
+                    image_budget,
+                    image_budget,
+                    image_budget,
+                    image_budget,
+                    image_budget,
                     limit,
                 ),
             )
@@ -497,37 +510,51 @@ impl MySql55Reader {
         event.new_row_payload = decode_row_image(new, layout)?;
         let old_base = parse_optional_u64(old_base, "old_base_version")?;
         let new_base = parse_optional_u64(new_base, "new_base_version")?;
-        let evidence = |key: &Option<PkPayload>,
-                        image: &Option<RowPayload>,
-                        base: Option<u64>,
-                        peer: Value, peer_row: Value| match (key, image, base, peer, peer_row) {
-            (None, None, None, Value::NULL, Value::NULL) => Ok(None),
-            (Some(key), Some(_), Some(base), peer, peer_row) if base < event.event_id => {
-                let mut baseline = std::collections::BTreeMap::from([(
-                    scope.source_node_id.clone(),
-                    RowVersion {
-                        generation: scope.source_generation,
-                        version: base,
-                    },
-                )]);
-                let peer_image =
-                    decode_peer_baseline(peer, peer_row, layout)?.map(|(version, image)| {
-                        baseline.insert(peer_node_id.to_owned(), version);
-                        image
-                    });
-                Ok(Some(KeyVersionEvidence {
-                    key: key.clone(),
-                    baseline,
-                    peer_image,
-                    new_version: event.event_id,
-                }))
-            }
-            _ => Err(SyncError::PayloadVerificationFailed(
-                "MySQL Outbox key, image and capture version disagree".into(),
-            )),
-        };
-        let old = evidence(&event.old_pk, &event.old_row_payload, old_base, old_peer, old_peer_row)?;
-        let new = evidence(&event.new_pk, &event.new_row_payload, new_base, new_peer, new_peer_row)?;
+        let evidence =
+            |key: &Option<PkPayload>,
+             image: &Option<RowPayload>,
+             base: Option<u64>,
+             peer: Value,
+             peer_row: Value| match (key, image, base, peer, peer_row) {
+                (None, None, None, Value::NULL, Value::NULL) => Ok(None),
+                (Some(key), Some(_), Some(base), peer, peer_row) if base < event.event_id => {
+                    let mut baseline = std::collections::BTreeMap::from([(
+                        scope.source_node_id.clone(),
+                        RowVersion {
+                            generation: scope.source_generation,
+                            version: base,
+                        },
+                    )]);
+                    let peer_image =
+                        decode_peer_baseline(peer, peer_row, layout)?.map(|(version, image)| {
+                            baseline.insert(peer_node_id.to_owned(), version);
+                            image
+                        });
+                    Ok(Some(KeyVersionEvidence {
+                        key: key.clone(),
+                        baseline,
+                        peer_image,
+                        new_version: event.event_id,
+                    }))
+                }
+                _ => Err(SyncError::PayloadVerificationFailed(
+                    "MySQL Outbox key, image and capture version disagree".into(),
+                )),
+            };
+        let old = evidence(
+            &event.old_pk,
+            &event.old_row_payload,
+            old_base,
+            old_peer,
+            old_peer_row,
+        )?;
+        let new = evidence(
+            &event.new_pk,
+            &event.new_row_payload,
+            new_base,
+            new_peer,
+            new_peer_row,
+        )?;
         let mut keys = Vec::new();
         match (old, new) {
             (Some(old), Some(new)) if old.key == new.key => {
@@ -860,10 +887,16 @@ fn decode_peer_baseline(
     let digest = match &peer_row {
         Value::Bytes(row) => Sha256::digest(row).into(),
         Value::NULL => PeerImageEvidence::tombstone_digest(),
-        _ => return Err(SyncError::PayloadVerificationFailed("invalid captured MySQL peer row".into())),
+        _ => {
+            return Err(SyncError::PayloadVerificationFailed(
+                "invalid captured MySQL peer row".into(),
+            ));
+        }
     };
     if bytes[48..] != digest {
-        return Err(SyncError::PayloadVerificationFailed("captured MySQL peer row does not match its digest".into()));
+        return Err(SyncError::PayloadVerificationFailed(
+            "captured MySQL peer row does not match its digest".into(),
+        ));
     }
     let row = decode_row_image(peer_row, layout)?;
     Ok(Some((

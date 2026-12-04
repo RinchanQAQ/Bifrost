@@ -265,9 +265,9 @@ async fn exercise_bidirectional_capture(
             && event.old_row_payload.is_none()
     );
     let sha256 = Sha256::digest(&bytes).into();
-    let expected = RowPayload {
-        mapping_fingerprint: fingerprint,
-        columns: vec![
+    let expected = RowPayload::new(
+        fingerprint,
+        vec![
             RowColumn {
                 type_tag: RowTypeTag::I64,
                 value: RowColumnValue::Inline(b"1".to_vec()),
@@ -288,7 +288,7 @@ async fn exercise_bidirectional_capture(
                 },
             },
         ],
-    };
+    );
     ensure!(event.new_row_payload.as_ref() == Some(&expected));
     let raw: Vec<u8> = business
         .exec_first(
@@ -350,7 +350,11 @@ async fn exercise_bidirectional_capture(
     applying
         .query_drop("SET @bifrost_applying = 0, @bifrost_origin_node = 'pg'")
         .await?;
-    let limits = RowPayloadLimits { max_columns: 4, max_column_bytes: 140, max_row_bytes: 140 };
+    let limits = RowPayloadLimits {
+        max_columns: 4,
+        max_column_bytes: 140,
+        max_row_bytes: 140,
+    };
     let mut peer_row = expected.clone();
     peer_row.columns[2].value = RowColumnValue::Inline(Vec::new());
     let peer_bytes = peer_row.encode(limits)?;
@@ -399,7 +403,8 @@ async fn exercise_bidirectional_capture(
     context.validate_event(&captured)?;
     let evidence = &captured.causality.as_ref().context("causal evidence")?.keys[0];
     ensure!(
-        evidence.baseline["pg"] == guard.peer_version && evidence.peer_image.as_ref() == Some(&peer_image)
+        evidence.baseline["pg"] == guard.peer_version
+            && evidence.peer_image.as_ref() == Some(&peer_image)
     );
     let (old_peer, new_peer, old_peer_row, new_peer_row): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = business
         .exec_first(
@@ -557,7 +562,10 @@ async fn exercise_bidirectional_capture(
             .value
             == RowColumnValue::Inline(vec![0, 255])
     );
-    let mut nested_row = replica.new_row_payload.clone().context("replica row for nested proof")?;
+    let mut nested_row = replica
+        .new_row_payload
+        .clone()
+        .context("replica row for nested proof")?;
     nested_row.columns[2].value = RowColumnValue::Inline(b"nested".to_vec());
     let nested_bytes = nested_row.encode(limits)?;
     let nested_image = confirmed_peer_image(nested_row, &nested_bytes);
@@ -663,7 +671,11 @@ async fn assert_clean_guard(conn: &mut Conn) -> Result<()> {
 }
 
 fn confirmed_peer_image(row: RowPayload, encoded: &[u8]) -> PeerImageEvidence {
-    PeerImageEvidence { mapping_fingerprint: row.mapping_fingerprint, image_digest: Sha256::digest(encoded).into(), row: Some(row) }
+    PeerImageEvidence {
+        mapping_fingerprint: row.mapping_fingerprint,
+        image_digest: Sha256::digest(encoded).into(),
+        row: Some(row),
+    }
 }
 
 async fn exercise_capture_migration(

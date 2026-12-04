@@ -625,16 +625,16 @@ impl BidirectionalApplyContext {
                     .baseline
                     .get(self.target_node_id())
                     .is_some_and(|peer| peer.generation != 0)
-                || !evidence
-                    .peer_image
-                    .as_ref()
-                    .is_some_and(|peer| {
-                        peer.mapping_fingerprint == image.mapping_fingerprint
-                            && peer.row.as_ref().map_or_else(
-                                || peer.image_digest == crate::core::conflict::PeerImageEvidence::tombstone_digest(),
-                                |row| row.mapping_fingerprint == peer.mapping_fingerprint,
-                            )
-                    })
+                || !evidence.peer_image.as_ref().is_some_and(|peer| {
+                    peer.mapping_fingerprint == image.mapping_fingerprint
+                        && peer.row.as_ref().map_or_else(
+                            || {
+                                peer.image_digest
+                                    == crate::core::conflict::PeerImageEvidence::tombstone_digest()
+                            },
+                            |row| row.mapping_fingerprint == peer.mapping_fingerprint,
+                        )
+                })
                 || !baseline.is_some_and(|version| {
                     version.generation == event.source_generation
                         && version.version < evidence.new_version
@@ -1045,13 +1045,13 @@ mod tests {
         };
         let context = BidirectionalApplyContext::new(apply.clone(), "mysql".into()).unwrap();
         let mut event = outbox_event(7, 1);
-        let old_image = RowPayload {
-            mapping_fingerprint: MappingFingerprint([0; 32]),
-            columns: vec![RowColumn {
+        let old_image = RowPayload::new(
+            MappingFingerprint([0; 32]),
+            vec![RowColumn {
                 type_tag: RowTypeTag::U64,
                 value: RowColumnValue::Inline(vec![7]),
             }],
-        };
+        );
         let mut new_image = old_image.clone();
         new_image.columns[0].value = RowColumnValue::Inline(vec![8]);
         event.old_row_payload = Some(old_image);

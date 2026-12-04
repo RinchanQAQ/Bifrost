@@ -75,13 +75,47 @@ pub struct RowPayloadLimits {
 /// in mapping order. Each column has a type tag, representation tag (0=NULL, 1=inline,
 /// 2=external), and a big-endian u32 encoded body length. External bodies contain a
 /// big-endian u64 logical byte length followed by the 32-byte SHA-256 digest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RowPayload {
     pub mapping_fingerprint: MappingFingerprint,
     pub columns: Vec<RowColumn>,
+    /// Exact bytes this image was decoded from, when it came from the wire. Keeping the
+    /// original bytes lets capture and apply pass a peer image through without re-encoding
+    /// it. Manually constructed images leave this unset and are encoded on demand.
+    wire: Option<Vec<u8>>,
 }
 
+impl PartialEq for RowPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.mapping_fingerprint == other.mapping_fingerprint && self.columns == other.columns
+    }
+}
+
+impl Eq for RowPayload {}
+
 impl RowPayload {
+    /// Construct a canonical image without wire provenance. Equality and encoding ignore
+    /// provenance, so this behaves like a decoded image with identical columns.
+    pub fn new(mapping_fingerprint: MappingFingerprint, columns: Vec<RowColumn>) -> Self {
+        Self {
+            mapping_fingerprint,
+            columns,
+            wire: None,
+        }
+    }
+
+    /// Bytes this image was decoded from, if any. Do not re-encode an image that carries them.
+    pub fn wire_bytes(&self) -> Option<&[u8]> {
+        self.wire.as_deref()
+    }
+
+    /// Attach the exact wire bytes an image was read from. The caller must ensure they decode
+    /// to this same image under the mapping limits.
+    pub fn with_wire(mut self, wire: impl Into<Vec<u8>>) -> Self {
+        self.wire = Some(wire.into());
+        self
+    }
+
     pub fn encode(&self, limits: RowPayloadLimits) -> SyncResult<Vec<u8>> {
         let count = check_column_count(self.columns.len(), limits)?;
         let mut size = ROW_HEADER_BYTES;
@@ -188,6 +222,7 @@ impl RowPayload {
         Ok(Self {
             mapping_fingerprint: *expected_fingerprint,
             columns,
+            wire: Some(bytes.to_vec()),
         })
     }
 
@@ -337,9 +372,9 @@ mod tests {
     #[test]
     fn row_payload_distinguishes_null_empty_binary_and_external_values() {
         let fingerprint = MappingFingerprint([3; 32]);
-        let row = RowPayload {
-            mapping_fingerprint: fingerprint,
-            columns: vec![
+        let row = RowPayload::new(
+            fingerprint,
+            vec![
                 RowColumn {
                     type_tag: RowTypeTag::Text,
                     value: RowColumnValue::Null,
@@ -356,7 +391,7 @@ mod tests {
                     },
                 },
             ],
-        };
+        );
         let mut expected = vec![1, 0, 3];
         expected.extend([3; 32]);
         expected.extend([3, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0]);
@@ -376,13 +411,13 @@ mod tests {
     #[test]
     fn row_payload_rejects_invalid_headers_bodies_and_budgets() {
         let fingerprint = MappingFingerprint([1; 32]);
-        let row = RowPayload {
-            mapping_fingerprint: fingerprint,
-            columns: vec![RowColumn {
+        let row = RowPayload::new(
+            fingerprint,
+            vec![RowColumn {
                 type_tag: RowTypeTag::Bytes,
                 value: RowColumnValue::Inline(vec![0, 0xff]),
             }],
-        };
+        );
         let encoded = row.encode(LIMITS).unwrap();
         assert_eq!(
             RowPayload::decode(&encoded, &fingerprint, LIMITS).unwrap(),
@@ -534,6 +569,12 @@ mod tests {
         );
         assert_eq!(row.columns[8].value, RowColumnValue::Null);
         assert_eq!(row.columns[9].value, RowColumnValue::Null);
+        // The decoded image carries the exact capture bytes, and encoding is identical to them.
+        assert_eq!(row.wire_bytes(), Some(bytes.as_slice()));
         assert_eq!(row.encode(limits).unwrap(), bytes);
+        assert_eq!(
+            row,
+            RowPayload::decode(&bytes, &MappingFingerprint([0x42; 32]), limits).unwrap()
+        );
     }
 }

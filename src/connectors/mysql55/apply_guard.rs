@@ -93,15 +93,52 @@ impl ApplyStatement<'_> {
         let encode_key = |key: Option<&PkPayload>| -> SyncResult<Value> {
             Ok(key.map(PkPayload::encode).transpose()?.into())
         };
-        let bytes = self.peer_image.row.as_ref().map(|row| {
-            if row.mapping_fingerprint != self.peer_image.mapping_fingerprint {
-                return Err(SyncError::SchemaMismatch("peer row does not match the guarded mapping".into()));
+        let bytes = match (&self.peer_image.row, self.op) {
+            (None, OpType::Delete) => None,
+            (None, _) => {
+                return Err(SyncError::PayloadVerificationFailed(
+                    "guarded MySQL write is missing its confirmed peer row".into(),
+                ));
             }
-            row.encode(RowPayloadLimits { max_columns: u16::MAX, max_column_bytes: u32::MAX as usize, max_row_bytes: u32::MAX as usize })
-        }).transpose()?;
-        let digest = bytes.as_ref().map_or_else(PeerImageEvidence::tombstone_digest, |bytes| Sha256::digest(bytes).into());
-        if digest != self.peer_image.image_digest || (self.op == OpType::Delete) != bytes.is_none() {
-            return Err(SyncError::PayloadVerificationFailed("guarded MySQL write has inconsistent peer row evidence".into()));
+            (Some(_row), OpType::Delete) => {
+                return Err(SyncError::PayloadVerificationFailed(
+                    "guarded MySQL delete must not carry a peer row".into(),
+                ));
+            }
+            (Some(row), _) => {
+                if row.mapping_fingerprint != self.peer_image.mapping_fingerprint {
+                    return Err(SyncError::SchemaMismatch(
+                        "peer row does not match the guarded mapping".into(),
+                    ));
+                }
+                // Prefer the exact captured bytes so a peer image read from the Outbox is
+                // applied without a second encoding. A caller may have modified a decoded
+                // image in place, which leaves its retained wire bytes stale, so only trust
+                // them when they still hash to the confirmed peer evidence.
+                let wire_matches = row.wire_bytes().is_some_and(|wire| {
+                    let digest: [u8; 32] = Sha256::digest(wire).into();
+                    digest == self.peer_image.image_digest
+                });
+                Some(if wire_matches {
+                    row.wire_bytes().expect("checked wire bytes").to_vec()
+                } else {
+                    row.encode(RowPayloadLimits {
+                        max_columns: u16::MAX,
+                        max_column_bytes: u32::MAX as usize,
+                        max_row_bytes: u32::MAX as usize,
+                    })?
+                })
+            }
+        };
+        let digest = bytes
+            .as_ref()
+            .map_or_else(PeerImageEvidence::tombstone_digest, |bytes| {
+                Sha256::digest(bytes).into()
+            });
+        if digest != self.peer_image.image_digest {
+            return Err(SyncError::PayloadVerificationFailed(
+                "guarded MySQL write has inconsistent peer row evidence".into(),
+            ));
         }
         let mut peer = Vec::with_capacity(80);
         peer.extend(self.peer_version.generation.to_be_bytes());

@@ -1712,9 +1712,9 @@ async fn poc_bi_2_inner(
     assert_eq!(mysql_bytes_rows.len(), 2);
     assert_eq!(pg_bytes_rows.len(), 2);
 
-    let expected_row1 = RowPayload {
-        mapping_fingerprint: MappingFingerprint(regular_fp),
-        columns: vec![
+    let expected_row1 = RowPayload::new(
+        MappingFingerprint(regular_fp),
+        vec![
             field_i64(Some(i64::MIN)),
             field_u64(Some(u64::MAX)),
             field_decimal(Some("12345678901234567890.12345678")),
@@ -1726,10 +1726,10 @@ async fn poc_bi_2_inner(
             field_utf8(None, None),
             field_bytes(None, None),
         ],
-    };
-    let expected_row2 = RowPayload {
-        mapping_fingerprint: MappingFingerprint(regular_fp),
-        columns: vec![
+    );
+    let expected_row2 = RowPayload::new(
+        MappingFingerprint(regular_fp),
+        vec![
             field_i64(Some(i64::MAX)),
             field_u64(Some(0)),
             field_decimal(Some("-0.00010000")),
@@ -1741,7 +1741,7 @@ async fn poc_bi_2_inner(
             field_utf8(Some(""), None),
             field_bytes(Some(&[]), None),
         ],
-    };
+    );
 
     // Byte-for-byte identity across MySQL 5.5 Trigger == PG 18 Trigger == Rust encoder!
     let golden = include_str!("../src/core/fixtures/row_payload_v1.hex").trim();
@@ -1751,23 +1751,23 @@ async fn poc_bi_2_inner(
         .poll_bidirectional(&regular_scope, PG_NODE_ID, 2)
         .await?;
     assert_eq!(mysql_events.len(), 2);
+    // BLOCKER-2: the reader must hand back the exact captured bytes, not a re-encoded copy.
+    // Assert the wire bytes themselves equal the Trigger bytes and the shared golden vector.
+    let reader_row = mysql_events[0].new_row_payload.as_ref().unwrap();
+    let reader_wire = reader_row
+        .wire_bytes()
+        .expect("reader row must retain its captured wire bytes");
+    assert_eq!(reader_wire, mysql_bytes_rows[0].as_slice());
+    assert_eq!(hex_encode(reader_wire), golden);
+    assert_eq!(reader_wire, pg_bytes_rows[0].as_slice());
+    let pg_row = decode_payload(&pg_bytes_rows[0], &regular_fp, &regular_tags, 65_536)?;
     assert_eq!(
-        hex_encode(
-            &mysql_events[0]
-                .new_row_payload
-                .as_ref()
-                .unwrap()
-                .encode(ROW_LIMITS)?
-        ),
-        golden
+        pg_row
+            .wire_bytes()
+            .expect("decoded PG row must retain its wire bytes"),
+        pg_bytes_rows[0].as_slice()
     );
-    assert_eq!(
-        hex_encode(
-            &decode_payload(&pg_bytes_rows[0], &regular_fp, &regular_tags, 65_536)?
-                .encode(ROW_LIMITS)?
-        ),
-        golden
-    );
+    assert_eq!(hex_encode(pg_row.wire_bytes().unwrap()), golden);
     assert_eq!(mysql_bytes_rows[0], pg_bytes_rows[0]);
     assert_eq!(mysql_bytes_rows[0], expected_row1.encode(ROW_LIMITS)?);
     assert_eq!(mysql_bytes_rows[1], pg_bytes_rows[1]);
@@ -2647,16 +2647,16 @@ struct Bi3Event {
 }
 
 fn encode_account_row(fp: &[u8; 32], row: &AccountRow) -> Result<Vec<u8>> {
-    RowPayload {
-        mapping_fingerprint: MappingFingerprint(*fp),
-        columns: vec![
+    RowPayload::new(
+        MappingFingerprint(*fp),
+        vec![
             field_i64(Some(row.id)),
             field_utf8(Some(&row.owner_name), None),
             field_decimal(Some(&format!("{:.2}", row.balance))),
             field_utf8(Some(&row.status), None),
             field_utf8(row.note.as_deref(), None),
         ],
-    }
+    )
     .encode(ROW_LIMITS)
     .map_err(Into::into)
 }
