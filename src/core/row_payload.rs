@@ -8,9 +8,9 @@ use super::metadata::MappingFingerprint;
 use super::models::{AffectedKey, EventIdentity, EventScope};
 
 pub const ROW_PAYLOAD_VERSION: u8 = 1;
-const ROW_HEADER_BYTES: usize = 1 + 2 + 32;
-const COLUMN_HEADER_BYTES: usize = 1 + 1 + 4;
-const EXTERNAL_DIGEST_BYTES: usize = 8 + 32;
+pub const ROW_HEADER_BYTES: usize = 1 + 2 + 32;
+pub const COLUMN_HEADER_BYTES: usize = 1 + 1 + 4;
+pub const EXTERNAL_DIGEST_BYTES: usize = 8 + 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -493,5 +493,47 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn row_payload_v1_matches_shared_golden_vector() {
+        let golden = include_str!("fixtures/row_payload_v1.hex")
+            .trim()
+            .as_bytes();
+        let bytes: Vec<u8> = golden
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let limits = RowPayloadLimits {
+            max_columns: 10,
+            ..LIMITS
+        };
+        let limits = RowPayloadLimits {
+            max_row_bytes: 1024,
+            ..limits
+        };
+        let row = RowPayload::decode(&bytes, &MappingFingerprint([0x42; 32]), limits).unwrap();
+        row.validate_column_types(&[
+            RowTypeTag::I64,
+            RowTypeTag::U64,
+            RowTypeTag::Decimal,
+            RowTypeTag::Text,
+            RowTypeTag::Bytes,
+            RowTypeTag::Date,
+            RowTypeTag::DateTime,
+            RowTypeTag::Timestamp,
+            RowTypeTag::Text,
+            RowTypeTag::Bytes,
+        ])
+        .unwrap();
+        assert_eq!(
+            row.columns[0].value,
+            RowColumnValue::Inline(i64::MIN.to_string().into_bytes())
+        );
+        assert_eq!(row.columns[8].value, RowColumnValue::Null);
+        assert_eq!(row.columns[9].value, RowColumnValue::Null);
+        assert_eq!(row.encode(limits).unwrap(), bytes);
     }
 }

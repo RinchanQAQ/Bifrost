@@ -129,9 +129,15 @@ impl MySql55MetadataInspector {
             .inspect_primary_key_generation(&table.schema_name, &table.table_name)
             .await?;
         config.check_shared_pk_collision_risk(&table.table_name, &mysql_key, peer_key)?;
-        config
-            .payload
-            .check_mysql_packet_budget(self.inspect_mysql_packet_limits().await?, budget)
+        let limits = self.inspect_mysql_packet_limits().await?;
+        let pair = budget
+            .encoded_row_bytes
+            .saturating_mul(2)
+            .saturating_add(super::reader::POLL_PACKET_OVERHEAD);
+        if pair > limits.source_max_allowed_packet {
+            return Err(SyncError::PayloadLimitExceeded("MySQL old/new image pair plus protocol envelope exceeds max_allowed_packet; configure external digests or a larger packet budget".into()));
+        }
+        config.payload.check_mysql_packet_budget(limits, budget)
     }
 }
 

@@ -6,13 +6,27 @@ use crate::config::{LargeColumns, PayloadConfig};
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::{ColumnSchema, MappingFingerprint, TableSchema};
 use crate::core::models::{MAX_PK_COMPONENTS, PK_PAYLOAD_VERSION, PkTypeTag};
-use crate::core::row_payload::{ROW_PAYLOAD_VERSION, RowPayloadLimits, RowTypeTag};
+use crate::core::row_payload::{
+    COLUMN_HEADER_BYTES, EXTERNAL_DIGEST_BYTES, ROW_HEADER_BYTES, ROW_PAYLOAD_VERSION,
+    RowPayloadLimits, RowTypeTag,
+};
 use crate::core::traits::DdlDialect;
 
 pub const OUTBOX_TABLE: &str = "sync_outbox";
 pub const OUTBOX_META_TABLE: &str = "sync_outbox_meta";
 pub const TRIGGER_REGISTRY_TABLE: &str = "sync_trigger_registry";
 pub const CAPTURE_VERSIONS_TABLE: &str = "sync_capture_versions";
+pub(crate) const BIDIRECTIONAL_OUTBOX_COLUMNS: &[(&str, &str)] = &[
+    ("origin_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+    ("peer_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+    ("capture_generation", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+    ("old_row_payload", "LONGBLOB NULL"),
+    ("new_row_payload", "LONGBLOB NULL"),
+    ("old_base_version", "BIGINT UNSIGNED NULL"),
+    ("new_base_version", "BIGINT UNSIGNED NULL"),
+    ("old_peer_baseline", "VARBINARY(80) NULL"),
+    ("new_peer_baseline", "VARBINARY(80) NULL"),
+];
 
 /// Stable ordered source columns and wire types for one mapped table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,9 +153,12 @@ impl MySql55Dialect {
         let meta = self.qualified_name(schema_name, OUTBOX_META_TABLE)?;
         let registry = self.qualified_name(schema_name, TRIGGER_REGISTRY_TABLE)?;
         let capture_fields = if bidirectional {
-            "   `origin_node_id` VARCHAR(128) NOT NULL,\n   `capture_generation` BIGINT UNSIGNED NOT NULL,\n   `old_row_payload` LONGBLOB NULL,\n   `new_row_payload` LONGBLOB NULL,\n   `old_base_version` BIGINT UNSIGNED NULL,\n   `new_base_version` BIGINT UNSIGNED NULL,\n"
+            BIDIRECTIONAL_OUTBOX_COLUMNS
+                .iter()
+                .map(|(name, ty)| format!("   `{name}` {ty},\n"))
+                .collect::<String>()
         } else {
-            ""
+            String::new()
         };
 
         let mut statements = vec![
@@ -191,6 +208,7 @@ impl MySql55Dialect {
    `source_generation` BIGINT UNSIGNED NOT NULL,
    `local_version` BIGINT UNSIGNED NOT NULL,
    `current_image` TINYINT UNSIGNED NOT NULL,
+   `peer_baseline` VARBINARY(80) NULL,
    PRIMARY KEY (`table_name`, `key_digest`)
 ) ENGINE=InnoDB"
             ));
@@ -273,7 +291,7 @@ impl MySql55Dialect {
         header.push('\'');
         let mut inline = vec![header.clone()];
         let mut external = vec![header];
-        let mut inline_len = vec!["35".to_owned()];
+        let mut inline_len = vec![ROW_HEADER_BYTES.to_string()];
         let mut external_len = inline_len.clone();
         for (column, tag) in &layout.columns {
             let reference = self.row_column(row, &column.name)?;
@@ -285,22 +303,28 @@ impl MySql55Dialect {
                 *tag as u8
             );
             inline.push(format!("IF({reference} IS NULL, {null}, {body})"));
-            inline_len.push(format!("6 + COALESCE({len}, 0)"));
+            inline_len.push(format!("{COLUMN_HEADER_BYTES} + COALESCE({len}, 0)"));
             if is_external_column(column) {
                 let digest = format!(
-                    "CONCAT(X'{:02X}0200000028', UNHEX(LPAD(HEX({len}), 16, '0')), UNHEX(SHA2({bytes}, 256)))",
+                    "CONCAT(X'{:02X}02{EXTERNAL_DIGEST_BYTES:08X}', UNHEX(LPAD(HEX({len}), 16, '0')), UNHEX(SHA2({bytes}, 256)))",
                     *tag as u8
                 );
                 external.push(format!(
-                    "IF({reference} IS NULL, {null}, IF({len} > 40, {digest}, {body}))"
+                    "IF({reference} IS NULL, {null}, IF({len} > {EXTERNAL_DIGEST_BYTES}, {digest}, {body}))"
                 ));
-                external_len.push(format!("6 + LEAST(COALESCE({len}, 0), 40)"));
+                external_len.push(format!(
+                    "{COLUMN_HEADER_BYTES} + LEAST(COALESCE({len}, 0), {EXTERNAL_DIGEST_BYTES})"
+                ));
             } else {
                 external.push(inline.last().unwrap().clone());
                 external_len.push(inline_len.last().unwrap().clone());
             }
         }
-        let limit = layout.payload.max_inline_row_bytes;
+        let configured_limit = layout.payload.max_inline_row_bytes;
+        let overhead = super::reader::POLL_PACKET_OVERHEAD;
+        let limit = format!(
+            "LEAST({configured_limit}, GREATEST(0, FLOOR((CAST(@@SESSION.max_allowed_packet AS SIGNED) - {overhead}) / 2)))"
+        );
         let fallback = match layout.payload.large_columns {
             LargeColumns::Inline => "NULL".into(),
             LargeColumns::ExternalDigest => format!(

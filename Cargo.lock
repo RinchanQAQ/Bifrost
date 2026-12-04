@@ -122,6 +122,7 @@ dependencies = [
  "deadpool-postgres",
  "indexmap",
  "mysql_async",
+ "ring",
  "rust_decimal",
  "rustls-native-certs",
  "serde",

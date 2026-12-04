@@ -598,11 +598,12 @@ impl BidirectionalApplyContext {
                 "event causal evidence must cover each affected key exactly once".into(),
             ));
         }
-        let column_count = event
+        let image = event
             .new_row_payload
             .as_ref()
             .or(event.old_row_payload.as_ref())
-            .map_or(0, |image| image.columns.len());
+            .expect("event row payload shape was checked");
+        let column_count = image.columns.len();
         if column_count == 0
             || causality
                 .changed_columns
@@ -620,7 +621,13 @@ impl BidirectionalApplyContext {
         for evidence in &causality.keys {
             let baseline = evidence.baseline.get(self.origin_node_id());
             if evidence.baseline.len() != 2
-                || !evidence.baseline.contains_key(self.target_node_id())
+                || !evidence
+                    .baseline
+                    .get(self.target_node_id())
+                    .is_some_and(|peer| peer.generation != 0)
+                || !evidence
+                    .peer_image
+                    .is_some_and(|peer| peer.mapping_fingerprint == image.mapping_fingerprint)
                 || !baseline.is_some_and(|version| {
                     version.generation == event.source_generation
                         && version.version < evidence.new_version
@@ -1064,6 +1071,10 @@ mod tests {
                             },
                         ),
                     ]),
+                    peer_image: Some(crate::core::conflict::PeerImageEvidence {
+                        mapping_fingerprint: MappingFingerprint([0; 32]),
+                        image_digest: [0; 32],
+                    }),
                     new_version: 2,
                 })
                 .collect(),

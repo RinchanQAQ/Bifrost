@@ -12,8 +12,8 @@ use crate::core::row_payload::RowTypeTag;
 use crate::core::traits::DdlDialect;
 
 use super::dialect::{
-    CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout, OUTBOX_META_TABLE, OUTBOX_TABLE,
-    TRIGGER_REGISTRY_TABLE, TriggerRow,
+    BIDIRECTIONAL_OUTBOX_COLUMNS, CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout,
+    OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE, TriggerRow,
 };
 
 const SQL_MODE: &str = "STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES";
@@ -29,6 +29,12 @@ pub enum TriggerLifecycleAction {
     Install,
     Verify,
     Uninstall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    OneWay,
+    Bidirectional,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +238,7 @@ fn bidirectional_action(
              IF {row_image} IS NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid or oversized Bifrost row payload'; END IF;\n\
              SET bifrost_{side}_base = COALESCE((SELECT `local_version` FROM {versions} WHERE {key_match} FOR UPDATE), 0);\n"
         ));
+        images.push_str(&format!("SET bifrost_{side}_peer = (SELECT `peer_baseline` FROM {versions} WHERE {key_match} FOR UPDATE);\n"));
         for (column, tag) in &capture.layout.columns {
             let reference = dialect.row_column(row, &column.name)?;
             if *tag == RowTypeTag::Text
@@ -245,20 +252,44 @@ fn bidirectional_action(
         record_versions.push_str(&format!(
             "INSERT INTO {versions} (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`) \
              VALUES ({table}, {digest}, {pk}, {generation}, bifrost_event_id, {current}) \
-             ON DUPLICATE KEY UPDATE `key_payload` = VALUES(`key_payload`), `source_generation` = VALUES(`source_generation`), \
+             ON DUPLICATE KEY UPDATE `peer_baseline` = IF(`source_generation` = {generation} AND `key_payload` = {pk}, `peer_baseline`, NULL), \
+             `key_payload` = VALUES(`key_payload`), `source_generation` = VALUES(`source_generation`), \
              `local_version` = VALUES(`local_version`), `current_image` = VALUES(`current_image`);\n"
         ));
+        let confirmed_peer = if row == TriggerRow::Old {
+            "CONCAT(SUBSTRING(@bifrost_peer_baseline, 1, 48), UNHEX(SHA2('bifrost/tombstone/v1', 256)))"
+        } else {
+            "@bifrost_peer_baseline"
+        };
         invalidate.push_str(&format!(
-            "UPDATE {versions} SET `current_image` = 0 WHERE {key_match};\n"
+            "INSERT INTO {versions} (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`, `peer_baseline`) \
+             VALUES ({table}, {digest}, {pk}, {generation}, 0, 0, {confirmed_peer}) \
+             ON DUPLICATE KEY UPDATE `local_version` = IF(`source_generation` = {generation} AND `key_payload` = {pk}, `local_version`, 0), \
+             `key_payload` = VALUES(`key_payload`), `source_generation` = {generation}, `current_image` = 0, `peer_baseline` = VALUES(`peer_baseline`);\n"
         ));
     }
+    let qualified_scope = dialect.text_literal(&format!(
+        "{}.{}",
+        capture.layout.table.schema_name, capture.layout.table.table_name
+    ));
+    let fingerprint = capture
+        .layout
+        .fingerprint
+        .0
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
     Ok(format!(
         "DECLARE bifrost_old_row LONGBLOB DEFAULT NULL;\n\
          DECLARE bifrost_new_row LONGBLOB DEFAULT NULL;\n\
          DECLARE bifrost_old_base BIGINT UNSIGNED DEFAULT NULL;\n\
          DECLARE bifrost_new_base BIGINT UNSIGNED DEFAULT NULL;\n\
+         DECLARE bifrost_old_peer VARBINARY(80) DEFAULT NULL;\n\
+         DECLARE bifrost_new_peer VARBINARY(80) DEFAULT NULL;\n\
          DECLARE bifrost_event_id BIGINT UNSIGNED;\n\
          DECLARE bifrost_writer BOOLEAN;\n\
+         DECLARE bifrost_scoped BOOLEAN;\n\
          DECLARE bifrost_client VARCHAR(288) CHARACTER SET utf8mb4;\n\
          DECLARE bifrost_origin VARCHAR(128) CHARACTER SET utf8mb4;\n\
          SET bifrost_client = USER();\n\
@@ -267,21 +298,30 @@ fn bidirectional_action(
              IF NOT (BINARY @bifrost_origin_node <=> BINARY {peer}) THEN\n\
                  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Missing or invalid Bifrost writer origin';\n\
              END IF;\n\
+         END IF;\n\
+         {old_pk}{new_pk}\
+         SET bifrost_scoped = (BINARY @bifrost_apply_table <=> BINARY {qualified_scope})\n\
+             AND (BINARY @bifrost_apply_op <=> BINARY '{op}')\n\
+             AND (BINARY @bifrost_apply_old_pk <=> BINARY bifrost_old_pk)\n\
+             AND (BINARY @bifrost_apply_new_pk <=> BINARY bifrost_new_pk);\n\
+         IF bifrost_writer AND (bifrost_scoped OR @bifrost_apply_table IS NULL) THEN\n\
              SET bifrost_origin = @bifrost_origin_node;\n\
          ELSE\n\
              SET bifrost_origin = {local};\n\
          END IF;\n\
-         {old_pk}{new_pk}\
-         IF COALESCE(@bifrost_applying, 0) = 0 OR NOT bifrost_writer OR NOT (BINARY @bifrost_applying <=> BINARY '1') THEN\n\
+         IF COALESCE(@bifrost_applying, 0) = 0 OR NOT bifrost_writer OR NOT bifrost_scoped OR NOT (BINARY @bifrost_applying <=> BINARY '1') THEN\n\
              {images}\
-             INSERT INTO {outbox} (`table_name`, `op_type`, `origin_node_id`, `capture_generation`, `old_pk_payload`, `new_pk_payload`, `old_row_payload`, `new_row_payload`, `old_base_version`, `new_base_version`, `created_at`, `next_attempt_at`)\n\
-             VALUES ({table}, '{}', bifrost_origin, {generation}, bifrost_old_pk, bifrost_new_pk, bifrost_old_row, bifrost_new_row, bifrost_old_base, bifrost_new_base, UTC_TIMESTAMP(), UTC_TIMESTAMP());\n\
+             INSERT INTO {outbox} (`table_name`, `op_type`, `origin_node_id`, `peer_node_id`, `capture_generation`, `old_pk_payload`, `new_pk_payload`, `old_row_payload`, `new_row_payload`, `old_base_version`, `new_base_version`, `old_peer_baseline`, `new_peer_baseline`, `created_at`, `next_attempt_at`)\n\
+             VALUES ({table}, '{op}', bifrost_origin, {peer}, {generation}, bifrost_old_pk, bifrost_new_pk, bifrost_old_row, bifrost_new_row, bifrost_old_base, bifrost_new_base, bifrost_old_peer, bifrost_new_peer, UTC_TIMESTAMP(), UTC_TIMESTAMP());\n\
              SET bifrost_event_id = LAST_INSERT_ID();\n\
              {record_versions}\
          ELSE\n\
+             IF NOT (OCTET_LENGTH(@bifrost_peer_baseline) <=> 80) OR NOT (BINARY SUBSTRING(@bifrost_peer_baseline, 17, 32) <=> X'{fingerprint}') THEN\n\
+                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Missing or invalid Bifrost peer baseline';\n\
+             END IF;\n\
              {invalidate}\
          END IF;\n",
-        event_code(event)
+        op = event_code(event)
     ))
 }
 
@@ -463,6 +503,145 @@ impl TriggerManager {
     pub fn with_bidirectional_capture(mut self, capture: BidirectionalCapture) -> Self {
         self.capture = Some(capture);
         self
+    }
+
+    /// Run on a dedicated installation connection during a maintenance window with business
+    /// writes, consumption, and other DDL paused on the pipeline. Keep the old Outbox rows,
+    /// AUTO_INCREMENT, control row and indexes. MySQL 5.5 auto-commits DDL, so rollback
+    /// restores the previous Trigger protocol and leaves the additive columns in place.
+    pub async fn switch_capture_mode(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+        mode: CaptureMode,
+    ) -> TriggerResult<Vec<String>> {
+        if self.capture.is_none() {
+            return Err(SyncError::ConfigurationError(
+                "capture migration requires a bidirectional mapping".into(),
+            )
+            .into());
+        }
+        let legacy = Self::new(&self.outbox_schema)?;
+        let (desired, previous) = match mode {
+            CaptureMode::Bidirectional => (self, &legacy),
+            CaptureMode::OneWay => (&legacy, self),
+        };
+        let old = previous.generate(table, scope)?;
+        let new = desired.generate(table, scope)?;
+        let live = self
+            .inspect(conn, &table.schema_name, &table.table_name)
+            .await?;
+        let mut replace = false;
+        let mut complete = true;
+        for (old, new) in old.iter().zip(&new) {
+            if let Some(trigger) = occupant(&live, new) {
+                let registration = self.registration(conn, trigger).await?;
+                if !matches_registration(scope, trigger, registration.as_deref()) {
+                    return Err(ownership_error(trigger));
+                }
+                if matches_definition(trigger, old) {
+                    replace = true;
+                } else if !matches_definition(trigger, new) {
+                    return Err(conflict(new, trigger));
+                }
+            } else {
+                complete = false;
+            }
+        }
+        if !replace && complete {
+            return desired
+                .install(conn, table, scope)
+                .await
+                .map_err(|error| error.cause);
+        }
+        let outbox = self.system_table(OUTBOX_TABLE)?;
+        let pending: Option<u8> = conn
+            .query_first(format!(
+                "SELECT 1 FROM {outbox} WHERE `status` <> 1 LIMIT 1"
+            ))
+            .await
+            .map_err(|error| {
+                database("verify the Outbox is drained for capture migration", error)
+            })?;
+        if pending.is_some() {
+            return Err(SyncError::ConflictPending(
+                "drain the Outbox before switching capture protocol".into(),
+            )
+            .into());
+        }
+        self.ensure_generation(conn, scope, false).await?;
+        configure_install_session(conn).await?;
+        if mode == CaptureMode::Bidirectional {
+            let existing: Vec<String> = conn.exec(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+                (&self.outbox_schema, OUTBOX_TABLE),
+            ).await.map_err(|error| database("inspect capture migration columns", error))?;
+            let missing: Vec<_> = BIDIRECTIONAL_OUTBOX_COLUMNS
+                .iter()
+                .filter(|(name, _)| !existing.iter().any(|column| column == name))
+                .map(|(name, ty)| format!("ADD COLUMN `{name}` {ty}"))
+                .collect();
+            if !missing.is_empty() {
+                conn.query_drop(format!("ALTER TABLE {outbox} {}", missing.join(", ")))
+                    .await
+                    .map_err(|error| database("add bidirectional Outbox columns", error))?;
+            }
+            for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&self.outbox_schema)? {
+                conn.query_drop(ddl)
+                    .await
+                    .map_err(|error| database("prepare bidirectional system tables", error))?;
+            }
+            self.verify_bidirectional_setup(conn, table).await?;
+            // The intervening one-way triggers did not track peer images. Reconcile
+            // them again before treating any key as having a confirmed peer baseline.
+            let versions = self.system_table(CAPTURE_VERSIONS_TABLE)?;
+            conn.exec_drop(
+                format!("DELETE FROM {versions} WHERE `table_name` = ?"),
+                (table.table_name.as_bytes(),),
+            )
+            .await
+            .map_err(|error| {
+                database("clear stale baselines before bidirectional capture", error)
+            })?;
+        }
+        let switch = async {
+            self.uninstall(conn, &table.schema_name, &table.table_name, scope)
+                .await?;
+            desired
+                .install(conn, table, scope)
+                .await
+                .map_err(|error| error.cause)
+        }
+        .await;
+        match switch {
+            Ok(names) => Ok(names),
+            Err(error) => {
+                if let Err(rollback) = self
+                    .restore_capture_mode(conn, table, scope, previous)
+                    .await
+                {
+                    return Err(SyncError::SchemaMismatch(format!("capture switch failed ({error}); restoring prior triggers also failed ({rollback})")).into());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn restore_capture_mode(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+        previous: &Self,
+    ) -> TriggerResult<()> {
+        self.uninstall(conn, &table.schema_name, &table.table_name, scope)
+            .await?;
+        previous
+            .install(conn, table, scope)
+            .await
+            .map_err(|error| error.cause)?;
+        Ok(())
     }
 
     fn generate(

@@ -1,6 +1,7 @@
 //! MySQL 5.5 source connectivity and connection-bound pipeline leases.
 
 pub mod acker;
+pub mod apply_guard;
 pub mod dialect;
 pub mod metadata;
 pub mod reader;
@@ -654,8 +655,11 @@ impl SourceReader for MySql55SourceReader {
         lease.check().await?;
         let events = timeout(
             lease.deadline,
-            self.reader
-                .poll_bidirectional(&self.acker.active_context.scope, limit),
+            self.reader.poll_bidirectional(
+                &self.acker.active_context.scope,
+                context.target_node_id(),
+                limit,
+            ),
         )
         .await
         .map_err(|_| SyncError::ConnectionError("MySQL bidirectional poll timed out".into()))??;

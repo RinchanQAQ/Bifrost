@@ -13,6 +13,7 @@ clap = { version = "=4.5.53", features = ["derive"] }
 deadpool-postgres = "=0.14.2"
 indexmap = { version = "=2.14.2", features = ["serde"] }
 mysql_async = { version = "=0.36.2", default-features = false, features = ["minimal", "chrono", "rust_decimal", "rustls-tls", "ring", "tls12"] }
+ring = "=0.17.14"
 rust_decimal = { version = "=1.43.0", features = ["db-tokio-postgres"] }
 rustls-native-certs = "0.8"
 serde = { version = "=1.0.229", features = ["derive"] }

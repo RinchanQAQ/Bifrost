@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 
+use super::metadata::MappingFingerprint;
 use super::models::{OpType, PkPayload, SourceGeneration};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,8 +51,16 @@ pub struct RowVersion {
 pub struct KeyVersionEvidence {
     pub key: PkPayload,
     pub baseline: BTreeMap<String, RowVersion>,
+    /// Digest of the peer image (or tombstone) that was actually incorporated for this key.
+    pub peer_image: Option<PeerImageEvidence>,
     /// Local node's new version. Its generation is `OutboxEvent::source_generation`.
     pub new_version: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerImageEvidence {
+    pub mapping_fingerprint: MappingFingerprint,
+    pub image_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,8 +184,52 @@ pub struct ConflictAuditRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictAuditKey {
-    pub redacted_key_id: [u8; 32],
+    pub redacted_key_id: AuditKeyId,
     pub candidates: BTreeMap<String, RowVersion>,
+}
+
+/// Installations provision a private, stable key separately from their audit database.
+/// Both directions use the same key so retries retain deterministic audit identifiers.
+pub struct AuditKey(hmac::Key);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditKeyId([u8; 32]);
+
+impl AuditKeyId {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl AuditKey {
+    /// Use the same independently provisioned secret for both directions and recovery retries.
+    pub fn new(secret: &[u8; 32]) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, secret))
+    }
+
+    pub fn redact(&self, pipeline: &str, table: &str, canonical_key: &[u8]) -> AuditKeyId {
+        AuditKeyId(self.sign(
+            b"bifrost/conflict-key/v1",
+            &[pipeline.as_bytes(), table.as_bytes(), canonical_key],
+        ))
+    }
+
+    pub fn resolution_id(&self, canonical_decision: &[u8]) -> [u8; 32] {
+        self.sign(b"bifrost/conflict-resolution/v1", &[canonical_decision])
+    }
+
+    fn sign(&self, domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+        let mut ctx = hmac::Context::with_key(&self.0);
+        ctx.update(domain);
+        for part in parts {
+            ctx.update(&(part.len() as u64).to_be_bytes());
+            ctx.update(part);
+        }
+        ctx.sign()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 tag is 32 bytes")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +243,19 @@ pub enum ConflictAuditState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_pseudonyms_are_stable_and_scoped_to_secret_pipeline_and_table() {
+        let key = AuditKey::new(&[1; 32]);
+        let other_key = AuditKey::new(&[2; 32]);
+        let pk = 123_u64.to_be_bytes();
+        let id = key.redact("orders", "receipts", &pk);
+        assert_eq!(id, key.redact("orders", "receipts", &pk));
+        assert_ne!(id, other_key.redact("orders", "receipts", &pk));
+        assert_ne!(id, key.redact("payments", "receipts", &pk));
+        assert_ne!(id, key.redact("orders", "refunds", &pk));
+        assert_ne!(*id.as_bytes(), key.resolution_id(&pk));
+    }
 
     #[test]
     fn concurrent_delete_modify_is_a_conflict_even_with_no_overlapping_columns() {
