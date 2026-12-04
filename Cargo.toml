@@ -3,14 +3,19 @@ name = "bifrost"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Universal Multi-DB Sync Engine (Milestone 0 PoC: MySQL 5.5.62 -> PostgreSQL 18.7)"
+description = "Universal Multi-DB Sync Engine (MySQL 5.5 -> PostgreSQL 18.7)"
 
 [dependencies]
 anyhow = "1.0"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
 deadpool-postgres = "0.14"
 mysql_async = { version = "0.36", default-features = false, features = ["minimal", "chrono", "rust_decimal"] }
 rust_decimal = { version = "1.36", features = ["db-tokio-postgres"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
