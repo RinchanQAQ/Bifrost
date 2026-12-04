@@ -6,14 +6,18 @@ use anyhow::{Context, Result, ensure};
 use bifrost::config::{DbDriver, InstallCredentialsConfig, NodeConfig, SecretString, TlsMode};
 use bifrost::connectors::mysql55::{
     MySql55Connector,
+    acker::OutboxStatus,
     dialect::{MySql55Dialect, OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE},
     reader::{MySql55Reader, MySql55ReaderConfig},
     trigger::{TriggerError, TriggerManager},
 };
 use bifrost::core::errors::{SyncError, TransactionKind};
 use bifrost::core::metadata::TableSchema;
-use bifrost::core::models::{EventScope, OpType, PkComponent, PkPayload, SyncValue};
-use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector};
+use bifrost::core::models::{
+    AckedEvents, ApplyBatch, ApplyContext, ApplyStats, CleanedEvents, CommittedEvents, EventScope,
+    LeaseEpoch, OpType, OutboxEvent, PkComponent, PkPayload, SyncValue,
+};
+use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector, SourceReader};
 use bifrost::poc::PocDbConfig;
 use mysql_async::{Conn, OptsBuilder, prelude::Queryable};
 
@@ -224,9 +228,226 @@ async fn exercise_connector(config: NodeConfig, schema: &str) -> Result<()> {
     let manager = TriggerManager::new(schema)?;
     trigger_lifecycle(&manager, &mut install, &connector, &items, &scope).await?;
     capture_and_resolve(&connector, &mut install, &manager, &items, &scope).await?;
+    verify_outbox_state_machine(&connector, &mut install, &items, &scope).await?;
     install.disconnect().await?;
     connector.close().await?;
     Ok(())
+}
+
+async fn verify_outbox_state_machine(
+    connector: &MySql55Connector,
+    admin: &mut Conn,
+    items: &TableSchema,
+    scope: &EventScope,
+) -> Result<()> {
+    let context = ApplyContext {
+        scope: scope.clone(),
+        lease_epoch: LeaseEpoch(1),
+    };
+    let lease = connector.acquire_lease(&scope.pipeline_id).await?;
+    let source = connector
+        .source_reader(
+            MySql55ReaderConfig::new(&items.schema_name, GENERATION)
+                .with_table_schema(items.clone()),
+            context.clone(),
+            lease,
+            60,
+        )
+        .await?;
+    let pipeline: &dyn SourceReader = &source;
+    let mut writer = connector.get_conn().await?;
+    writer
+        .query_drop(
+            "INSERT INTO items (id, label) VALUES (201, 'expired'), (202, 'retry'), \
+         (203, 'dead'), (204, 'paused'), (205, 'recent'), (206, 'sentinel')",
+        )
+        .await?;
+    let mut events = Vec::new();
+    let pending = pipeline.poll_pending(100).await?;
+    for id in 201..=206 {
+        let key = PkPayload::new(vec![PkComponent::I64(id)]);
+        events.push(
+            pending
+                .iter()
+                .find(|event| event.table_name == "items" && event.new_pk.as_ref() == Some(&key))
+                .cloned()
+                .with_context(|| format!("capture fixture event for primary key {id}"))?,
+        );
+    }
+    let receipt = |index: usize| committed_fixture(pipeline, &context, events[index].clone());
+    let expired = receipt(0).await?;
+    let retry = receipt(1).await?;
+    let recent = receipt(4).await?;
+    let sentinel = receipt(5).await?;
+    let max_id = sentinel.event_ids()[0];
+    ensure!(pipeline.outbox_watermark().await?.max_event_id == Some(max_id));
+    // Commit receipts stand in for target transactions in this MySQL-only acceptance.
+    pipeline.ack_events(&sentinel).await?;
+    pipeline.ack_events(&expired).await?;
+    pipeline.ack_events(&recent).await?;
+    pipeline.ack_events(&expired).await?;
+    let watermark: Option<u64> = writer
+        .query_first("SELECT high_water_mark FROM sync_outbox_meta WHERE id = 1")
+        .await?;
+    ensure!(watermark == Some(max_id));
+
+    let retry_error =
+        SyncError::ConnectionError("database disconnected password=fixture-secret".into());
+    pipeline
+        .schedule_retry(&context, events[1].identity(), &retry_error)
+        .await?;
+    pipeline
+        .schedule_retry(&context, events[0].identity(), &retry_error)
+        .await?;
+    let retry_state: (u8, u32, String, bool) = writer.exec_first(
+        "SELECT status, attempts, last_error, next_attempt_at > NOW() FROM sync_outbox WHERE id = ?",
+        (events[1].event_id,),
+    ).await?.context("read rescheduled event")?;
+    ensure!(retry_state.0 == OutboxStatus::Pending.as_u8() && retry_state.1 == 1 && retry_state.3);
+    ensure!(retry_state.2.contains("[REDACTED]") && !retry_state.2.contains("fixture-secret"));
+
+    ensure!(
+        source
+            .mark_dead_letter(
+                &context,
+                events[2].identity(),
+                &SyncError::DataConversionError("bad fixture row".into()),
+            )
+            .await?
+            .was_updated()
+    );
+    ensure!(
+        source
+            .mark_paused(
+                &context,
+                events[3].identity(),
+                &SyncError::SchemaMismatch("fixture drift".into()),
+            )
+            .await?
+            .was_updated()
+    );
+    for (index, status, attempts) in [
+        (0, OutboxStatus::Acked, 0),
+        (1, OutboxStatus::Pending, 1),
+        (2, OutboxStatus::DeadLetter, 0),
+        (3, OutboxStatus::Paused, 0),
+        (4, OutboxStatus::Acked, 0),
+        (5, OutboxStatus::Acked, 0),
+    ] {
+        let row: Option<(u8, u32)> = writer
+            .exec_first(
+                "SELECT status, attempts FROM sync_outbox WHERE id = ?",
+                (events[index].event_id,),
+            )
+            .await?;
+        ensure!(
+            row == Some((status.as_u8(), attempts)),
+            "unexpected Outbox status or attempts for {status}"
+        );
+    }
+    let eligible = pipeline.poll_pending(100).await?;
+    ensure!(eligible.iter().all(|event| {
+        !events
+            .iter()
+            .any(|fixture| fixture.event_id == event.event_id)
+    }));
+    println!("validated exact idempotent ACK, retry delay and redaction, DEAD_LETTER and PAUSED");
+
+    admin
+        .exec_drop(
+            "UPDATE sync_outbox SET acked_at = DATE_SUB(NOW(), INTERVAL 8 DAY) WHERE id IN (?, ?)",
+            (events[0].event_id, max_id),
+        )
+        .await?;
+    let selected = pipeline.list_purge_candidates(&context, 7, 100).await?;
+    ensure!(selected.event_ids() == [events[0].event_id]);
+    let mixed = AckedEvents::new(
+        context.clone(),
+        7,
+        events.iter().map(|event| event.event_id).collect(),
+    )?;
+    ensure!(
+        pipeline
+            .purge_acked(&CleanedEvents::from_committed_cleanup(&mixed))
+            .await?
+            == 1
+    );
+    ensure!(
+        pipeline
+            .purge_acked(&CleanedEvents::from_committed_cleanup(&selected))
+            .await?
+            == 0
+    );
+    let rows: Vec<u64> = writer
+        .exec(
+            "SELECT id FROM sync_outbox WHERE id BETWEEN ? AND ? ORDER BY id",
+            (events[0].event_id, max_id),
+        )
+        .await?;
+    ensure!(
+        rows == events[1..]
+            .iter()
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>()
+    );
+    ensure!(pipeline.outbox_watermark().await?.max_event_id == Some(max_id));
+    println!(
+        "validated exact retention purge, rechecked statuses/age, and retained the maximum ID"
+    );
+
+    // Simulate a changed generation in the disposable schema while the old process still holds its lock.
+    admin
+        .exec_drop(
+            "UPDATE sync_outbox_meta SET source_generation = ? WHERE id = 1",
+            (GENERATION + 1,),
+        )
+        .await?;
+    ensure!(matches!(
+        pipeline.ack_events(&retry).await,
+        Err(SyncError::TransactionError {
+            kind: TransactionKind::LeaseLost,
+            ..
+        })
+    ));
+    let retry_status: Option<u8> = writer
+        .exec_first(
+            "SELECT status FROM sync_outbox WHERE id = ?",
+            (events[1].event_id,),
+        )
+        .await?;
+    ensure!(retry_status == Some(OutboxStatus::Pending.as_u8()));
+    ensure!(matches!(
+        pipeline.poll_pending(100).await,
+        Err(SyncError::TransactionError {
+            kind: TransactionKind::LeaseLost,
+            ..
+        })
+    ));
+    connector
+        .acquire_lease(&scope.pipeline_id)
+        .await?
+        .release()
+        .await?;
+    println!("validated stale generation rejection and failure closed");
+    Ok(())
+}
+
+async fn committed_fixture(
+    source: &dyn SourceReader,
+    context: &ApplyContext,
+    event: OutboxEvent,
+) -> Result<CommittedEvents> {
+    let changes = source.resolve_event(&event).await?;
+    let batch = ApplyBatch::new(context.scope.clone(), vec![event], changes)?;
+    Ok(CommittedEvents::from_committed_batch(
+        context,
+        &batch,
+        ApplyStats {
+            applied_events: 1,
+            upserted_rows: 1,
+            ..Default::default()
+        },
+    )?)
 }
 
 async fn lease_lifecycle(

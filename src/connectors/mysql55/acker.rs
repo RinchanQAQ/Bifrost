@@ -891,6 +891,10 @@ async fn finish_tx<S: OutboxSession, T>(session: &mut S, result: SyncResult<T>) 
                     error = %rollback_err,
                     "failed to rollback MySQL outbox acker transaction"
                 );
+                return Err(SyncError::TransactionError {
+                    kind: TransactionKind::LeaseLost,
+                    message: "MySQL outbox transaction rollback was not confirmed".into(),
+                });
             }
             Err(err)
         }

@@ -18,8 +18,13 @@ use tokio::{sync::Mutex, time::timeout};
 
 use crate::config::{DbDriver, NodeConfig, SecretString, TlsConfig, TlsMode};
 use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind};
-use crate::core::traits::DbConnector;
+use crate::core::models::{
+    AckedEvents, ApplyContext, CleanedEvents, CommittedEvents, EventChangeMapping, EventIdentity,
+    OutboxEvent, OutboxWatermark,
+};
+use crate::core::traits::{DbConnector, SourceReader};
 
+use self::acker::{AckerConfig, MAX_RETRY_DELAY_SECS, MySql55Acker, TransitionOutcome};
 use self::metadata::MySql55MetadataInspector;
 use self::reader::{MySql55Reader, MySql55ReaderConfig};
 
@@ -111,6 +116,45 @@ impl MySql55Connector {
         MySql55Reader::from_connector(self.clone(), config)
     }
 
+    /// Bind a reader to a dedicated lease and its confirmed target epoch.
+    pub async fn source_reader(
+        &self,
+        config: MySql55ReaderConfig,
+        context: ApplyContext,
+        mut lease: MySql55Lease,
+        retry_delay_secs: u64,
+    ) -> SyncResult<MySql55SourceReader> {
+        if !Arc::ptr_eq(&self.config, &lease.node)
+            || lease.name != lock_name(&context.scope.pipeline_id)
+            || config.source_generation != context.scope.source_generation
+        {
+            return Err(lease_lost(
+                "MySQL lease, reader and apply context must match",
+            ));
+        }
+        if retry_delay_secs > MAX_RETRY_DELAY_SECS {
+            return Err(SyncError::ConfigurationError(
+                "MySQL outbox retry delay is too large".into(),
+            ));
+        }
+        let mut acker = AckerConfig::new(context)?
+            .with_schema(&config.schema_name)
+            .with_lock_name(lease.lock_name());
+        acker.outbox_table.clone_from(&config.outbox_table);
+        acker.meta_table.clone_from(&config.outbox_meta_table);
+        acker.validate()?;
+        let reader = self.reader(config)?;
+        lease.check().await?;
+        reader.outbox_watermark().await?;
+        lease.check().await?;
+        Ok(MySql55SourceReader {
+            reader,
+            acker,
+            lease: Mutex::new(lease),
+            retry_delay_secs,
+        })
+    }
+
     pub async fn get_conn(&self) -> SyncResult<Conn> {
         let pool = self
             .pool
@@ -172,6 +216,7 @@ impl MySql55Connector {
                 conn: Some(conn),
                 name,
                 deadline,
+                node: self.config.clone(),
             }),
             Some(Some(0)) => Err(SyncError::TransactionError {
                 kind: TransactionKind::LockConflict,
@@ -444,6 +489,7 @@ pub struct MySql55Lease {
     conn: Option<Conn>,
     name: String,
     deadline: Duration,
+    node: Arc<NodeConfig>,
 }
 
 impl MySql55Lease {
@@ -489,6 +535,135 @@ impl MySql55Lease {
             Ok(Some(Some(1))) => Ok(()),
             _ => Err(lease_lost("MySQL did not confirm named lock release")),
         }
+    }
+}
+
+/// A complete source reader bound to one pipeline, generation and target lease epoch.
+pub struct MySql55SourceReader {
+    reader: MySql55Reader,
+    acker: AckerConfig,
+    lease: Mutex<MySql55Lease>,
+    retry_delay_secs: u64,
+}
+
+impl MySql55SourceReader {
+    pub async fn check_lease(&self) -> SyncResult<()> {
+        self.lease.lock().await.check().await
+    }
+
+    pub async fn release(self) -> SyncResult<()> {
+        self.lease.into_inner().release().await
+    }
+
+    pub async fn mark_dead_letter(
+        &self,
+        context: &ApplyContext,
+        event: EventIdentity,
+        error: &SyncError,
+    ) -> SyncResult<TransitionOutcome> {
+        self.with_acker(|acker| async move { acker.mark_dead_letter(context, event, error).await })
+            .await
+    }
+
+    pub async fn mark_paused(
+        &self,
+        context: &ApplyContext,
+        event: EventIdentity,
+        error: &SyncError,
+    ) -> SyncResult<TransitionOutcome> {
+        self.with_acker(|acker| async move { acker.mark_paused(context, event, error).await })
+            .await
+    }
+
+    async fn with_acker<T, F>(&self, operation: impl FnOnce(MySql55Acker) -> F) -> SyncResult<T>
+    where
+        F: Future<Output = SyncResult<T>> + Send,
+    {
+        let mut lease = self.lease.lock().await;
+        // Leave the lease without a connection until the transaction has completed.
+        // Cancellation drops the temporary session instead of reusing an in-flight transaction.
+        let conn = lease
+            .conn
+            .take()
+            .ok_or_else(|| lease_lost("MySQL lease is closed"))?;
+        let session = Arc::new(Mutex::new(conn));
+        let acker = MySql55Acker::from_shared_conn(session.clone(), self.acker.clone())?;
+        let result = timeout(lease.deadline, operation(acker))
+            .await
+            .unwrap_or_else(|_| Err(lease_lost("MySQL lease operation timed out")));
+        let conn = Arc::into_inner(session)
+            .ok_or_else(|| lease_lost("MySQL lease connection is still in use"))?
+            .into_inner();
+        if matches!(
+            &result,
+            Err(SyncError::ConnectionError(_)
+                | SyncError::TransactionError {
+                    kind: TransactionKind::LeaseLost,
+                    ..
+                })
+        ) {
+            let _ = timeout(lease.deadline, conn.disconnect()).await;
+        } else {
+            lease.conn = Some(conn);
+        }
+        result
+    }
+}
+
+#[async_trait]
+impl SourceReader for MySql55SourceReader {
+    async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>> {
+        self.check_lease().await?;
+        self.reader.poll_pending(limit).await
+    }
+
+    async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>> {
+        self.check_lease().await?;
+        self.reader.resolve_event(event).await
+    }
+
+    async fn ack_events(&self, committed: &CommittedEvents) -> SyncResult<()> {
+        self.with_acker(|acker| async move { acker.ack_events(committed).await.map(|_| ()) })
+            .await
+    }
+
+    async fn schedule_retry(
+        &self,
+        context: &ApplyContext,
+        event: EventIdentity,
+        error: &SyncError,
+    ) -> SyncResult<()> {
+        self.with_acker(|acker| async move {
+            acker
+                .schedule_retry(context, event, error, self.retry_delay_secs)
+                .await
+                .map(|_| ())
+        })
+        .await
+    }
+
+    async fn list_purge_candidates(
+        &self,
+        context: &ApplyContext,
+        retention_days: u32,
+        limit: usize,
+    ) -> SyncResult<AckedEvents> {
+        self.with_acker(|acker| async move {
+            acker
+                .list_purge_candidates(context, retention_days, limit)
+                .await
+        })
+        .await
+    }
+
+    async fn purge_acked(&self, cleaned: &CleanedEvents) -> SyncResult<u64> {
+        self.with_acker(|acker| async move { acker.purge_acked(cleaned).await })
+            .await
+    }
+
+    async fn outbox_watermark(&self) -> SyncResult<OutboxWatermark> {
+        self.check_lease().await?;
+        self.reader.outbox_watermark().await
     }
 }
 
@@ -697,6 +872,7 @@ mod tests {
             conn: None,
             name: lock_name("pipeline"),
             deadline: Duration::ZERO,
+            node: connector.config.clone(),
         };
         for failed in [lease.check().await, lease.release().await] {
             assert!(matches!(

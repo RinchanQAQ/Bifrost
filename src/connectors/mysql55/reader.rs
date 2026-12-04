@@ -12,7 +12,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use indexmap::IndexMap;
 use mysql_async::prelude::Queryable;
@@ -23,11 +22,9 @@ use crate::config::TableConfig;
 use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind};
 use crate::core::metadata::{ColumnSchema, TableSchema};
 use crate::core::models::{
-    AckedEvents, AffectedKey, ApplyContext, ChangeRow, CleanedEvents, CommittedEvents,
-    EventChangeMapping, EventIdentity, MAX_PK_COMPONENTS, OpType, OutboxEvent, OutboxWatermark,
-    PkComponent, PkPayload, SourceGeneration, SyncValue,
+    AffectedKey, ChangeRow, EventChangeMapping, MAX_PK_COMPONENTS, OpType, OutboxEvent,
+    OutboxWatermark, PkComponent, PkPayload, SourceGeneration, SyncValue,
 };
-use crate::core::traits::SourceReader;
 
 use super::MySql55Connector;
 
@@ -174,7 +171,7 @@ pub struct RawOutboxRow {
     pub created_at: Value,
 }
 
-/// MySQL 5.5 Outbox reader implementing `SourceReader` read, resolve, and watermark capabilities.
+/// MySQL 5.5 Outbox polling, row resolution, and watermark queries.
 #[derive(Debug, Clone)]
 pub struct MySql55Reader {
     connection: ReaderConnection,
@@ -428,55 +425,6 @@ impl MySql55Reader {
             outbox_max_id,
             auto_increment,
         )
-    }
-}
-
-#[async_trait]
-impl SourceReader for MySql55Reader {
-    async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>> {
-        Self::poll_pending(self, limit).await
-    }
-
-    async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>> {
-        Self::resolve_event(self, event).await
-    }
-
-    async fn ack_events(&self, _committed: &CommittedEvents) -> SyncResult<()> {
-        Err(SyncError::UnsupportedOperation(
-            "ack_events is managed by MySql55OutboxAcker (Milestone 2.6)".into(),
-        ))
-    }
-
-    async fn schedule_retry(
-        &self,
-        _context: &ApplyContext,
-        _event: EventIdentity,
-        _error: &SyncError,
-    ) -> SyncResult<()> {
-        Err(SyncError::UnsupportedOperation(
-            "schedule_retry is managed by MySql55OutboxAcker (Milestone 2.6)".into(),
-        ))
-    }
-
-    async fn list_purge_candidates(
-        &self,
-        _context: &ApplyContext,
-        _retention_days: u32,
-        _limit: usize,
-    ) -> SyncResult<AckedEvents> {
-        Err(SyncError::UnsupportedOperation(
-            "list_purge_candidates is managed by MySql55OutboxAcker (Milestone 2.6)".into(),
-        ))
-    }
-
-    async fn purge_acked(&self, _cleaned: &CleanedEvents) -> SyncResult<u64> {
-        Err(SyncError::UnsupportedOperation(
-            "purge_acked is managed by MySql55OutboxAcker (Milestone 2.6)".into(),
-        ))
-    }
-
-    async fn outbox_watermark(&self) -> SyncResult<OutboxWatermark> {
-        Self::outbox_watermark(self).await
     }
 }
 
@@ -2586,14 +2534,13 @@ mod tests {
             Err(SyncError::SchemaMismatch(_))
         ));
 
-        // Valid reader construction via MySql55Reader::new + SourceReader trait object.
+        // Valid reader construction also allows pre-query validation.
         let mut schemas = HashMap::new();
         schemas.insert("orders".to_owned(), single_pk_table());
         let reader = MySql55Reader::new(pool, "bifrost_src", schemas, 4).unwrap();
-        let source_reader: &dyn SourceReader = &reader;
 
         // poll_pending(0) returns empty immediately without hitting MySQL.
-        assert!(source_reader.poll_pending(0).await.unwrap().is_empty());
+        assert!(reader.poll_pending(0).await.unwrap().is_empty());
 
         // resolve_event rejects unknown table with SchemaMismatch before DB I/O.
         let unknown_table_event = OutboxEvent {
@@ -2606,22 +2553,8 @@ mod tests {
             created_at: DateTime::UNIX_EPOCH,
         };
         assert!(matches!(
-            source_reader.resolve_event(&unknown_table_event).await,
+            reader.resolve_event(&unknown_table_event).await,
             Err(SyncError::SchemaMismatch(_))
-        ));
-
-        // ACK/retry/purge methods explicitly report delegation to Milestone 2.6 acker.
-        let ctx = ApplyContext {
-            scope: EventScope {
-                pipeline_id: "p1".into(),
-                source_node_id: "n1".into(),
-                source_generation: 4,
-            },
-            lease_epoch: crate::core::models::LeaseEpoch(1),
-        };
-        assert!(matches!(
-            source_reader.list_purge_candidates(&ctx, 7, 10).await,
-            Err(SyncError::UnsupportedOperation(_))
         ));
     }
 }
