@@ -19,8 +19,20 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use bifrost::config::{LargeColumns, PayloadConfig, SecretString, SyncConfig};
+use bifrost::connectors::mysql55::{
+    MySql55Connector,
+    dialect::{MySql55Dialect, MySql55RowLayout, TriggerRow},
+    reader::MySql55ReaderConfig,
+    trigger::{BidirectionalCapture, TriggerManager},
+};
+use bifrost::core::conflict::AuditKey;
+use bifrost::core::metadata::MappingFingerprint;
+use bifrost::core::models::{EventScope, RowPayload};
+use bifrost::core::row_payload::{RowColumn, RowColumnValue, RowPayloadLimits, RowTypeTag};
+use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use indexmap::IndexMap;
 use mysql_async::prelude::*;
 use mysql_async::{Conn as MySqlConn, OptsBuilder, Pool as MySqlPool, PoolConstraints, PoolOpts};
@@ -38,11 +50,6 @@ const APP_USER: &str = "bifrost_m25_app";
 const APP_PASS: &str = "bifrost_m25_app_2026";
 const BIZ_USER: &str = "bifrost_m25_biz";
 const BIZ_PASS: &str = "bifrost_m25_biz_2026";
-
-const ROW_PAYLOAD_VERSION: u8 = 1;
-const REPR_NULL: u8 = 0x00;
-const REPR_INLINE: u8 = 0x01;
-const REPR_EXTERNAL_DIGEST: u8 = 0x02;
 
 const MAX_INLINE_ROW_BYTES: usize = 65_536;
 const EXTERNAL_READ_CHUNK_BYTES: usize = 65_536;
@@ -116,6 +123,23 @@ impl DualDbEnv {
         client.batch_execute("SET TIME ZONE 'UTC'").await?;
         Ok(client)
     }
+}
+
+async fn mysql_fixture_connector(env: &DualDbEnv) -> Result<MySql55Connector> {
+    let cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+    let mut node = cfg
+        .source_node()
+        .context("MySQL fixture node settings")?
+        .clone();
+    node.host.clone_from(&env.mysql_host);
+    node.port = env.mysql_port;
+    node.database = ISOLATED_SCHEMA.into();
+    node.username.clone_from(&env.mysql_root_user);
+    node.password = Some(SecretString::new(&env.mysql_root_password));
+    node.timezone = Some("+00:00".into());
+    let connector = MySql55Connector::new(node)?;
+    connector.connect().await?;
+    Ok(connector)
 }
 
 async fn configure_mysql_session(conn: &mut MySqlConn) -> Result<()> {
@@ -239,356 +263,135 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn schema_fingerprint(canonical_def: &str) -> [u8; 16] {
-    let digest = sha256_bytes(canonical_def.as_bytes());
-    let mut fp = [0u8; 16];
-    fp.copy_from_slice(&digest[..16]);
-    fp
+fn schema_fingerprint(canonical_def: &str) -> [u8; 32] {
+    sha256_bytes(canonical_def.as_bytes())
 }
 
-// ============================================================================
-// RowPayload v1 Binary Wire Format Codec (SPEC §6.1 / §6.1.1)
-//
-// Wire layout:
-//   [version: u8 = 0x01]
-//   [schema_fingerprint: 16 bytes]
-//   [column_count: u16 BE]
-//   repeated column_count times (in stable mapped column order):
-//     [type_tag: u8] (0x01=I64, 0x02=U64, 0x03=UTF8_STR, 0x04=BYTES,
-//                     0x05=DATE, 0x06=DATETIME, 0x07=TIMESTAMP, 0x08=DECIMAL)
-//     [repr_flag: u8]
-//       0x00 = SQL NULL        -> 0 trailing bytes
-//       0x01 = INLINE          -> [byte_len: u32 BE][raw_bytes[byte_len]]
-//       0x02 = EXTERNAL_DIGEST -> [canonical_byte_len: u64 BE][sha256: 32 bytes]
-// ============================================================================
+const ROW_LIMITS: RowPayloadLimits = RowPayloadLimits {
+    max_columns: 10,
+    max_column_bytes: MAX_INLINE_ROW_BYTES,
+    max_row_bytes: MAX_INLINE_ROW_BYTES,
+};
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowTypeTag {
-    I64 = 0x01,
-    U64 = 0x02,
-    Utf8Str = 0x03,
-    Bytes = 0x04,
-    Date = 0x05,
-    DateTime = 0x06,
-    Timestamp = 0x07,
-    Decimal = 0x08,
+fn decode_payload(
+    buf: &[u8],
+    fingerprint: &[u8; 32],
+    tags: &[RowTypeTag],
+    max_bytes: usize,
+) -> Result<RowPayload> {
+    let payload = RowPayload::decode(
+        buf,
+        &MappingFingerprint(*fingerprint),
+        RowPayloadLimits {
+            max_row_bytes: max_bytes,
+            ..ROW_LIMITS
+        },
+    )?;
+    payload.validate_column_types(tags)?;
+    Ok(payload)
 }
 
-impl TryFrom<u8> for RowTypeTag {
-    type Error = anyhow::Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0x01 => Self::I64,
-            0x02 => Self::U64,
-            0x03 => Self::Utf8Str,
-            0x04 => Self::Bytes,
-            0x05 => Self::Date,
-            0x06 => Self::DateTime,
-            0x07 => Self::Timestamp,
-            0x08 => Self::Decimal,
-            other => bail!("unknown RowTypeTag 0x{other:02x}"),
-        })
-    }
+fn diff_columns(old: &RowPayload, new: &RowPayload, col_names: &[&str]) -> Vec<String> {
+    assert_eq!(old.columns.len(), col_names.len());
+    assert_eq!(old.columns.len(), new.columns.len());
+    old.columns
+        .iter()
+        .zip(&new.columns)
+        .zip(col_names)
+        .filter(|((old, new), _)| old != new)
+        .map(|(_, name)| (*name).to_owned())
+        .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RowFieldValue {
-    Null,
-    Inline(Vec<u8>),
-    ExternalDigest { byte_len: u64, sha256: [u8; 32] },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RowField {
-    tag: RowTypeTag,
-    value: RowFieldValue,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RowPayloadV1 {
-    schema_fp: [u8; 16],
-    fields: Vec<RowField>,
-}
-
-impl RowPayloadV1 {
-    fn encode(&self) -> Result<Vec<u8>> {
-        let count: u16 = self
-            .fields
-            .len()
-            .try_into()
-            .context("column count exceeds u16::MAX")?;
-        let mut out = Vec::with_capacity(19 + self.fields.len() * 16);
-        out.push(ROW_PAYLOAD_VERSION);
-        out.extend_from_slice(&self.schema_fp);
-        out.extend_from_slice(&count.to_be_bytes());
-        for field in &self.fields {
-            out.push(field.tag as u8);
-            match &field.value {
-                RowFieldValue::Null => {
-                    out.push(REPR_NULL);
-                }
-                RowFieldValue::Inline(raw) => {
-                    let len: u32 = raw
-                        .len()
-                        .try_into()
-                        .context("inline field exceeds u32::MAX")?;
-                    out.push(REPR_INLINE);
-                    out.extend_from_slice(&len.to_be_bytes());
-                    out.extend_from_slice(raw);
-                }
-                RowFieldValue::ExternalDigest { byte_len, sha256 } => {
-                    out.push(REPR_EXTERNAL_DIGEST);
-                    out.extend_from_slice(&byte_len.to_be_bytes());
-                    out.extend_from_slice(sha256);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn decode(
-        buf: &[u8],
-        expected_fp: &[u8; 16],
-        expected_tags: &[RowTypeTag],
-        max_total_bytes: usize,
-    ) -> Result<Self> {
-        if buf.len() > max_total_bytes {
-            bail!(
-                "RowPayloadV1 size {} exceeds max budget {}",
-                buf.len(),
-                max_total_bytes
-            );
-        }
-        if buf.len() < 19 {
-            bail!("RowPayloadV1 truncated header: {} bytes", buf.len());
-        }
-        let version = buf[0];
-        if version != ROW_PAYLOAD_VERSION {
-            bail!("unsupported RowPayload version {version}");
-        }
-        let mut schema_fp = [0u8; 16];
-        schema_fp.copy_from_slice(&buf[1..17]);
-        if &schema_fp != expected_fp {
-            bail!(
-                "schema fingerprint drift: got {}, expected {}",
-                hex_encode(&schema_fp),
-                hex_encode(expected_fp)
-            );
-        }
-        let col_count = u16::from_be_bytes([buf[17], buf[18]]) as usize;
-        if col_count != expected_tags.len() {
-            bail!(
-                "column count mismatch: got {col_count}, expected {}",
-                expected_tags.len()
-            );
-        }
-
-        let mut cursor = &buf[19..];
-        let mut fields = Vec::with_capacity(col_count);
-        for (idx, &expected_tag) in expected_tags.iter().enumerate() {
-            if cursor.len() < 2 {
-                bail!("truncated field header at index {idx}");
-            }
-            let tag = RowTypeTag::try_from(cursor[0])?;
-            if tag != expected_tag {
-                bail!("type tag mismatch at column {idx}: got {tag:?}, expected {expected_tag:?}");
-            }
-            let repr = cursor[1];
-            cursor = &cursor[2..];
-
-            let value = match repr {
-                REPR_NULL => RowFieldValue::Null,
-                REPR_INLINE => {
-                    if cursor.len() < 4 {
-                        bail!("truncated inline length at column {idx}");
-                    }
-                    let len =
-                        u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize;
-                    cursor = &cursor[4..];
-                    if len > cursor.len() {
-                        bail!(
-                            "truncated inline body at column {idx}: need {len}, remaining {}",
-                            cursor.len()
-                        );
-                    }
-                    let (raw, rest) = cursor.split_at(len);
-                    cursor = rest;
-                    validate_inline_wire_value(tag, raw)?;
-                    RowFieldValue::Inline(raw.to_vec())
-                }
-                REPR_EXTERNAL_DIGEST => {
-                    if cursor.len() < 40 {
-                        bail!("truncated external digest at column {idx}");
-                    }
-                    let byte_len = u64::from_be_bytes([
-                        cursor[0], cursor[1], cursor[2], cursor[3], cursor[4], cursor[5],
-                        cursor[6], cursor[7],
-                    ]);
-                    let mut sha256 = [0u8; 32];
-                    sha256.copy_from_slice(&cursor[8..40]);
-                    cursor = &cursor[40..];
-                    RowFieldValue::ExternalDigest { byte_len, sha256 }
-                }
-                other => bail!("unknown repr flag 0x{other:02x} at column {idx}"),
-            };
-            fields.push(RowField { tag, value });
-        }
-
-        if !cursor.is_empty() {
-            bail!("RowPayloadV1 has {} trailing bytes", cursor.len());
-        }
-        Ok(Self { schema_fp, fields })
-    }
-
-    fn diff_columns(&self, other: &Self, col_names: &[&str]) -> Vec<String> {
-        assert_eq!(self.fields.len(), other.fields.len());
-        assert_eq!(self.fields.len(), col_names.len());
-        let mut changed = Vec::new();
-        for ((a, b), &name) in self.fields.iter().zip(&other.fields).zip(col_names) {
-            if a != b {
-                changed.push(name.to_owned());
-            }
-        }
-        changed
-    }
-}
-
-fn validate_inline_wire_value(tag: RowTypeTag, raw: &[u8]) -> Result<()> {
-    match tag {
-        RowTypeTag::Bytes => Ok(()),
-        RowTypeTag::Utf8Str => {
-            std::str::from_utf8(raw).context("invalid UTF-8 in RowTypeTag::Utf8Str")?;
-            Ok(())
-        }
-        RowTypeTag::I64 => {
-            let s = std::str::from_utf8(raw)?;
-            s.parse::<i64>()
-                .with_context(|| format!("invalid i64 wire value {s:?}"))?;
-            Ok(())
-        }
-        RowTypeTag::U64 => {
-            let s = std::str::from_utf8(raw)?;
-            s.parse::<u64>()
-                .with_context(|| format!("invalid u64 wire value {s:?}"))?;
-            Ok(())
-        }
-        RowTypeTag::Timestamp => {
-            let s = std::str::from_utf8(raw)?;
-            s.parse::<i64>()
-                .with_context(|| format!("invalid timestamp epoch {s:?}"))?;
-            Ok(())
-        }
-        RowTypeTag::Date => {
-            let s = std::str::from_utf8(raw)?;
-            NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .with_context(|| format!("invalid DATE wire value {s:?}"))?;
-            Ok(())
-        }
-        RowTypeTag::DateTime => {
-            let s = std::str::from_utf8(raw)?;
-            NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-                .with_context(|| format!("invalid DATETIME wire value {s:?}"))?;
-            Ok(())
-        }
-        RowTypeTag::Decimal => {
-            let s = std::str::from_utf8(raw)?;
-            Decimal::from_str(s).with_context(|| format!("invalid DECIMAL wire value {s:?}"))?;
-            Ok(())
-        }
-    }
-}
-
-fn field_i64(v: Option<i64>) -> RowField {
-    RowField {
-        tag: RowTypeTag::I64,
-        value: v.map_or(RowFieldValue::Null, |n| {
-            RowFieldValue::Inline(n.to_string().into_bytes())
+fn field_i64(v: Option<i64>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::I64,
+        value: v.map_or(RowColumnValue::Null, |n| {
+            RowColumnValue::Inline(n.to_string().into_bytes())
         }),
     }
 }
 
-fn field_u64(v: Option<u64>) -> RowField {
-    RowField {
-        tag: RowTypeTag::U64,
-        value: v.map_or(RowFieldValue::Null, |n| {
-            RowFieldValue::Inline(n.to_string().into_bytes())
+fn field_u64(v: Option<u64>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::U64,
+        value: v.map_or(RowColumnValue::Null, |n| {
+            RowColumnValue::Inline(n.to_string().into_bytes())
         }),
     }
 }
 
-fn field_decimal(v: Option<&str>) -> RowField {
-    RowField {
-        tag: RowTypeTag::Decimal,
-        value: v.map_or(RowFieldValue::Null, |s| {
-            RowFieldValue::Inline(s.as_bytes().to_vec())
+fn field_decimal(v: Option<&str>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::Decimal,
+        value: v.map_or(RowColumnValue::Null, |s| {
+            RowColumnValue::Inline(s.as_bytes().to_vec())
         }),
     }
 }
 
-fn field_utf8(v: Option<&str>, inline_limit: Option<usize>) -> RowField {
-    RowField {
-        tag: RowTypeTag::Utf8Str,
+fn field_utf8(v: Option<&str>, inline_limit: Option<usize>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::Text,
         value: match v {
-            None => RowFieldValue::Null,
+            None => RowColumnValue::Null,
             Some(s) => {
                 let bytes = s.as_bytes();
                 if inline_limit.is_some_and(|limit| bytes.len() > limit) {
-                    RowFieldValue::ExternalDigest {
+                    RowColumnValue::ExternalDigest {
                         byte_len: bytes.len() as u64,
                         sha256: sha256_bytes(bytes),
                     }
                 } else {
-                    RowFieldValue::Inline(bytes.to_vec())
+                    RowColumnValue::Inline(bytes.to_vec())
                 }
             }
         },
     }
 }
 
-fn field_bytes(v: Option<&[u8]>, inline_limit: Option<usize>) -> RowField {
-    RowField {
-        tag: RowTypeTag::Bytes,
+fn field_bytes(v: Option<&[u8]>, inline_limit: Option<usize>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::Bytes,
         value: match v {
-            None => RowFieldValue::Null,
+            None => RowColumnValue::Null,
             Some(bytes) => {
                 if inline_limit.is_some_and(|limit| bytes.len() > limit) {
-                    RowFieldValue::ExternalDigest {
+                    RowColumnValue::ExternalDigest {
                         byte_len: bytes.len() as u64,
                         sha256: sha256_bytes(bytes),
                     }
                 } else {
-                    RowFieldValue::Inline(bytes.to_vec())
+                    RowColumnValue::Inline(bytes.to_vec())
                 }
             }
         },
     }
 }
 
-fn field_date(v: Option<&str>) -> RowField {
-    RowField {
-        tag: RowTypeTag::Date,
-        value: v.map_or(RowFieldValue::Null, |s| {
-            RowFieldValue::Inline(s.as_bytes().to_vec())
+fn field_date(v: Option<&str>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::Date,
+        value: v.map_or(RowColumnValue::Null, |s| {
+            RowColumnValue::Inline(s.as_bytes().to_vec())
         }),
     }
 }
 
-fn field_datetime(v: Option<&str>) -> RowField {
-    RowField {
-        tag: RowTypeTag::DateTime,
-        value: v.map_or(RowFieldValue::Null, |s| {
-            RowFieldValue::Inline(s.as_bytes().to_vec())
+fn field_datetime(v: Option<&str>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::DateTime,
+        value: v.map_or(RowColumnValue::Null, |s| {
+            RowColumnValue::Inline(s.as_bytes().to_vec())
         }),
     }
 }
 
-fn field_timestamp(v: Option<i64>) -> RowField {
-    RowField {
-        tag: RowTypeTag::Timestamp,
-        value: v.map_or(RowFieldValue::Null, |sec| {
-            RowFieldValue::Inline(sec.to_string().into_bytes())
+fn field_timestamp(v: Option<i64>) -> RowColumn {
+    RowColumn {
+        type_tag: RowTypeTag::Timestamp,
+        value: v.map_or(RowColumnValue::Null, |sec| {
+            RowColumnValue::Inline(sec.to_string().into_bytes())
         }),
     }
 }
@@ -1678,23 +1481,20 @@ async fn poc_bi_2_inner(
 
     // ========================================================================
     // Part A: Regular columns full-row lossless binary round-trip across
-    // MySQL 5.5 Trigger <-> PG 18 Trigger <-> Rust RowPayloadV1 codec
+    // MySQL 5.5 Trigger <-> PG 18 Trigger <-> Rust RowPayload codec
     // ========================================================================
-    let regular_fp = schema_fingerprint(
-        "poc_bi2_types:id:i64,u_val:u64,dec_val:decimal(28,8),txt_val:utf8,bin_val:bytes,d_val:date,dt_val:datetime,ts_val:timestamp,opt_txt:utf8,opt_bin:bytes",
-    );
-    let regular_fp_hex_upper = hex_encode(&regular_fp).to_ascii_uppercase();
+    let regular_fp = [0x42; 32];
     let regular_fp_hex_lower = hex_encode(&regular_fp);
     let regular_tags = [
         RowTypeTag::I64,
         RowTypeTag::U64,
         RowTypeTag::Decimal,
-        RowTypeTag::Utf8Str,
+        RowTypeTag::Text,
         RowTypeTag::Bytes,
         RowTypeTag::Date,
         RowTypeTag::DateTime,
         RowTypeTag::Timestamp,
-        RowTypeTag::Utf8Str,
+        RowTypeTag::Text,
         RowTypeTag::Bytes,
     ];
 
@@ -1715,46 +1515,40 @@ async fn poc_bi_2_inner(
              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
         )
         .await?;
-    mysql_root
-        .query_drop(
-            "CREATE TABLE sync_outbox_bi2 ( \
-                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, \
-                table_name VARCHAR(128) NOT NULL, \
-                op_type CHAR(1) CHARACTER SET ascii NOT NULL, \
-                row_ver BIGINT UNSIGNED NOT NULL DEFAULT 0, \
-                old_row_payload LONGBLOB NULL, \
-                new_row_payload LONGBLOB NULL, \
-                status TINYINT UNSIGNED NOT NULL DEFAULT 0, \
-                PRIMARY KEY (id) \
-             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-        )
+    let connector = mysql_fixture_connector(env).await?;
+    let regular_table = connector
+        .metadata()
+        .inspect_table(ISOLATED_SCHEMA, "poc_bi2_types")
         .await?;
+    let regular_scope = EventScope {
+        pipeline_id: PIPELINE_ID.into(),
+        source_node_id: MYSQL_NODE_ID.into(),
+        source_generation: 1,
+    };
+    let regular_layout = MySql55RowLayout::new(
+        &regular_table,
+        &[
+            "id", "u_val", "dec_val", "txt_val", "bin_val", "d_val", "dt_val", "ts_val", "opt_txt",
+            "opt_bin",
+        ],
+        MappingFingerprint(regular_fp),
+        PayloadConfig::default(),
+    )?;
+    for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(ISOLATED_SCHEMA)? {
+        mysql_root.query_drop(ddl).await?;
+    }
+    TriggerManager::new(ISOLATED_SCHEMA)?
+        .with_bidirectional_capture(BidirectionalCapture {
+            layout: regular_layout.clone(),
+            peer_node_id: PG_NODE_ID.into(),
+            apply_username: APP_USER.into(),
+        })
+        .install(mysql_root, &regular_table, &regular_scope)
+        .await?;
+    let regular_reader = connector
+        .reader(MySql55ReaderConfig::new(ISOLATED_SCHEMA, 1).with_row_layout(regular_layout))?;
 
-    // MySQL 5.5 Trigger encoding all 10 columns into RowPayloadV1 binary wire format.
-    let mysql_regular_trg = format!(
-        "CREATE TRIGGER trg_bi2_types_i AFTER INSERT ON poc_bi2_types FOR EACH ROW \
-         BEGIN \
-           DECLARE v_payload LONGBLOB; \
-           SET v_payload = UNHEX(CONCAT( \
-             '01', '{regular_fp_hex_upper}', '000A', \
-             '0101', LPAD(HEX(OCTET_LENGTH(CAST(NEW.id AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST(NEW.id AS CHAR CHARACTER SET ascii)), \
-             '0201', LPAD(HEX(OCTET_LENGTH(CAST(NEW.u_val AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST(NEW.u_val AS CHAR CHARACTER SET ascii)), \
-             '0801', LPAD(HEX(OCTET_LENGTH(CAST(NEW.dec_val AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST(NEW.dec_val AS CHAR CHARACTER SET ascii)), \
-             '0301', LPAD(HEX(OCTET_LENGTH(CONVERT(NEW.txt_val USING utf8mb4))), 8, '0'), HEX(CONVERT(NEW.txt_val USING utf8mb4)), \
-             '0401', LPAD(HEX(OCTET_LENGTH(NEW.bin_val)), 8, '0'), HEX(NEW.bin_val), \
-             '0501', LPAD(HEX(OCTET_LENGTH(CAST(NEW.d_val AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST(NEW.d_val AS CHAR CHARACTER SET ascii)), \
-             '0601', LPAD(HEX(OCTET_LENGTH(CAST(NEW.dt_val AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST(NEW.dt_val AS CHAR CHARACTER SET ascii)), \
-             IF(NEW.ts_val IS NULL, '0700', CONCAT('0701', LPAD(HEX(OCTET_LENGTH(CAST(UNIX_TIMESTAMP(NEW.ts_val) AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST(UNIX_TIMESTAMP(NEW.ts_val) AS CHAR CHARACTER SET ascii)))), \
-             IF(NEW.opt_txt IS NULL, '0300', CONCAT('0301', LPAD(HEX(OCTET_LENGTH(CONVERT(NEW.opt_txt USING utf8mb4))), 8, '0'), HEX(CONVERT(NEW.opt_txt USING utf8mb4)))), \
-             IF(NEW.opt_bin IS NULL, '0400', CONCAT('0401', LPAD(HEX(OCTET_LENGTH(NEW.opt_bin)), 8, '0'), HEX(NEW.opt_bin))) \
-           )); \
-           INSERT INTO sync_outbox_bi2 (table_name, op_type, new_row_payload) \
-           VALUES ('poc_bi2_types', 'I', v_payload); \
-         END"
-    );
-    mysql_root.query_drop(mysql_regular_trg).await?;
-
-    // PostgreSQL 18.7 table + Trigger producing the EXACT SAME RowPayloadV1 bytes!
+    // PostgreSQL 18.7 table + Trigger producing the EXACT SAME RowPayload bytes!
     pg.batch_execute(&format!(
         "CREATE TABLE {ISOLATED_SCHEMA}.poc_bi2_types ( \
             id BIGINT PRIMARY KEY, \
@@ -1781,7 +1575,7 @@ async fn poc_bi_2_inner(
          RETURNS BYTEA AS $$ \
          BEGIN \
            IF p_val IS NULL THEN \
-             RETURN p_tag || E'\\\\x00'::bytea; \
+             RETURN p_tag || E'\\\\x00'::bytea || int4send(0); \
            END IF; \
            RETURN p_tag || E'\\\\x01'::bytea || int4send(octet_length(p_val)) || p_val; \
          END; \
@@ -1790,7 +1584,7 @@ async fn poc_bi_2_inner(
          DECLARE \
            v_payload BYTEA; \
          BEGIN \
-           v_payload := decode('01{regular_fp_hex_lower}000a', 'hex') \
+           v_payload := decode('01000a{regular_fp_hex_lower}', 'hex') \
              || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x01', convert_to(NEW.id::text, 'UTF8')) \
              || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x02', convert_to(NEW.u_val::text, 'UTF8')) \
              || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x08', convert_to(NEW.dec_val::text, 'UTF8')) \
@@ -1904,7 +1698,7 @@ async fn poc_bi_2_inner(
     .await?;
 
     let mysql_bytes_rows: Vec<Vec<u8>> = mysql_root
-        .query("SELECT new_row_payload FROM sync_outbox_bi2 ORDER BY id")
+        .query("SELECT new_row_payload FROM sync_outbox ORDER BY id")
         .await?;
     let pg_bytes_rows: Vec<Vec<u8>> = pg
         .query(
@@ -1918,9 +1712,9 @@ async fn poc_bi_2_inner(
     assert_eq!(mysql_bytes_rows.len(), 2);
     assert_eq!(pg_bytes_rows.len(), 2);
 
-    let expected_row1 = RowPayloadV1 {
-        schema_fp: regular_fp,
-        fields: vec![
+    let expected_row1 = RowPayload {
+        mapping_fingerprint: MappingFingerprint(regular_fp),
+        columns: vec![
             field_i64(Some(i64::MIN)),
             field_u64(Some(u64::MAX)),
             field_decimal(Some("12345678901234567890.12345678")),
@@ -1933,9 +1727,9 @@ async fn poc_bi_2_inner(
             field_bytes(None, None),
         ],
     };
-    let expected_row2 = RowPayloadV1 {
-        schema_fp: regular_fp,
-        fields: vec![
+    let expected_row2 = RowPayload {
+        mapping_fingerprint: MappingFingerprint(regular_fp),
+        columns: vec![
             field_i64(Some(i64::MAX)),
             field_u64(Some(0)),
             field_decimal(Some("-0.00010000")),
@@ -1950,27 +1744,51 @@ async fn poc_bi_2_inner(
     };
 
     // Byte-for-byte identity across MySQL 5.5 Trigger == PG 18 Trigger == Rust encoder!
+    let golden = include_str!("../src/core/fixtures/row_payload_v1.hex").trim();
+    assert_eq!(hex_encode(&mysql_bytes_rows[0]), golden);
+    assert_eq!(hex_encode(&pg_bytes_rows[0]), golden);
+    let mysql_events = regular_reader
+        .poll_bidirectional(&regular_scope, PG_NODE_ID, 2)
+        .await?;
+    assert_eq!(mysql_events.len(), 2);
+    assert_eq!(
+        hex_encode(
+            &mysql_events[0]
+                .new_row_payload
+                .as_ref()
+                .unwrap()
+                .encode(ROW_LIMITS)?
+        ),
+        golden
+    );
+    assert_eq!(
+        hex_encode(
+            &decode_payload(&pg_bytes_rows[0], &regular_fp, &regular_tags, 65_536)?
+                .encode(ROW_LIMITS)?
+        ),
+        golden
+    );
     assert_eq!(mysql_bytes_rows[0], pg_bytes_rows[0]);
-    assert_eq!(mysql_bytes_rows[0], expected_row1.encode()?);
+    assert_eq!(mysql_bytes_rows[0], expected_row1.encode(ROW_LIMITS)?);
     assert_eq!(mysql_bytes_rows[1], pg_bytes_rows[1]);
-    assert_eq!(mysql_bytes_rows[1], expected_row2.encode()?);
+    assert_eq!(mysql_bytes_rows[1], expected_row2.encode(ROW_LIMITS)?);
 
     // Round-trip decode & negative codec guards (fingerprint drift, trailing bytes, truncation).
-    let decoded1 = RowPayloadV1::decode(&mysql_bytes_rows[0], &regular_fp, &regular_tags, 65_536)?;
-    let decoded2 = RowPayloadV1::decode(&pg_bytes_rows[1], &regular_fp, &regular_tags, 65_536)?;
+    let decoded1 = decode_payload(&mysql_bytes_rows[0], &regular_fp, &regular_tags, 65_536)?;
+    let decoded2 = decode_payload(&pg_bytes_rows[1], &regular_fp, &regular_tags, 65_536)?;
     assert_eq!(decoded1, expected_row1);
     assert_eq!(decoded2, expected_row2);
-    assert_ne!(decoded1.fields[8].value, decoded2.fields[8].value); // NULL != ""
-    assert_ne!(decoded1.fields[9].value, decoded2.fields[9].value); // NULL != b""
+    assert_ne!(decoded1.columns[8].value, decoded2.columns[8].value); // NULL != ""
+    assert_ne!(decoded1.columns[9].value, decoded2.columns[9].value); // NULL != b""
 
     let mut bad_fp = regular_fp;
     bad_fp[0] ^= 0xff;
-    assert!(RowPayloadV1::decode(&mysql_bytes_rows[0], &bad_fp, &regular_tags, 65_536).is_err());
+    assert!(decode_payload(&mysql_bytes_rows[0], &bad_fp, &regular_tags, 65_536).is_err());
     let mut with_trailing = mysql_bytes_rows[0].clone();
     with_trailing.push(0x00);
-    assert!(RowPayloadV1::decode(&with_trailing, &regular_fp, &regular_tags, 65_536).is_err());
+    assert!(decode_payload(&with_trailing, &regular_fp, &regular_tags, 65_536).is_err());
     assert!(
-        RowPayloadV1::decode(
+        decode_payload(
             &mysql_bytes_rows[0][..mysql_bytes_rows[0].len() - 1],
             &regular_fp,
             &regular_tags,
@@ -1979,7 +1797,7 @@ async fn poc_bi_2_inner(
         .is_err()
     );
     println!(
-        "[PoC-BI-2.A] Regular types RowPayloadV1 byte-for-byte identical across MySQL 5.5 Trigger ({} B / {} B), PG 18 Trigger, and Rust codec (PASS)",
+        "[PoC-BI-2.A] Regular types RowPayload byte-for-byte identical across MySQL 5.5 Trigger ({} B / {} B), PG 18 Trigger, and Rust codec (PASS)",
         mysql_bytes_rows[0].len(),
         mysql_bytes_rows[1].len()
     );
@@ -1992,13 +1810,12 @@ async fn poc_bi_2_inner(
     let large_fp = schema_fingerprint(
         "poc_bi2_large:id:i64,title:utf8,amount:decimal(18,2),big_text:utf8,big_blob:bytes",
     );
-    let large_fp_upper = hex_encode(&large_fp).to_ascii_uppercase();
     let large_fp_lower = hex_encode(&large_fp);
     let large_tags = [
         RowTypeTag::I64,
-        RowTypeTag::Utf8Str,
+        RowTypeTag::Text,
         RowTypeTag::Decimal,
-        RowTypeTag::Utf8Str,
+        RowTypeTag::Text,
         RowTypeTag::Bytes,
     ];
     let large_cols = ["id", "title", "amount", "big_text", "big_blob"];
@@ -2048,26 +1865,21 @@ async fn poc_bi_2_inner(
     );
 
     // Install hybrid `external_digest` triggers (threshold = MAX_INLINE_ROW_BYTES = 65536).
-    let mysql_row_expr = |row_kw: &str| {
-        format!(
-            "UNHEX(CONCAT( \
-               '01', '{large_fp_upper}', '0005', \
-               '0101', LPAD(HEX(OCTET_LENGTH(CAST({row_kw}.id AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST({row_kw}.id AS CHAR CHARACTER SET ascii)), \
-               '0301', LPAD(HEX(OCTET_LENGTH(CONVERT({row_kw}.title USING utf8mb4))), 8, '0'), HEX(CONVERT({row_kw}.title USING utf8mb4)), \
-               '0801', LPAD(HEX(OCTET_LENGTH(CAST({row_kw}.amount AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST({row_kw}.amount AS CHAR CHARACTER SET ascii)), \
-               IF({row_kw}.big_text IS NULL, '0300', \
-                 IF(OCTET_LENGTH(CONVERT({row_kw}.big_text USING utf8mb4)) > {MAX_INLINE_ROW_BYTES}, \
-                   CONCAT('0302', LPAD(HEX(OCTET_LENGTH(CONVERT({row_kw}.big_text USING utf8mb4))), 16, '0'), SHA2(CONVERT({row_kw}.big_text USING utf8mb4), 256)), \
-                   CONCAT('0301', LPAD(HEX(OCTET_LENGTH(CONVERT({row_kw}.big_text USING utf8mb4))), 8, '0'), HEX(CONVERT({row_kw}.big_text USING utf8mb4))))), \
-               IF({row_kw}.big_blob IS NULL, '0400', \
-                 IF(OCTET_LENGTH({row_kw}.big_blob) > {MAX_INLINE_ROW_BYTES}, \
-                   CONCAT('0402', LPAD(HEX(OCTET_LENGTH({row_kw}.big_blob)), 16, '0'), SHA2({row_kw}.big_blob, 256)), \
-                   CONCAT('0401', LPAD(HEX(OCTET_LENGTH({row_kw}.big_blob)), 8, '0'), HEX({row_kw}.big_blob)))) \
-             ))"
-        )
-    };
-    let new_expr = mysql_row_expr("NEW");
-    let old_expr = mysql_row_expr("OLD");
+    let table = connector
+        .metadata()
+        .inspect_table(ISOLATED_SCHEMA, "poc_bi2_large")
+        .await?;
+    let large_layout = MySql55RowLayout::new(
+        &table,
+        &large_cols,
+        MappingFingerprint(large_fp),
+        PayloadConfig {
+            large_columns: LargeColumns::ExternalDigest,
+            ..PayloadConfig::default()
+        },
+    )?;
+    let new_expr = MySql55Dialect.row_payload_sql(TriggerRow::New, &large_layout)?;
+    let old_expr = MySql55Dialect.row_payload_sql(TriggerRow::Old, &large_layout)?;
     mysql_root
         .query_drop(format!(
             "CREATE TRIGGER trg_bi2_large_i AFTER INSERT ON poc_bi2_large FOR EACH ROW \
@@ -2119,9 +1931,9 @@ async fn poc_bi_2_inner(
          RETURNS BYTEA AS $$ \
          BEGIN \
            IF p_val IS NULL THEN \
-             RETURN p_tag || E'\\\\x00'::bytea; \
+             RETURN p_tag || E'\\\\x00'::bytea || int4send(0); \
            ELSIF octet_length(p_val) > p_limit THEN \
-             RETURN p_tag || E'\\\\x02'::bytea || int8send(octet_length(p_val)::bigint) || sha256(p_val); \
+             RETURN p_tag || E'\\\\x02'::bytea || int4send(40) || int8send(octet_length(p_val)::bigint) || sha256(p_val); \
            ELSE \
              RETURN p_tag || E'\\\\x01'::bytea || int4send(octet_length(p_val)) || p_val; \
            END IF; \
@@ -2134,7 +1946,7 @@ async fn poc_bi_2_inner(
            IF current_setting('bifrost.applying', true) = 'on' THEN \
              RETURN NULL; \
            END IF; \
-           v_new := decode('01{large_fp_lower}0005', 'hex') \
+           v_new := decode('010005{large_fp_lower}', 'hex') \
              || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x01', convert_to(NEW.id::text, 'UTF8')) \
              || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x03', convert_to(NEW.title, 'UTF8')) \
              || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x08', convert_to(NEW.amount::text, 'UTF8')) \
@@ -2264,30 +2076,30 @@ async fn poc_bi_2_inner(
         "external_digest payload must stay tiny (<256 B), got {} B",
         ev20_payload_bytes.len()
     );
-    let ev20_decoded = RowPayloadV1::decode(
+    let ev20_decoded = decode_payload(
         &ev20_payload_bytes,
         &large_fp,
         &large_tags,
         MAX_INLINE_ROW_BYTES,
     )?;
     assert_eq!(
-        ev20_decoded.fields[1].value,
-        RowFieldValue::Inline(b"hybrid_large_row".to_vec())
+        ev20_decoded.columns[1].value,
+        RowColumnValue::Inline(b"hybrid_large_row".to_vec())
     );
     assert_eq!(
-        ev20_decoded.fields[2].value,
-        RowFieldValue::Inline(b"999.95".to_vec())
+        ev20_decoded.columns[2].value,
+        RowColumnValue::Inline(b"999.95".to_vec())
     );
     assert_eq!(
-        ev20_decoded.fields[3].value,
-        RowFieldValue::ExternalDigest {
+        ev20_decoded.columns[3].value,
+        RowColumnValue::ExternalDigest {
             byte_len: big_text_v1.len() as u64,
             sha256: big_text_v1_sha,
         }
     );
     assert_eq!(
-        ev20_decoded.fields[4].value,
-        RowFieldValue::ExternalDigest {
+        ev20_decoded.columns[4].value,
+        RowColumnValue::ExternalDigest {
             byte_len: big_blob_v1.len() as u64,
             sha256: big_blob_v1_sha,
         }
@@ -2341,7 +2153,7 @@ async fn poc_bi_2_inner(
     assert_eq!(read_blob_bytes, big_blob_v1);
 
     // Apply verified large row to PG (without suppression so we also verify PG Trigger generates
-    // the EXACT SAME byte-for-byte external_digest RowPayloadV1!).
+    // the EXACT SAME byte-for-byte external_digest RowPayload!).
     pg.execute(
         &format!(
             "INSERT INTO {ISOLATED_SCHEMA}.poc_bi2_large \
@@ -2369,7 +2181,7 @@ async fn poc_bi_2_inner(
         .get(0);
     assert_eq!(
         pg_ev20_payload, ev20_payload_bytes,
-        "PG 18 external_digest RowPayloadV1 MUST match MySQL 5.5 byte-for-byte!"
+        "PG 18 external_digest RowPayload MUST match MySQL 5.5 byte-for-byte!"
     );
 
     // Verify PG chunked read back also matches length + SHA-256!
@@ -2494,9 +2306,9 @@ async fn poc_bi_2_inner(
         )
         .await?
         .context("missing mixed update 1")?;
-    let u1_old = RowPayloadV1::decode(&ev20_u1_old, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
-    let u1_new = RowPayloadV1::decode(&ev20_u1_new, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
-    let u1_diff = u1_old.diff_columns(&u1_new, &large_cols);
+    let u1_old = decode_payload(&ev20_u1_old, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
+    let u1_new = decode_payload(&ev20_u1_new, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
+    let u1_diff = diff_columns(&u1_old, &u1_new, &large_cols);
     assert_eq!(
         u1_diff,
         vec!["title".to_owned()],
@@ -2527,17 +2339,17 @@ async fn poc_bi_2_inner(
         )
         .await?
         .context("missing mixed update 2")?;
-    let u2_old = RowPayloadV1::decode(&ev20_u2_old, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
-    let u2_new = RowPayloadV1::decode(&ev20_u2_new, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
-    let u2_diff = u2_old.diff_columns(&u2_new, &large_cols);
+    let u2_old = decode_payload(&ev20_u2_old, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
+    let u2_new = decode_payload(&ev20_u2_new, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
+    let u2_diff = diff_columns(&u2_old, &u2_new, &large_cols);
     assert_eq!(
         u2_diff,
         vec!["big_blob".to_owned()],
         "1-byte flip past 1 MiB in big_blob must detect ONLY `big_blob` changed"
     );
     assert_eq!(
-        u2_new.fields[4].value,
-        RowFieldValue::ExternalDigest {
+        u2_new.columns[4].value,
+        RowColumnValue::ExternalDigest {
             byte_len: big_blob_v2.len() as u64,
             sha256: big_blob_v2_sha,
         }
@@ -2583,9 +2395,9 @@ async fn poc_bi_2_inner(
     assert_eq!(pending_chain.len(), 2);
     let (e1_id, e1_ver, _, ref e1_new_raw) = pending_chain[0];
     let (e2_id, e2_ver, ref e2_old_raw, ref e2_new_raw) = pending_chain[1];
-    let e1_new = RowPayloadV1::decode(e1_new_raw, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
-    let e2_old = RowPayloadV1::decode(e2_old_raw, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
-    let e2_new = RowPayloadV1::decode(e2_new_raw, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
+    let e1_new = decode_payload(e1_new_raw, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
+    let e2_old = decode_payload(e2_old_raw, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
+    let e2_new = decode_payload(e2_new_raw, &large_fp, &large_tags, MAX_INLINE_ROW_BYTES)?;
 
     // Direct chunked read for e1 (v4) MUST fail because live row is now v5 (big_blob_v4)!
     let mut fresh_reader = reader_1m_pool.get_conn().await?;
@@ -2624,8 +2436,8 @@ async fn poc_bi_2_inner(
     .await?;
     assert_eq!(e2_verified_blob, big_blob_v4);
     assert_eq!(
-        e2_new.fields[4].value,
-        RowFieldValue::ExternalDigest {
+        e2_new.columns[4].value,
+        RowColumnValue::ExternalDigest {
             byte_len: big_blob_v4.len() as u64,
             sha256: big_blob_v4_sha,
         }
@@ -2834,10 +2646,10 @@ struct Bi3Event {
     new_row: Option<AccountRow>,
 }
 
-fn encode_account_row(fp: &[u8; 16], row: &AccountRow) -> Result<Vec<u8>> {
-    RowPayloadV1 {
-        schema_fp: *fp,
-        fields: vec![
+fn encode_account_row(fp: &[u8; 32], row: &AccountRow) -> Result<Vec<u8>> {
+    RowPayload {
+        mapping_fingerprint: MappingFingerprint(*fp),
+        columns: vec![
             field_i64(Some(row.id)),
             field_utf8(Some(&row.owner_name), None),
             field_decimal(Some(&format!("{:.2}", row.balance))),
@@ -2845,23 +2657,24 @@ fn encode_account_row(fp: &[u8; 16], row: &AccountRow) -> Result<Vec<u8>> {
             field_utf8(row.note.as_deref(), None),
         ],
     }
-    .encode()
+    .encode(ROW_LIMITS)
+    .map_err(Into::into)
 }
 
-fn decode_account_row(fp: &[u8; 16], bytes: &[u8]) -> Result<AccountRow> {
+fn decode_account_row(fp: &[u8; 32], bytes: &[u8]) -> Result<AccountRow> {
     let tags = [
         RowTypeTag::I64,
-        RowTypeTag::Utf8Str,
+        RowTypeTag::Text,
         RowTypeTag::Decimal,
-        RowTypeTag::Utf8Str,
-        RowTypeTag::Utf8Str,
+        RowTypeTag::Text,
+        RowTypeTag::Text,
     ];
-    let payload = RowPayloadV1::decode(bytes, fp, &tags, 65_536)?;
+    let payload = decode_payload(bytes, fp, &tags, 65_536)?;
     let as_str = |idx: usize| -> Result<Option<String>> {
-        match &payload.fields[idx].value {
-            RowFieldValue::Null => Ok(None),
-            RowFieldValue::Inline(raw) => Ok(Some(String::from_utf8(raw.clone())?)),
-            RowFieldValue::ExternalDigest { .. } => bail!("unexpected external digest"),
+        match &payload.columns[idx].value {
+            RowColumnValue::Null => Ok(None),
+            RowColumnValue::Inline(raw) => Ok(Some(String::from_utf8(raw.clone())?)),
+            RowColumnValue::ExternalDigest { .. } => bail!("unexpected external digest"),
         }
     };
     Ok(AccountRow {
@@ -2891,24 +2704,23 @@ fn changed_account_columns(old_row: &AccountRow, new_row: &AccountRow) -> BTreeS
 }
 
 fn deterministic_resolution_id(
+    audit_key: &AuditKey,
     table: &str,
     pk_id: i64,
-    mysql_gen: i64,
-    mysql_ver: i64,
-    pg_gen: i64,
-    pg_ver: i64,
+    versions: (i64, i64, i64, i64),
     policy: &ConflictPolicyConfig,
 ) -> String {
+    let (mysql_gen, mysql_ver, pg_gen, pg_ver) = versions;
     let input = format!(
         "{PIPELINE_ID}|{table}|{pk_id}|{mysql_gen}:{mysql_ver}|{pg_gen}:{pg_ver}|{:?}|{:?}|{}",
         policy.detect_type, policy.resolve_type, policy.preferred_node
     );
-    hex_encode(&sha256_bytes(input.as_bytes()))
+    hex_encode(&audit_key.resolution_id(input.as_bytes()))
 }
 
-fn redact_pk(table: &str, pk_id: i64) -> String {
-    let digest = hex_encode(&sha256_bytes(format!("{table}:{pk_id}").as_bytes()));
-    format!("pk_sha256:{}", &digest[..16])
+fn redact_pk(audit_key: &AuditKey, table: &str, pk_id: i64) -> String {
+    let id = audit_key.redact(PIPELINE_ID, table, &pk_id.to_be_bytes());
+    format!("pk_hmac_sha256:{}", hex_encode(id.as_bytes()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3107,6 +2919,11 @@ async fn apply_repair_to_mysql(
 ) -> Result<()> {
     mysql.query_drop("START TRANSACTION").await?;
     let res: Result<()> = async {
+        let baseline: Option<(i64, i64)> = mysql.exec_first(
+            "SELECT mysql_ver, pg_ver FROM sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = ? FOR UPDATE", (pk_id,),
+        ).await?;
+        ensure!(baseline.is_none_or(|(mysql_ver, pg_ver)| mysql_ver <= new_mysql_ver && pg_ver <= new_pg_ver),
+            "MySQL repair baseline has advanced");
         mysql
             .exec_drop(
                 "SET @bifrost_applying = 1, @bifrost_origin_node = ?",
@@ -3208,6 +3025,16 @@ async fn apply_repair_to_pg_and_audit(
     .await?;
 
     if audit.resolution_status == "RESOLVED" {
+        let baseline = tx.query_opt(
+            &format!("SELECT mysql_ver, pg_ver FROM {ISOLATED_SCHEMA}.sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = $1 FOR UPDATE"),
+            &[&pk_id],
+        ).await?;
+        ensure!(
+            baseline
+                .is_none_or(|row| row.get::<_, i64>(0) <= new_mysql_ver
+                    && row.get::<_, i64>(1) <= new_pg_ver),
+            "PostgreSQL repair baseline has advanced"
+        );
         match row_opt {
             Some(row) => {
                 tx.execute(
@@ -3427,7 +3254,7 @@ type Bi3MysqlOutboxRow = (
     Option<Vec<u8>>,
 );
 
-async fn poll_mysql_bi3_event(conn: &mut MySqlConn, fp: &[u8; 16], pk_id: i64) -> Result<Bi3Event> {
+async fn poll_mysql_bi3_event(conn: &mut MySqlConn, fp: &[u8; 32], pk_id: i64) -> Result<Bi3Event> {
     let row: Bi3MysqlOutboxRow = conn
         .exec_first(
             "SELECT id, op_type, base_mysql_ver, base_pg_ver, event_ver, captured_utc_sec, \
@@ -3460,7 +3287,7 @@ async fn poll_mysql_bi3_event(conn: &mut MySqlConn, fp: &[u8; 16], pk_id: i64) -
     })
 }
 
-async fn poll_pg_bi3_event(pg: &PgClient, fp: &[u8; 16], pk_id: i64) -> Result<Bi3Event> {
+async fn poll_pg_bi3_event(pg: &PgClient, fp: &[u8; 32], pk_id: i64) -> Result<Bi3Event> {
     let r = pg
         .query_one(
             &format!(
@@ -3498,6 +3325,12 @@ async fn poll_pg_bi3_event(pg: &PgClient, fp: &[u8; 16], pk_id: i64) -> Result<B
 
 #[tokio::test]
 async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Result<()> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut audit_secret = [0; 32];
+    SystemRandom::new()
+        .fill(&mut audit_secret)
+        .map_err(|_| anyhow!("failed to provision PoC audit key"))?;
+    let audit_key = AuditKey::new(&audit_secret);
     let _guard = db_lock().lock().await;
     let env = DualDbEnv::from_env();
     reset_isolated_environment(&env).await?;
@@ -3516,7 +3349,6 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     let acct_fp = schema_fingerprint(
         "poc_bi3_accounts:id:i64,owner_name:utf8,balance:decimal(18,2),status:utf8,note:utf8",
     );
-    let acct_fp_upper = hex_encode(&acct_fp).to_ascii_uppercase();
     let acct_fp_lower = hex_encode(&acct_fp);
 
     // Setup zero-intrusion business table + sync_row_state + outbox + handoff on MySQL 5.5.
@@ -3554,6 +3386,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
                 base_mysql_ver BIGINT NOT NULL, \
                 base_pg_ver BIGINT NOT NULL, \
                 event_ver BIGINT NOT NULL, \
+                capture_generation BIGINT NOT NULL DEFAULT 1, \
                 captured_utc_sec BIGINT NULL, \
                 old_row_payload LONGBLOB NULL, \
                 new_row_payload LONGBLOB NULL, \
@@ -3573,20 +3406,19 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
 
-    let mysql_acct_expr = |kw: &str| {
-        format!(
-            "UNHEX(CONCAT( \
-               '01', '{acct_fp_upper}', '0005', \
-               '0101', LPAD(HEX(OCTET_LENGTH(CAST({kw}.id AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST({kw}.id AS CHAR CHARACTER SET ascii)), \
-               '0301', LPAD(HEX(OCTET_LENGTH(CONVERT({kw}.owner_name USING utf8mb4))), 8, '0'), HEX(CONVERT({kw}.owner_name USING utf8mb4)), \
-               '0801', LPAD(HEX(OCTET_LENGTH(CAST({kw}.balance AS CHAR CHARACTER SET ascii))), 8, '0'), HEX(CAST({kw}.balance AS CHAR CHARACTER SET ascii)), \
-               '0301', LPAD(HEX(OCTET_LENGTH(CONVERT({kw}.status USING utf8mb4))), 8, '0'), HEX(CONVERT({kw}.status USING utf8mb4)), \
-               IF({kw}.note IS NULL, '0300', CONCAT('0301', LPAD(HEX(OCTET_LENGTH(CONVERT({kw}.note USING utf8mb4))), 8, '0'), HEX(CONVERT({kw}.note USING utf8mb4)))) \
-             ))"
-        )
-    };
-    let m_old_sql = mysql_acct_expr("OLD");
-    let m_new_sql = mysql_acct_expr("NEW");
+    let connector = mysql_fixture_connector(&env).await?;
+    let table = connector
+        .metadata()
+        .inspect_table(ISOLATED_SCHEMA, "poc_bi3_accounts")
+        .await?;
+    let layout = MySql55RowLayout::new(
+        &table,
+        &["id", "owner_name", "balance", "status", "note"],
+        MappingFingerprint(acct_fp),
+        PayloadConfig::default(),
+    )?;
+    let m_old_sql = MySql55Dialect.row_payload_sql(TriggerRow::Old, &layout)?;
+    let m_new_sql = MySql55Dialect.row_payload_sql(TriggerRow::New, &layout)?;
 
     for (op, ev_sql, pk_ref, old_payload_sql, new_payload_sql, tomb) in [
         (
@@ -3650,6 +3482,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
             base_mysql_ver BIGINT NOT NULL, \
             base_pg_ver BIGINT NOT NULL, \
             event_ver BIGINT NOT NULL, \
+            capture_generation BIGINT NOT NULL DEFAULT 1, \
             captured_utc_sec BIGINT NULL, \
             old_row_payload BYTEA NULL, \
             new_row_payload BYTEA NULL, \
@@ -3683,14 +3516,14 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
          CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi3_enc_col(p_tag BYTEA, p_val BYTEA) \
          RETURNS BYTEA AS $$ \
          BEGIN \
-           IF p_val IS NULL THEN RETURN p_tag || E'\\\\x00'::bytea; END IF; \
+           IF p_val IS NULL THEN RETURN p_tag || E'\\\\x00'::bytea || int4send(0); END IF; \
            RETURN p_tag || E'\\\\x01'::bytea || int4send(octet_length(p_val)) || p_val; \
          END; \
          $$ LANGUAGE plpgsql IMMUTABLE; \
          CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi3_enc_row(p_r {ISOLATED_SCHEMA}.poc_bi3_accounts) \
          RETURNS BYTEA AS $$ \
          BEGIN \
-           RETURN decode('01{acct_fp_lower}0005', 'hex') \
+           RETURN decode('010005{acct_fp_lower}', 'hex') \
              || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x01', convert_to(p_r.id::text, 'UTF8')) \
              || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x03', convert_to(p_r.owner_name, 'UTF8')) \
              || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x08', convert_to(p_r.balance::text, 'UTF8')) \
@@ -3797,12 +3630,10 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     assert_eq!(merged_3a.note.as_deref(), Some("init"));
 
     let res_id_3a = deterministic_resolution_id(
+        &audit_key,
         "poc_bi3_accounts",
         3001,
-        1,
-        m_ev_3a.event_ver,
-        1,
-        p_ev_3a.event_ver,
+        (1, m_ev_3a.event_ver, 1, p_ev_3a.event_ver),
         &policy_mysql_pref,
     );
     apply_repair_to_mysql(
@@ -3823,7 +3654,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         &ConflictAuditEntry {
             resolution_id: res_id_3a,
             direction: "mysql_to_pg".into(),
-            redacted_pk: redact_pk("poc_bi3_accounts", 3001),
+            redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3001),
             mysql_generation: 1,
             mysql_version: m_ev_3a.event_ver,
             pg_generation: 1,
@@ -3904,12 +3735,10 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     assert_eq!(win_3b1.note.as_deref(), Some("mysql_note")); // MySQL independent col kept
     assert_eq!(win_3b1.status, "HOLD"); // PG independent col kept!
     let res_id_3b1 = deterministic_resolution_id(
+        &audit_key,
         "poc_bi3_accounts",
         3002,
-        1,
-        m_ev_3b1.event_ver,
-        1,
-        p_ev_3b1.event_ver,
+        (1, m_ev_3b1.event_ver, 1, p_ev_3b1.event_ver),
         &policy_mysql_pref,
     );
     apply_repair_to_mysql(
@@ -3930,7 +3759,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         &ConflictAuditEntry {
             resolution_id: res_id_3b1,
             direction: "mysql_to_pg".into(),
-            redacted_pk: redact_pk("poc_bi3_accounts", 3002),
+            redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3002),
             mysql_generation: 1,
             mysql_version: m_ev_3b1.event_ver,
             pg_generation: 1,
@@ -4006,12 +3835,10 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     assert_eq!(winner_3b2, PG_NODE_ID);
     assert_eq!(win_3b2.balance, Decimal::new(11100, 2));
     let res_id_3b2 = deterministic_resolution_id(
+        &audit_key,
         "poc_bi3_accounts",
         3003,
-        1,
-        m_ev_3b2.event_ver,
-        1,
-        p_ev_3b2.event_ver,
+        (1, m_ev_3b2.event_ver, 1, p_ev_3b2.event_ver),
         &policy_pg_pref,
     );
     apply_repair_to_mysql(
@@ -4032,7 +3859,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         &ConflictAuditEntry {
             resolution_id: res_id_3b2,
             direction: "pg_to_mysql".into(),
-            redacted_pk: redact_pk("poc_bi3_accounts", 3003),
+            redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3003),
             mysql_generation: 1,
             mysql_version: m_ev_3b2.event_ver,
             pg_generation: 1,
@@ -4106,12 +3933,10 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     };
     assert_eq!(ctype_3c1, "delete_update_concurrent");
     let res_id_3c1 = deterministic_resolution_id(
+        &audit_key,
         "poc_bi3_accounts",
         3004,
-        1,
-        m_ev_3c1.event_ver,
-        1,
-        p_ev_3c1.event_ver,
+        (1, m_ev_3c1.event_ver, 1, p_ev_3c1.event_ver),
         &policy_mysql_pref,
     );
     apply_repair_to_mysql(
@@ -4132,7 +3957,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         &ConflictAuditEntry {
             resolution_id: res_id_3c1,
             direction: "mysql_to_pg".into(),
-            redacted_pk: redact_pk("poc_bi3_accounts", 3004),
+            redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3004),
             mysql_generation: 1,
             mysql_version: m_ev_3c1.event_ver,
             pg_generation: 1,
@@ -4195,12 +4020,10 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         bail!("expected DELETE-wins tombstone for 3C-2");
     };
     let res_id_3c2 = deterministic_resolution_id(
+        &audit_key,
         "poc_bi3_accounts",
         3005,
-        1,
-        m_ev_3c2.event_ver,
-        1,
-        p_ev_3c2.event_ver,
+        (1, m_ev_3c2.event_ver, 1, p_ev_3c2.event_ver),
         &policy_mysql_pref,
     );
     apply_repair_to_mysql(
@@ -4221,7 +4044,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         &ConflictAuditEntry {
             resolution_id: res_id_3c2,
             direction: "mysql_to_pg".into(),
-            redacted_pk: redact_pk("poc_bi3_accounts", 3005),
+            redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3005),
             mysql_generation: 1,
             mysql_version: m_ev_3c2.event_ver,
             pg_generation: 1,
@@ -4310,12 +4133,10 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         bail!("expected converged row for 3D");
     };
     let res_id_3d = deterministic_resolution_id(
+        &audit_key,
         "poc_bi3_accounts",
         3006,
-        1,
-        m_ev_3d.event_ver,
-        1,
-        p_ev_3d.event_ver,
+        (1, m_ev_3d.event_ver, 1, p_ev_3d.event_ver),
         &policy_pg_pref,
     );
 
@@ -4365,7 +4186,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     let audit_3d = ConflictAuditEntry {
         resolution_id: res_id_3d.clone(),
         direction: "pg_to_mysql".into(),
-        redacted_pk: redact_pk("poc_bi3_accounts", 3006),
+        redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3006),
         mysql_generation: 1,
         mysql_version: m_ev_3d.event_ver,
         pg_generation: 1,
@@ -4381,6 +4202,45 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         changed_columns: cols_3d.join(","),
         operator_id: None,
     };
+    let pg_baseline_sql = format!(
+        "SELECT mysql_ver, pg_ver FROM {ISOLATED_SCHEMA}.sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = 3006"
+    );
+    let before = pg.query_one(&pg_baseline_sql, &[]).await?;
+    let pg_outbox = format!("{ISOLATED_SCHEMA}.sync_outbox_bi3");
+    let pg_event = p_ev_3d.outbox_id as i64;
+    pg.batch_execute(&format!("ALTER TABLE {ISOLATED_SCHEMA}.sync_conflict_audit ADD CONSTRAINT fixture_audit_failure CHECK (FALSE) NOT VALID")).await?;
+    assert!(
+        apply_repair_to_pg_and_audit(
+            &mut pg,
+            3006,
+            Some(&win_3d),
+            m_ev_3d.event_ver,
+            p_ev_3d.event_ver,
+            &audit_3d
+        )
+        .await
+        .is_err()
+    );
+    let after = pg.query_one(&pg_baseline_sql, &[]).await?;
+    assert_eq!(
+        (before.get::<_, i64>(0), before.get::<_, i64>(1)),
+        (after.get::<_, i64>(0), after.get::<_, i64>(1))
+    );
+    let blocked: Option<u8> = mysql
+        .exec_first(
+            "SELECT pg_audit_synced FROM sync_conflict_handoff WHERE resolution_id = ?",
+            (&res_id_3d,),
+        )
+        .await?;
+    assert_eq!(
+        blocked,
+        Some(0),
+        "failed audit must leave the retry handoff open"
+    );
+    pg.batch_execute(&format!(
+        "ALTER TABLE {ISOLATED_SCHEMA}.sync_conflict_audit DROP CONSTRAINT fixture_audit_failure"
+    ))
+    .await?;
     for _retry in 0..2 {
         apply_repair_to_mysql(
             &mut mysql,
@@ -4407,18 +4267,38 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
             (res_id_3d.as_str(),),
         )
         .await?;
-    // Only AFTER both sides + unified PG audit are complete do we ACK!
+    let pg_ack_sql = format!(
+        "UPDATE {pg_outbox} SET status = 1 WHERE id = $1 AND capture_generation = $2 AND status = 0"
+    );
+    let mysql_ack_sql = "UPDATE sync_outbox_bi3 AS o JOIN sync_conflict_handoff AS h ON h.resolution_id = ? SET o.status = 1 WHERE o.id = ? AND o.capture_generation = ? AND o.status = 0 AND h.mysql_applied = 1 AND h.pg_audit_synced = 1";
+    assert_eq!(pg.execute(&pg_ack_sql, &[&pg_event, &2_i64]).await?, 0);
+    mysql
+        .exec_drop(mysql_ack_sql, (&res_id_3d, m_ev_3d.outbox_id, 2))
+        .await?;
+    assert_eq!(
+        mysql.affected_rows(),
+        0,
+        "stale generation cannot ACK recovered MySQL work"
+    );
+    let tx = pg.transaction().await?;
+    assert_eq!(
+        tx.execute(&pg_ack_sql, &[&pg_event, &audit_3d.pg_generation])
+            .await?,
+        1
+    );
+    tx.rollback().await?;
+    assert_eq!(
+        pg.execute(&pg_ack_sql, &[&pg_event, &audit_3d.pg_generation])
+            .await?,
+        1
+    );
     mysql
         .exec_drop(
-            "UPDATE sync_outbox_bi3 SET status = 1 WHERE id = ?",
-            (m_ev_3d.outbox_id,),
+            mysql_ack_sql,
+            (&res_id_3d, m_ev_3d.outbox_id, audit_3d.mysql_generation),
         )
         .await?;
-    pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
-        &[&(p_ev_3d.outbox_id as i64)],
-    )
-    .await?;
+    assert_eq!(mysql.affected_rows(), 1);
 
     let audit_3d_count: i64 = pg
         .query_one(
@@ -4564,12 +4444,10 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         bail!("expected PendingManual for manual policy");
     };
     let res_id_man = deterministic_resolution_id(
+        &audit_key,
         "poc_bi3_accounts",
         3008,
-        1,
-        m_ev_man.event_ver,
-        1,
-        p_ev_man.event_ver,
+        (1, m_ev_man.event_ver, 1, p_ev_man.event_ver),
         &manual_policy,
     );
     apply_repair_to_pg_and_audit(
@@ -4581,7 +4459,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         &ConflictAuditEntry {
             resolution_id: res_id_man.clone(),
             direction: "mysql_to_pg".into(),
-            redacted_pk: redact_pk("poc_bi3_accounts", 3008),
+            redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3008),
             mysql_generation: 1,
             mysql_version: m_ev_man.event_ver,
             pg_generation: 1,
@@ -4644,7 +4522,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         &ConflictAuditEntry {
             resolution_id: res_id_man.clone(),
             direction: "mysql_to_pg".into(),
-            redacted_pk: redact_pk("poc_bi3_accounts", 3008),
+            redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3008),
             mysql_generation: 1,
             mysql_version: m_ev_man.event_ver,
             pg_generation: 1,
@@ -4724,6 +4602,15 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     for r in &audit_rows {
         let dir: String = r.get(0);
         *dirs.entry(dir).or_insert(0) += 1;
+        let redacted: String = r.get(2);
+        let digest = redacted
+            .strip_prefix("pk_hmac_sha256:")
+            .context("versioned audit pseudonym")?;
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        for candidate in 3001_i64..=3008 {
+            assert_ne!(digest, hex_encode(&sha256_bytes(&candidate.to_be_bytes())));
+        }
         let combined = format!(
             "{}|{}|{}|{}|{}",
             r.get::<_, String>(1),
