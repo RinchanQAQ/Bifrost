@@ -148,11 +148,11 @@ impl MySql55Dialect {
     pub(crate) fn text_literal(&self, value: &str) -> String {
         use std::fmt::Write;
 
-        let mut sql = String::from("_utf8mb4 X'");
+        let mut sql = String::from("CONVERT(X'");
         for byte in value.bytes() {
             write!(sql, "{byte:02X}").expect("writing to a String cannot fail");
         }
-        sql.push('\'');
+        sql.push_str("' USING utf8mb4)");
         sql
     }
 }

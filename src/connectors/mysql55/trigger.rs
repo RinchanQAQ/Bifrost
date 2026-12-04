@@ -1,23 +1,1440 @@
-//! MySQL 5.5 Trigger lifecycle manager skeleton (`SPEC.md` Sections 7.2–7.3, `PLAN.md` Milestone 2.3–2.4).
-//!
-//! Manages engine-owned `AFTER INSERT` / `AFTER UPDATE` / `AFTER DELETE` triggers
-//! without ever overwriting or dropping non-engine business triggers.
+//! MySQL 5.5 capture trigger generation and lifecycle management.
 
-/// Supported Trigger lifecycle operations (`PLAN.md` Section 2.4).
+use mysql_async::{Conn, prelude::Queryable};
+use thiserror::Error;
+
+use crate::core::errors::{SyncError, SyncResult};
+use crate::core::metadata::{
+    ColumnSchema, TableSchema, TriggerFingerprint, TriggerInfo, TriggerTiming,
+};
+use crate::core::models::{EventScope, MAX_PK_CONTENT_BYTES, OpType, PkTypeTag};
+use crate::core::traits::DdlDialect;
+
+use super::dialect::{
+    MySql55Dialect, OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE, TriggerRow,
+};
+
+const SQL_MODE: &str = "STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES";
+const CLIENT_CHARSET: &str = "utf8mb4";
+const CONNECTION_COLLATION: &str = "utf8mb4_bin";
+const TRIGGER_COLUMNS: &str = "TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_SCHEMA, \
+    EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT, DEFINER, \
+    SQL_MODE, CHARACTER_SET_CLIENT, COLLATION_CONNECTION, DATABASE_COLLATION";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerLifecycleAction {
-    /// Inspect existing triggers and detect conflicts.
     Inspect,
-    /// Install engine-managed capture triggers after pre-installation guards pass.
     Install,
-    /// Verify installed engine triggers match expected definitions.
     Verify,
-    /// Uninstall only engine-owned triggers.
     Uninstall,
 }
 
-/// Placeholder Trigger lifecycle manager for MySQL 5.5.
-///
-/// Full trigger generation and conflict-safe installation are scheduled for Milestone 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedTrigger {
+    pub name: String,
+    pub event: OpType,
+    pub action_statement: String,
+    pub create_sql: String,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
-pub struct MySql55TriggerManager;
+pub struct TriggerGenerator;
+
+impl TriggerGenerator {
+    pub fn generate(
+        &self,
+        table: &TableSchema,
+        outbox_schema: &str,
+    ) -> SyncResult<[GeneratedTrigger; 3]> {
+        reject_system_table(table, outbox_schema)?;
+        let dialect = MySql55Dialect;
+        let source = dialect.qualified_name(&table.schema_name, &table.table_name)?;
+        let outbox = dialect.qualified_name(outbox_schema, OUTBOX_TABLE)?;
+        let pk_columns = table
+            .primary_key
+            .iter()
+            .map(|name| {
+                let column = table
+                    .columns
+                    .iter()
+                    .find(|column| &column.name == name)
+                    .ok_or_else(|| {
+                        SyncError::SchemaMismatch(format!("missing primary key column {name:?}"))
+                    })?;
+                if column.nullable {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "nullable primary key column {name:?}"
+                    )));
+                }
+                Ok((column, type_tag(column)?))
+            })
+            .collect::<SyncResult<Vec<_>>>()?;
+        let pk = pk_columns
+            .iter()
+            .map(|(column, tag)| (column.name.as_str(), *tag))
+            .collect::<Vec<_>>();
+        let old = payload_statements(TriggerRow::Old, &pk_columns, &pk)?;
+        let new = payload_statements(TriggerRow::New, &pk_columns, &pk)?;
+        let table_literal = dialect.text_literal(&table.table_name);
+
+        let generate = |event| -> SyncResult<GeneratedTrigger> {
+            let name = trigger_name(&table.table_name, event);
+            let qualified_trigger = dialect.qualified_name(&table.schema_name, &name)?;
+            let old_var = dialect.quote_identifier("bifrost_old_pk")?;
+            let new_var = dialect.quote_identifier("bifrost_new_pk")?;
+            let (old_value, new_value, old_statements, new_statements) = match event {
+                OpType::Insert => ("NULL", new_var.as_str(), "", new.as_str()),
+                OpType::Update => (
+                    old_var.as_str(),
+                    new_var.as_str(),
+                    old.as_str(),
+                    new.as_str(),
+                ),
+                OpType::Delete => (old_var.as_str(), "NULL", old.as_str(), ""),
+            };
+            let action_statement = format!(
+                "BEGIN\n\
+                 DECLARE {old_var} MEDIUMBLOB;\n\
+                 DECLARE {new_var} MEDIUMBLOB;\n\
+                 {old_statements}{new_statements}\
+                 INSERT INTO {outbox} \
+                 (`table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, `next_attempt_at`) \
+                 VALUES ({table_literal}, '{}', {old_value}, {new_value}, NOW(), NOW());\n\
+                 END",
+                event_code(event)
+            );
+            let create_sql = format!(
+                "CREATE DEFINER = CURRENT_USER TRIGGER {qualified_trigger} AFTER {} \
+                 ON {source} FOR EACH ROW {action_statement}",
+                event_name(event)
+            );
+            Ok(GeneratedTrigger {
+                name,
+                event,
+                action_statement,
+                create_sql,
+            })
+        };
+
+        Ok([
+            generate(OpType::Insert)?,
+            generate(OpType::Update)?,
+            generate(OpType::Delete)?,
+        ])
+    }
+}
+
+fn reject_system_table(table: &TableSchema, outbox_schema: &str) -> SyncResult<()> {
+    if table.schema_name.eq_ignore_ascii_case(outbox_schema)
+        && [OUTBOX_TABLE, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE]
+            .iter()
+            .any(|name| table.table_name.eq_ignore_ascii_case(name))
+    {
+        return Err(SyncError::ConfigurationError(
+            "system tables cannot be capture sources".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn type_tag(column: &ColumnSchema) -> SyncResult<PkTypeTag> {
+    use PkTypeTag::*;
+    Ok(match column.data_type.to_ascii_lowercase().as_str() {
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+            if column.unsigned {
+                U64
+            } else {
+                I64
+            }
+        }
+        "char" | "varchar" => Utf8String,
+        "binary" | "varbinary" => Bytes,
+        "date" => Date,
+        "datetime" => DateTime,
+        "timestamp" => Timestamp,
+        "decimal" | "numeric" => Decimal,
+        _ => {
+            return Err(SyncError::UnsupportedOperation(format!(
+                "unsupported primary key type {} for {:?}",
+                column.data_type, column.name
+            )));
+        }
+    })
+}
+
+fn payload_statements(
+    row: TriggerRow,
+    columns: &[(&ColumnSchema, PkTypeTag)],
+    pk: &[(&str, PkTypeTag)],
+) -> SyncResult<String> {
+    let dialect = MySql55Dialect;
+    let variable = dialect.quote_identifier(match row {
+        TriggerRow::Old => "bifrost_old_pk",
+        TriggerRow::New => "bifrost_new_pk",
+    })?;
+    let expression = dialect.pk_payload_sql(row, pk)?;
+    let limit = 2 + 5 * pk.len() + MAX_PK_CONTENT_BYTES;
+    let mut invalid = vec![
+        format!("{variable} IS NULL"),
+        format!("OCTET_LENGTH({variable}) > {limit}"),
+    ];
+
+    for &(column, tag) in columns {
+        if tag != PkTypeTag::Utf8String {
+            continue;
+        }
+        let charset = column.character_set.as_deref().ok_or_else(|| {
+            SyncError::SchemaMismatch(format!(
+                "missing character set for primary key {:?}",
+                column.name
+            ))
+        })?;
+        let charset = dialect.quote_identifier(charset)?;
+        let column = dialect.row_column(row, &column.name)?;
+        // Compare original bytes with a UTF-8 round trip to catch lossy legacy conversions.
+        invalid.push(format!(
+            "NOT (CAST(CONVERT(CONVERT({column} USING utf8mb4) USING {charset}) AS BINARY) \
+             <=> CAST({column} AS BINARY))"
+        ));
+    }
+
+    Ok(format!(
+        "SET {variable} = {expression};\n\
+         IF {} THEN\n\
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid Bifrost primary key payload';\n\
+         END IF;\n",
+        invalid.join(" OR ")
+    ))
+}
+
+fn event_name(event: OpType) -> &'static str {
+    match event {
+        OpType::Insert => "INSERT",
+        OpType::Update => "UPDATE",
+        OpType::Delete => "DELETE",
+    }
+}
+
+fn event_code(event: OpType) -> char {
+    match event {
+        OpType::Insert => 'I',
+        OpType::Update => 'U',
+        OpType::Delete => 'D',
+    }
+}
+
+fn trigger_name(table: &str, event: OpType) -> String {
+    // Stable across processes and toolchains, including long or case-distinct table names.
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in table.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    let prefix: String = table.chars().take(37).collect();
+    format!(
+        "bifrost_{prefix}_{hash:016x}_{}",
+        event_code(event).to_ascii_lowercase()
+    )
+}
+
+#[derive(Debug, Error)]
+#[error(
+    "AFTER {} capture conflicts with {}.{} on {}.{}\nOriginal definition:\n{}\n\
+     Capture logic to merge manually into the existing slot:\n{}",
+    event_name(*.event), .existing.schema_name, .existing.name,
+    .existing.table_schema, .existing.table_name, .existing.definition, .merge_sql
+)]
+pub struct TriggerConflict {
+    pub event: OpType,
+    pub existing: TriggerInfo,
+    pub merge_sql: String,
+}
+
+#[derive(Debug, Error)]
+pub enum TriggerError {
+    #[error(transparent)]
+    Sync(#[from] SyncError),
+    #[error(transparent)]
+    Conflict(Box<TriggerConflict>),
+    #[error("{operation}: {source}")]
+    Database {
+        operation: &'static str,
+        #[source]
+        source: mysql_async::Error,
+    },
+}
+
+#[derive(Debug, Error)]
+#[error("{cause}\nInstalled or reused triggers: {installed:?}")]
+pub struct TriggerInstallError {
+    pub installed: Vec<String>,
+    #[source]
+    pub cause: TriggerError,
+}
+
+type TriggerResult<T> = Result<T, TriggerError>;
+
+/// Lifecycle operations use an exclusive, dedicated autocommit connection and an
+/// Outbox assigned to this pipeline alone. Installation sets session creation options.
+/// Callers must exclude concurrent external Trigger DDL during uninstall, and freeze writes
+/// if capture coverage must be continuous. MySQL 5.5 has no conditional DROP by fingerprint.
+#[derive(Debug, Clone)]
+pub struct TriggerManager {
+    outbox_schema: String,
+}
+
+pub use TriggerManager as MySql55TriggerManager;
+
+impl TriggerManager {
+    pub fn new(outbox_schema: &str) -> SyncResult<Self> {
+        MySql55Dialect.quote_identifier(outbox_schema)?;
+        Ok(Self {
+            outbox_schema: outbox_schema.into(),
+        })
+    }
+
+    pub async fn inspect(
+        &self,
+        conn: &mut Conn,
+        schema: &str,
+        table: &str,
+    ) -> TriggerResult<Vec<TriggerInfo>> {
+        MySql55Dialect.qualified_name(schema, table)?;
+        let sql = format!(
+            "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
+             WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? \
+             AND BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? \
+             ORDER BY TRIGGER_NAME"
+        );
+        conn.exec_map(sql, (schema, table, schema, table), trigger_from_row)
+            .await
+            .map_err(|e| database("inspect table triggers", e))
+    }
+
+    pub async fn install(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+    ) -> Result<Vec<String>, TriggerInstallError> {
+        let mut installed = Vec::new();
+        match self.install_inner(conn, table, scope, &mut installed).await {
+            Ok(()) => Ok(installed),
+            Err(cause) => Err(TriggerInstallError { installed, cause }),
+        }
+    }
+
+    async fn install_inner(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+        installed: &mut Vec<String>,
+    ) -> TriggerResult<()> {
+        let generated = TriggerGenerator.generate(table, &self.outbox_schema)?;
+        require_innodb(conn, &table.schema_name, &table.table_name).await?;
+        let live = self
+            .inspect(conn, &table.schema_name, &table.table_name)
+            .await?;
+        let mut missing = Vec::new();
+
+        // Examine every slot before executing any CREATE, including names on this table
+        // that have drifted to another event or timing.
+        for expected in &generated {
+            if let Some(trigger) = occupant(&live, expected) {
+                let registered = self.registration(conn, trigger).await?;
+                check_owned_slot(scope, expected, trigger, registered.as_deref())?;
+            } else {
+                missing.push(expected);
+            }
+        }
+
+        for system_table in [OUTBOX_TABLE, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE] {
+            require_innodb(conn, &self.outbox_schema, system_table).await?;
+        }
+        configure_install_session(conn).await?;
+        let definer = require_install_privileges(conn, table).await?;
+        require_live_primary_key(conn, table).await?;
+        let database_collation = database_collation(conn, &table.schema_name).await?;
+        for expected in &generated {
+            if let Some(trigger) = occupant(&live, expected) {
+                check_creation_settings(trigger, Some(&definer), &database_collation)?;
+                installed.push(trigger.name.clone());
+            }
+        }
+
+        self.probe_outbox(conn).await?;
+        if !missing.is_empty() {
+            self.probe_registry(conn).await?;
+        }
+        self.ensure_generation(conn, scope, true).await?;
+
+        for expected in missing {
+            if let Err(error) = conn.query_drop(&expected.create_sql).await {
+                if matches!(&error, mysql_async::Error::Server(server) if matches!(server.code, 1235 | 1359))
+                {
+                    let live = self
+                        .inspect(conn, &table.schema_name, &table.table_name)
+                        .await?;
+                    if let Some(trigger) = occupant(&live, expected) {
+                        return Err(conflict(expected, trigger));
+                    }
+                    if let Some(trigger) = self
+                        .inspect_named(conn, &table.schema_name, &expected.name)
+                        .await?
+                    {
+                        return Err(conflict(expected, &trigger));
+                    }
+                }
+                return Err(database("create capture trigger", error));
+            }
+            // CREATE implicitly commits. Record the name before verification or registry writes
+            // so the failure report also covers a trigger created but not registered.
+            installed.push(expected.name.clone());
+            let info = self
+                .inspect_named(conn, &table.schema_name, &expected.name)
+                .await?
+                .ok_or_else(|| {
+                    SyncError::SchemaMismatch(format!(
+                        "created trigger {:?} is missing from INFORMATION_SCHEMA",
+                        expected.name
+                    ))
+                })?;
+            if info.schema_name != table.schema_name
+                || info.table_schema != table.schema_name
+                || info.table_name != table.table_name
+                || !matches_definition(&info, expected)
+            {
+                return Err(conflict(expected, &info));
+            }
+            check_creation_settings(&info, Some(&definer), &database_collation)?;
+            self.register(conn, scope, info).await?;
+        }
+        self.verify(conn, table, scope).await
+    }
+
+    pub async fn verify(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+    ) -> TriggerResult<()> {
+        let generated = TriggerGenerator.generate(table, &self.outbox_schema)?;
+        require_innodb(conn, &table.schema_name, &table.table_name).await?;
+        require_live_primary_key(conn, table).await?;
+        let existing = self
+            .inspect(conn, &table.schema_name, &table.table_name)
+            .await?;
+        let database_collation = database_collation(conn, &table.schema_name).await?;
+        self.ensure_generation(conn, scope, false).await?;
+        for expected in &generated {
+            let trigger = occupant(&existing, expected).ok_or_else(|| {
+                SyncError::SchemaMismatch(format!("missing capture trigger {:?}", expected.name))
+            })?;
+            let registered = self.registration(conn, trigger).await?;
+            check_owned_slot(scope, expected, trigger, registered.as_deref())?;
+            check_creation_settings(trigger, None, &database_collation)?;
+        }
+        Ok(())
+    }
+
+    /// Uninstall the registered triggers on a table. The caller must exclude concurrent
+    /// external Trigger DDL until this operation returns.
+    pub async fn uninstall(
+        &self,
+        conn: &mut Conn,
+        schema: &str,
+        table: &str,
+        scope: &EventScope,
+    ) -> TriggerResult<Vec<String>> {
+        let mut owned = Vec::new();
+        for trigger in self.inspect(conn, schema, table).await? {
+            if let Some(registration) = self.registration(conn, &trigger).await? {
+                if !matches_registration(scope, &trigger, Some(&registration)) {
+                    return Err(ownership_error(&trigger));
+                }
+                owned.push((trigger, registration));
+            }
+        }
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        conn.query_drop("SET SESSION lock_wait_timeout = 5")
+            .await
+            .map_err(|e| database("bound Trigger DDL lock wait", e))?;
+        let mut removed = Vec::new();
+        for (trigger, registration) in owned {
+            let latest = self
+                .inspect_named(conn, &trigger.schema_name, &trigger.name)
+                .await?;
+            let current_registration = self.registration(conn, &trigger).await?;
+            if current_registration.as_deref() != Some(registration.as_slice())
+                || !latest
+                    .as_ref()
+                    .is_some_and(|info| matches_registration(scope, info, Some(&registration)))
+            {
+                return Err(ownership_error(&trigger));
+            }
+            let name = MySql55Dialect.qualified_name(&trigger.schema_name, &trigger.name)?;
+            conn.query_drop(format!("DROP TRIGGER {name}"))
+                .await
+                .map_err(|e| database("drop verified capture trigger", e))?;
+            conn.exec_drop(
+                format!("DELETE FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ? AND `fingerprint` = ?"),
+                (trigger.schema_name.as_bytes(), trigger.name.as_bytes(), registration),
+            ).await.map_err(|e| database("remove dropped trigger from registry", e))?;
+            removed.push(trigger.name);
+        }
+        Ok(removed)
+    }
+
+    async fn inspect_named(
+        &self,
+        conn: &mut Conn,
+        schema: &str,
+        name: &str,
+    ) -> TriggerResult<Option<TriggerInfo>> {
+        let sql = format!(
+            "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ? \
+             AND BINARY TRIGGER_SCHEMA = BINARY ?"
+        );
+        let info = conn
+            .exec_first(sql, (schema, name, schema))
+            .await
+            .map_err(|e| database("inspect named trigger", e))?;
+        Ok(info.map(trigger_from_row))
+    }
+
+    async fn registration(
+        &self,
+        conn: &mut Conn,
+        info: &TriggerInfo,
+    ) -> TriggerResult<Option<Vec<u8>>> {
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        conn.exec_first(
+            format!("SELECT `fingerprint` FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ?"),
+            (info.schema_name.as_bytes(), info.name.as_bytes()),
+        ).await.map_err(|e| database("read trigger registry", e))
+    }
+
+    async fn register(
+        &self,
+        conn: &mut Conn,
+        scope: &EventScope,
+        trigger: TriggerInfo,
+    ) -> TriggerResult<()> {
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        let fingerprint = TriggerFingerprint {
+            scope: scope.clone(),
+            trigger,
+        };
+        let bytes =
+            fingerprint_bytes(&fingerprint).ok_or_else(|| ownership_error(&fingerprint.trigger))?;
+        // A successful CREATE proves the name was vacant. A stale entry left after a
+        // confirmed DROP can be replaced only here, after checking the newly created object.
+        conn.exec_drop(
+            format!(
+                "INSERT INTO {registry} (`trigger_schema`, `trigger_name`, `fingerprint`) \
+                     VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE `fingerprint` = VALUES(`fingerprint`)"
+            ),
+            (
+                fingerprint.trigger.schema_name.as_bytes(),
+                fingerprint.trigger.name.as_bytes(),
+                bytes,
+            ),
+        )
+        .await
+        .map_err(|e| database("register newly created trigger", e))
+    }
+
+    async fn probe_outbox(&self, conn: &mut Conn) -> TriggerResult<()> {
+        let outbox = self.system_table(OUTBOX_TABLE)?;
+        // Opening the INSERT path checks write privileges and required columns without
+        // allocating an event ID or running any triggers on the Outbox itself.
+        conn.query_drop(format!(
+            "INSERT INTO {outbox} \
+             (`table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, `next_attempt_at`) \
+             SELECT 'bifrost_probe', 'I', NULL, UNHEX('01010400000000'), NOW(), NOW() FROM DUAL WHERE FALSE"
+        )).await.map_err(|e| database("check Outbox write access as trigger definer", e))
+    }
+
+    async fn probe_registry(&self, conn: &mut Conn) -> TriggerResult<()> {
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        conn.query_drop(format!(
+            "INSERT INTO {registry} (`trigger_schema`, `trigger_name`, `fingerprint`) \
+             SELECT '', '', '' FROM DUAL WHERE FALSE \
+             ON DUPLICATE KEY UPDATE `fingerprint` = VALUES(`fingerprint`)"
+        ))
+        .await
+        .map_err(|e| database("check Trigger registry write access", e))
+    }
+
+    async fn ensure_generation(
+        &self,
+        conn: &mut Conn,
+        scope: &EventScope,
+        initialize: bool,
+    ) -> TriggerResult<()> {
+        let meta = self.system_table(OUTBOX_META_TABLE)?;
+        let query = format!("SELECT `source_generation` FROM {meta} WHERE `id` = 1");
+        let mut generation: Option<u64> = conn
+            .query_first(&query)
+            .await
+            .map_err(|e| database("read Outbox generation", e))?;
+        if generation.is_none() && initialize {
+            let outbox = self.system_table(OUTBOX_TABLE)?;
+            conn.exec_drop(
+                format!(
+                    "INSERT INTO {meta} (`id`, `source_generation`) SELECT 1, ? FROM DUAL \
+                         WHERE NOT EXISTS (SELECT 1 FROM {outbox})"
+                ),
+                (scope.source_generation,),
+            )
+            .await
+            .map_err(|e| database("initialize empty Outbox generation", e))?;
+            generation = conn
+                .query_first(&query)
+                .await
+                .map_err(|e| database("read new Outbox generation", e))?;
+        }
+        if generation != Some(scope.source_generation) {
+            return Err(SyncError::SchemaMismatch(format!(
+                "Outbox generation {generation:?} differs from expected {}",
+                scope.source_generation
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    fn system_table(&self, name: &str) -> SyncResult<String> {
+        MySql55Dialect.qualified_name(&self.outbox_schema, name)
+    }
+}
+
+fn database(operation: &'static str, source: mysql_async::Error) -> TriggerError {
+    TriggerError::Database { operation, source }
+}
+
+type TriggerRowData = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn trigger_from_row(
+    (
+        schema_name,
+        name,
+        table_schema,
+        table_name,
+        timing,
+        event,
+        definition,
+        definer,
+        sql_mode,
+        character_set_client,
+        collation_connection,
+        database_collation,
+    ): TriggerRowData,
+) -> TriggerInfo {
+    // INFORMATION_SCHEMA supplies a fixed MySQL 5.5 vocabulary. Unknown values cannot
+    // match a registered AFTER trigger.
+    let timing = match timing.as_str() {
+        "BEFORE" => TriggerTiming::Before,
+        "AFTER" => TriggerTiming::After,
+        _ => TriggerTiming::InsteadOf,
+    };
+    let events = match event.as_str() {
+        "INSERT" => vec![OpType::Insert],
+        "UPDATE" => vec![OpType::Update],
+        "DELETE" => vec![OpType::Delete],
+        _ => vec![],
+    };
+    TriggerInfo {
+        schema_name,
+        name,
+        table_schema,
+        table_name,
+        timing,
+        events,
+        definition,
+        definer,
+        sql_mode,
+        character_set_client,
+        collation_connection,
+        database_collation,
+    }
+}
+
+async fn require_innodb(conn: &mut Conn, schema: &str, table: &str) -> TriggerResult<()> {
+    let engine: Option<Option<String>> = conn.exec_first(
+        "SELECT ENGINE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+         AND BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?",
+        (schema, table, schema, table),
+    ).await.map_err(|e| database("check source or system table storage engine", e))?;
+    if !engine
+        .flatten()
+        .is_some_and(|engine| engine.eq_ignore_ascii_case("InnoDB"))
+    {
+        return Err(
+            SyncError::SchemaMismatch(format!("{schema}.{table} must be an InnoDB table")).into(),
+        );
+    }
+    Ok(())
+}
+
+async fn require_live_primary_key(conn: &mut Conn, table: &TableSchema) -> TriggerResult<()> {
+    let columns: Vec<(String, String, String, Option<String>)> = conn
+        .exec(
+            "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_TYPE, c.CHARACTER_SET_NAME \
+         FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE AS k \
+         JOIN INFORMATION_SCHEMA.COLUMNS AS c ON c.TABLE_SCHEMA = k.TABLE_SCHEMA \
+          AND c.TABLE_NAME = k.TABLE_NAME AND c.COLUMN_NAME = k.COLUMN_NAME \
+          AND BINARY c.TABLE_SCHEMA = BINARY k.TABLE_SCHEMA \
+          AND BINARY c.TABLE_NAME = BINARY k.TABLE_NAME \
+         WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.CONSTRAINT_NAME = 'PRIMARY' \
+          AND BINARY k.TABLE_SCHEMA = BINARY ? AND BINARY k.TABLE_NAME = BINARY ? \
+         ORDER BY k.ORDINAL_POSITION",
+            (
+                &table.schema_name,
+                &table.table_name,
+                &table.schema_name,
+                &table.table_name,
+            ),
+        )
+        .await
+        .map_err(|e| database("check live primary key metadata", e))?;
+    let matches = columns.len() == table.primary_key.len()
+        && columns.iter().zip(&table.primary_key).all(
+            |((name, data_type, column_type, charset), expected_name)| {
+                name == expected_name
+                    && table.columns.iter().any(|expected| {
+                        &expected.name == name
+                            && expected.data_type.eq_ignore_ascii_case(data_type)
+                            && expected.unsigned
+                                == column_type
+                                    .split_ascii_whitespace()
+                                    .any(|attribute| attribute == "unsigned")
+                            && expected.character_set == *charset
+                    })
+            },
+        );
+    if !matches {
+        return Err(SyncError::SchemaMismatch(format!(
+            "primary key metadata changed for {}.{}",
+            table.schema_name, table.table_name
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn configure_install_session(conn: &mut Conn) -> TriggerResult<()> {
+    conn.query_drop(format!(
+        "SET NAMES {CLIENT_CHARSET} COLLATE {CONNECTION_COLLATION}"
+    ))
+    .await
+    .map_err(|e| database("configure Trigger creation character set", e))?;
+    conn.query_drop(format!(
+        "SET SESSION sql_mode = '{SQL_MODE}', SESSION lock_wait_timeout = 5"
+    ))
+    .await
+    .map_err(|e| database("configure Trigger creation SQL mode and lock timeout", e))
+}
+
+async fn database_collation(conn: &mut Conn, schema: &str) -> TriggerResult<String> {
+    conn.exec_first(
+        "SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ? \
+         AND BINARY SCHEMA_NAME = BINARY ?",
+        (schema, schema),
+    )
+    .await
+    .map_err(|e| database("inspect Trigger schema collation", e))?
+    .ok_or_else(|| SyncError::SchemaMismatch(format!("missing schema {schema:?}")).into())
+}
+
+async fn require_install_privileges(conn: &mut Conn, table: &TableSchema) -> TriggerResult<String> {
+    let definer: String = conn
+        .query_first("SELECT CURRENT_USER()")
+        .await
+        .map_err(|e| database("read effective trigger definer", e))?
+        .ok_or_else(|| {
+            SyncError::AuthenticationError("missing effective Trigger definer".into())
+        })?;
+    let (user, host) = definer
+        .rsplit_once('@')
+        .filter(|(_, host)| !host.is_empty())
+        .ok_or_else(|| {
+            SyncError::AuthenticationError(format!("invalid effective Trigger definer {definer:?}"))
+        })?;
+    let grantee = format!("'{user}'@'{host}'");
+    let (can_trigger, can_create_with_binlog): (bool, bool) = conn.exec_first(
+        "SELECT (
+             EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.USER_PRIVILEGES WHERE BINARY GRANTEE = BINARY ? AND PRIVILEGE_TYPE = 'TRIGGER')
+             OR EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES WHERE BINARY GRANTEE = BINARY ? AND BINARY ? LIKE BINARY TABLE_SCHEMA AND PRIVILEGE_TYPE = 'TRIGGER')
+             OR EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_PRIVILEGES WHERE BINARY GRANTEE = BINARY ? AND BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? AND PRIVILEGE_TYPE = 'TRIGGER')
+         ), (
+             NOT @@GLOBAL.log_bin OR @@GLOBAL.log_bin_trust_function_creators
+             OR EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.USER_PRIVILEGES WHERE BINARY GRANTEE = BINARY ? AND PRIVILEGE_TYPE = 'SUPER')
+         )",
+        (&grantee, &grantee, &table.schema_name, &grantee, &table.schema_name, &table.table_name, &grantee),
+    ).await.map_err(|e| database("check effective definer's Trigger privileges", e))?
+        .ok_or_else(|| SyncError::AuthenticationError("could not determine Trigger privileges".into()))?;
+    if !can_trigger || !can_create_with_binlog {
+        return Err(SyncError::AuthenticationError(format!(
+            "definer {definer:?} needs TRIGGER on {}.{} and SUPER when required by binary logging",
+            table.schema_name, table.table_name
+        ))
+        .into());
+    }
+
+    let dialect = MySql55Dialect;
+    let columns = table
+        .primary_key
+        .iter()
+        .map(|name| dialect.quote_identifier(name))
+        .collect::<SyncResult<Vec<_>>>()?;
+    let source = dialect.qualified_name(&table.schema_name, &table.table_name)?;
+    conn.query_drop(format!(
+        "SELECT {} FROM {source} LIMIT 0",
+        columns.join(", ")
+    ))
+    .await
+    .map_err(|e| database("check definer's read access to primary key", e))?;
+    Ok(definer)
+}
+
+fn occupant<'a>(
+    triggers: &'a [TriggerInfo],
+    expected: &GeneratedTrigger,
+) -> Option<&'a TriggerInfo> {
+    triggers
+        .iter()
+        .find(|trigger| {
+            trigger.timing == TriggerTiming::After && trigger.events.contains(&expected.event)
+        })
+        .or_else(|| {
+            triggers
+                .iter()
+                .find(|trigger| trigger.name.eq_ignore_ascii_case(&expected.name))
+        })
+}
+
+fn conflict(expected: &GeneratedTrigger, existing: &TriggerInfo) -> TriggerError {
+    TriggerError::Conflict(Box::new(TriggerConflict {
+        event: expected.event,
+        existing: existing.clone(),
+        merge_sql: expected.action_statement.clone(),
+    }))
+}
+
+fn ownership_error(trigger: &TriggerInfo) -> TriggerError {
+    SyncError::SchemaMismatch(format!(
+        "unverified trigger ownership for {}.{}\nOriginal definition:\n{}",
+        trigger.schema_name, trigger.name, trigger.definition
+    ))
+    .into()
+}
+
+fn matches_definition(trigger: &TriggerInfo, expected: &GeneratedTrigger) -> bool {
+    trigger.name == expected.name
+        && trigger.timing == TriggerTiming::After
+        && trigger.events == [expected.event]
+        && normalize_action(&trigger.definition) == normalize_action(&expected.action_statement)
+}
+
+fn check_owned_slot(
+    scope: &EventScope,
+    expected: &GeneratedTrigger,
+    trigger: &TriggerInfo,
+    registered: Option<&[u8]>,
+) -> TriggerResult<()> {
+    if !matches_registration(scope, trigger, registered) || !matches_definition(trigger, expected) {
+        return Err(conflict(expected, trigger));
+    }
+    Ok(())
+}
+
+fn check_creation_settings(
+    trigger: &TriggerInfo,
+    definer: Option<&str>,
+    db_collation: &str,
+) -> TriggerResult<()> {
+    let correct_definer = trigger.definer.as_deref().is_some_and(|actual| {
+        !actual.is_empty() && definer.is_none_or(|expected| expected == actual)
+    });
+    let correct_mode = trigger
+        .sql_mode
+        .as_deref()
+        .is_some_and(|mode| normalized_mode(mode) == normalized_mode(SQL_MODE));
+    let has_value = |actual: Option<&str>, expected: &str| {
+        actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+    };
+    if !correct_definer
+        || !correct_mode
+        || !has_value(trigger.character_set_client.as_deref(), CLIENT_CHARSET)
+        || !has_value(
+            trigger.collation_connection.as_deref(),
+            CONNECTION_COLLATION,
+        )
+        || !has_value(trigger.database_collation.as_deref(), db_collation)
+    {
+        return Err(SyncError::SchemaMismatch(format!(
+            "unexpected definer or creation settings for trigger {}.{}",
+            trigger.schema_name, trigger.name
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn matches_registration(
+    scope: &EventScope,
+    trigger: &TriggerInfo,
+    registered: Option<&[u8]>,
+) -> bool {
+    let fingerprint = TriggerFingerprint {
+        scope: scope.clone(),
+        trigger: trigger.clone(),
+    };
+    registered.is_some() && fingerprint_bytes(&fingerprint).as_deref() == registered
+}
+
+fn fingerprint_bytes(fingerprint: &TriggerFingerprint) -> Option<Vec<u8>> {
+    let trigger = &fingerprint.trigger;
+    let scope = &fingerprint.scope;
+    let [event] = trigger.events.as_slice() else {
+        return None;
+    };
+    if trigger.timing != TriggerTiming::After || trigger.schema_name != trigger.table_schema {
+        return None;
+    }
+    let mode = normalized_mode(trigger.sql_mode.as_deref()?);
+    let charset = trigger
+        .character_set_client
+        .as_deref()?
+        .to_ascii_lowercase();
+    let connection = trigger
+        .collation_connection
+        .as_deref()?
+        .to_ascii_lowercase();
+    let database = trigger.database_collation.as_deref()?.to_ascii_lowercase();
+    let definer = trigger.definer.as_deref()?;
+    if [
+        definer,
+        &charset,
+        &connection,
+        &database,
+        &trigger.definition,
+    ]
+    .iter()
+    .any(|s| s.is_empty())
+    {
+        return None;
+    }
+
+    // Versioned, length-delimited canonical metadata. Store the full value so comparisons
+    // involve neither hash collisions nor assumptions about the registry table's collation.
+    let mut bytes = vec![1];
+    bytes.extend_from_slice(&scope.source_generation.to_be_bytes());
+    for part in [
+        &scope.pipeline_id,
+        &scope.source_node_id,
+        &trigger.schema_name,
+        &trigger.name,
+        &trigger.table_schema,
+        &trigger.table_name,
+        "AFTER",
+        event_name(*event),
+        definer,
+        &mode,
+        &charset,
+        &connection,
+        &database,
+    ] {
+        append_part(&mut bytes, part);
+    }
+    for part in normalize_action(&trigger.definition) {
+        append_part(&mut bytes, &part);
+    }
+    Some(bytes)
+}
+
+fn append_part(bytes: &mut Vec<u8>, part: &str) {
+    bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(part.as_bytes());
+}
+
+fn normalized_mode(mode: &str) -> String {
+    let mut modes = mode
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect::<Vec<_>>();
+    modes.sort_unstable();
+    modes.dedup();
+    modes.join(",")
+}
+
+/// Preserve quoted identifiers and literal bytes. Compare the limited SQL syntax produced
+/// by the generator with whitespace and ASCII keyword case normalized.
+fn normalize_action(sql: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let mut token = String::from(c);
+        if matches!(c, '\'' | '"' | '`') {
+            while let Some(next) = chars.next() {
+                token.push(next);
+                if next == c {
+                    if chars.next_if_eq(&c).is_some() {
+                        token.push(c);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if is_sql_word(c) {
+            while let Some(next) = chars.next_if(|ch| is_sql_word(*ch)) {
+                token.push(next);
+            }
+            token.make_ascii_uppercase();
+        } else if let Some(next) = chars.next_if(|&next| {
+            matches!(
+                (c, next),
+                ('<', '=' | '>' | '<')
+                    | ('>' | '!' | ':' | '=', '=')
+                    | ('>', '>')
+                    | ('|', '|')
+                    | ('&', '&')
+                    | ('-', '-')
+                    | ('/', '*')
+            )
+        }) {
+            token.push(next);
+            if token == "<=" && chars.next_if_eq(&'>').is_some() {
+                token.push('>');
+            }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn is_sql_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::models::{PkComponent, PkPayload};
+
+    fn column(name: &str, data_type: &str, charset: Option<&str>, unsigned: bool) -> ColumnSchema {
+        ColumnSchema {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: false,
+            unsigned,
+            max_length: None,
+            precision: None,
+            scale: None,
+            character_set: charset.map(str::to_owned),
+            collation: None,
+            default_expression: None,
+        }
+    }
+
+    fn table(schema: &str, name: &str, columns: Vec<ColumnSchema>) -> TableSchema {
+        TableSchema {
+            schema_name: schema.into(),
+            table_name: name.into(),
+            storage_engine: Some("InnoDB".into()),
+            primary_key: columns.iter().map(|column| column.name.clone()).collect(),
+            columns,
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    fn scope() -> EventScope {
+        EventScope {
+            pipeline_id: "orders".into(),
+            source_node_id: "mysql-a".into(),
+            source_generation: 7,
+        }
+    }
+
+    fn info(expected: &GeneratedTrigger) -> TriggerInfo {
+        TriggerInfo {
+            schema_name: "source".into(),
+            name: expected.name.clone(),
+            table_schema: "source".into(),
+            table_name: "orders".into(),
+            timing: TriggerTiming::After,
+            events: vec![expected.event],
+            definition: expected.action_statement.clone(),
+            definer: Some("installer@localhost".into()),
+            sql_mode: Some(SQL_MODE.into()),
+            character_set_client: Some(CLIENT_CHARSET.into()),
+            collation_connection: Some(CONNECTION_COLLATION.into()),
+            database_collation: Some("latin1_swedish_ci".into()),
+        }
+    }
+
+    #[test]
+    fn captures_the_correct_row_images_in_key_order() {
+        let mut source = table(
+            "s`rc",
+            "orders",
+            vec![
+                column("z", "int", None, true),
+                column("a`k", "varbinary", None, false),
+            ],
+        );
+        source.primary_key.swap(0, 1);
+        let [insert, update, delete] = TriggerGenerator.generate(&source, "sink").unwrap();
+        for (trigger, event) in [
+            (&insert, "INSERT"),
+            (&update, "UPDATE"),
+            (&delete, "DELETE"),
+        ] {
+            assert!(
+                trigger
+                    .create_sql
+                    .starts_with("CREATE DEFINER = CURRENT_USER TRIGGER `s``rc`.")
+            );
+            assert!(
+                trigger
+                    .create_sql
+                    .contains(&format!(" AFTER {event} ON `s``rc`.`orders` "))
+            );
+            assert!(
+                trigger
+                    .action_statement
+                    .contains("INSERT INTO `sink`.`sync_outbox`")
+            );
+            assert!(trigger.action_statement.contains("NOW(), NOW()"));
+            assert!(trigger.action_statement.contains("'0102', '04'"));
+            assert!(trigger.action_statement.contains("OCTET_LENGTH("));
+        }
+        assert!(
+            insert
+                .action_statement
+                .contains("'I', NULL, `bifrost_new_pk`")
+        );
+        assert!(insert.action_statement.contains("NEW.`a``k`"));
+        assert!(!insert.action_statement.contains("OLD."));
+        assert!(
+            update
+                .action_statement
+                .contains("'U', `bifrost_old_pk`, `bifrost_new_pk`")
+        );
+        assert!(update.action_statement.contains("OLD.`a``k`"));
+        assert!(update.action_statement.contains("NEW.`a``k`"));
+        assert!(
+            delete
+                .action_statement
+                .contains("'D', `bifrost_old_pk`, NULL")
+        );
+        assert!(delete.action_statement.contains("OLD.`a``k`"));
+        assert!(!delete.action_statement.contains("NEW."));
+
+        let long = "键".repeat(64);
+        let left = trigger_name(&long, OpType::Insert);
+        let right = trigger_name(&format!("{}主", "键".repeat(63)), OpType::Insert);
+        assert_ne!(left, right);
+        assert!(MySql55Dialect.quote_identifier(&left).is_ok());
+    }
+
+    #[test]
+    fn a_matching_name_and_body_without_registration_is_a_conflict() {
+        let table = table("source", "orders", vec![column("id", "int", None, false)]);
+        let [expected, ..] = TriggerGenerator.generate(&table, "sink").unwrap();
+        let existing = info(&expected);
+        assert!(occupant(std::slice::from_ref(&existing), &expected).is_some());
+        let error = check_owned_slot(&scope(), &expected, &existing, None).unwrap_err();
+        let TriggerError::Conflict(conflict) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(conflict.existing, existing);
+        assert_eq!(conflict.merge_sql, expected.action_statement);
+        let message = conflict.to_string();
+        assert!(message.contains("Original definition:"));
+        assert!(message.contains("Capture logic to merge manually"));
+        assert!(message.contains(&existing.definition));
+
+        let mut business = existing;
+        business.name = "orders_audit".into();
+        business.definition = "INSERT INTO audit VALUES (NEW.id)".into();
+        assert_eq!(
+            occupant(std::slice::from_ref(&business), &expected),
+            Some(&business)
+        );
+        business.timing = TriggerTiming::Before;
+        assert!(occupant(&[business], &expected).is_none());
+    }
+
+    #[test]
+    fn fingerprints_bind_scope_action_and_creation_metadata() {
+        let table = table("source", "orders", vec![column("id", "int", None, false)]);
+        let [expected, ..] = TriggerGenerator.generate(&table, "sink").unwrap();
+        let scope = scope();
+        let mut actual = info(&expected);
+        actual.definition = "begin   SET `key` = CONCAT ( 'x y', 'it''s' );\nEND".into();
+        let registered = fingerprint_bytes(&TriggerFingerprint {
+            scope: scope.clone(),
+            trigger: actual.clone(),
+        })
+        .unwrap();
+        let stored = Some(registered.as_slice());
+
+        actual.definition = "BEGIN SET `key`=CONCAT('x y','it''s'); END".into();
+        actual.sql_mode = Some("no_backslash_escapes, strict_all_tables".into());
+        actual.character_set_client = Some("UTF8MB4".into());
+        assert!(matches_registration(&scope, &actual, stored));
+
+        let mutations: [fn(&mut TriggerInfo); 11] = [
+            |trigger| trigger.schema_name = "other".into(),
+            |trigger| trigger.name.push('x'),
+            |trigger| trigger.table_name.push('x'),
+            |trigger| trigger.timing = TriggerTiming::Before,
+            |trigger| trigger.events = vec![OpType::Update],
+            |trigger| trigger.definition = trigger.definition.replace("'x y'", "'x  y'"),
+            |trigger| trigger.definer = Some("designer@localhost".into()),
+            |trigger| trigger.sql_mode = None,
+            |trigger| trigger.character_set_client = Some("latin1".into()),
+            |trigger| trigger.collation_connection = Some("utf8mb4_general_ci".into()),
+            |trigger| trigger.database_collation = None,
+        ];
+        for mutate in mutations {
+            let mut drifted = actual.clone();
+            mutate(&mut drifted);
+            assert!(
+                !matches_registration(&scope, &drifted, stored),
+                "{drifted:?}"
+            );
+        }
+        let mut wrong_scope = scope.clone();
+        wrong_scope.source_generation += 1;
+        assert!(!matches_registration(&wrong_scope, &actual, stored));
+        wrong_scope = scope.clone();
+        wrong_scope.pipeline_id.push('x');
+        assert!(!matches_registration(&wrong_scope, &actual, stored));
+        wrong_scope = scope.clone();
+        wrong_scope.source_node_id.push('x');
+        assert!(!matches_registration(&wrong_scope, &actual, stored));
+    }
+
+    #[test]
+    fn installation_failure_exposes_progress_and_cause() {
+        let error = TriggerInstallError {
+            installed: vec!["bifrost_orders_insert".into()],
+            cause: SyncError::SchemaMismatch("UPDATE slot unavailable".into()).into(),
+        };
+        assert_eq!(error.installed, ["bifrost_orders_insert"]);
+        assert!(error.to_string().contains("UPDATE slot unavailable"));
+        assert!(error.to_string().contains("bifrost_orders_insert"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the localhost MySQL 5.5.62 PoC server"]
+    async fn mysql55_capture_lifecycle_and_wire_bytes() -> anyhow::Result<()> {
+        let config = crate::poc::PocDbConfig::from_env();
+        let pool = config.mysql_root_pool();
+        let mut conn = pool.get_conn().await?;
+        let version: String = conn
+            .query_first("SELECT VERSION()")
+            .await?
+            .unwrap_or_default();
+        anyhow::ensure!(
+            version.starts_with("5.5.62"),
+            "expected MySQL 5.5.62, got {version}"
+        );
+        let schema = format!(
+            "bifrost_m2_trigger_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        );
+        let schema_name = MySql55Dialect.quote_identifier(&schema)?;
+        conn.query_drop(format!(
+            "CREATE DATABASE {schema_name} DEFAULT CHARSET utf8mb4"
+        ))
+        .await?;
+        let result = exercise_mysql55(&mut conn, &schema).await;
+        let cleanup = conn
+            .query_drop(format!("DROP DATABASE {schema_name}"))
+            .await;
+        drop(conn);
+        pool.disconnect().await?;
+        cleanup?;
+        result
+    }
+
+    async fn exercise_mysql55(conn: &mut Conn, schema: &str) -> anyhow::Result<()> {
+        use PkComponent::*;
+        use anyhow::ensure;
+
+        let dialect = MySql55Dialect;
+        let source = dialect.qualified_name(schema, "order`items")?;
+        let spare = dialect.qualified_name(schema, "business")?;
+        let outbox = dialect.qualified_name(schema, OUTBOX_TABLE)?;
+        for sql in dialect.create_system_tables_sql(schema)? {
+            conn.query_drop(sql).await?;
+        }
+        conn.query_drop(format!(
+            "CREATE TABLE {source} (
+                s BIGINT NOT NULL, u BIGINT UNSIGNED NOT NULL,
+                t VARCHAR(30) CHARACTER SET latin1 NOT NULL, b VARBINARY(8) NOT NULL,
+                d DATE NOT NULL, dt DATETIME NOT NULL,
+                ts TIMESTAMP NOT NULL DEFAULT 0, n DECIMAL(30,6) NOT NULL,
+                PRIMARY KEY (s, u, t, b, d, dt, ts, n)
+            ) ENGINE=InnoDB"
+        ))
+        .await?;
+        conn.query_drop(format!(
+            "CREATE TABLE {spare} (id INT PRIMARY KEY) ENGINE=InnoDB"
+        ))
+        .await?;
+        let table = table(
+            schema,
+            "order`items",
+            vec![
+                column("s", "bigint", None, false),
+                column("u", "bigint", None, true),
+                column("t", "varchar", Some("latin1"), false),
+                column("b", "varbinary", None, false),
+                column("d", "date", None, false),
+                column("dt", "datetime", None, false),
+                column("ts", "timestamp", None, false),
+                column("n", "decimal", None, false),
+            ],
+        );
+        let scope = scope();
+        let manager = TriggerManager::new(schema)?;
+        let [insert, update, delete] = TriggerGenerator.generate(&table, schema)?;
+        let update_name = dialect.qualified_name(schema, &update.name)?;
+
+        // A duplicate schema-wide name on another table fails only after the first CREATE.
+        let sql = format!(
+            "CREATE TRIGGER {update_name} AFTER UPDATE ON {spare} FOR EACH ROW SET @m2_probe = 1"
+        );
+        conn.query_drop(sql).await?;
+        let failure = manager
+            .install(conn, &table, &scope)
+            .await
+            .expect_err("name occupied");
+        ensure!(
+            failure.installed == [insert.name.clone()],
+            "unexpected partial result: {failure}"
+        );
+        ensure!(
+            failure.to_string().contains("SET @m2_probe = 1"),
+            "{failure}"
+        );
+        conn.query_drop(format!("DROP TRIGGER {update_name}"))
+            .await?;
+
+        let installed = manager.install(conn, &table, &scope).await?;
+        ensure!(
+            installed
+                == [
+                    insert.name.clone(),
+                    update.name.clone(),
+                    delete.name.clone()
+                ]
+        );
+        manager.verify(conn, &table, &scope).await?;
+        ensure!(manager.install(conn, &table, &scope).await? == installed);
+
+        conn.query_drop(format!(
+            "INSERT INTO {source} VALUES (
+                -9223372036854775808, 18446744073709551615, _latin1 X'636166E9', X'FF0001',
+                '0000-00-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00',
+                -12345678901234567890.123456
+            )"
+        ))
+        .await?;
+        conn.query_drop(format!("UPDATE {source} SET s = -1"))
+            .await?;
+        conn.query_drop(format!("DELETE FROM {source}")).await?;
+
+        let key = PkPayload::new(vec![
+            I64(i64::MIN),
+            U64(u64::MAX),
+            Utf8String("café".into()),
+            Bytes(vec![0xff, 0, 1]),
+            Date("0000-00-00".into()),
+            DateTime("0000-00-00 00:00:00".into()),
+            Timestamp(0),
+            Decimal("-12345678901234567890.123456".into()),
+        ]);
+        let mut updated = key.clone();
+        updated.components[0] = I64(-1);
+        type OutboxRow = (String, Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<OutboxRow> = conn
+            .query(format!(
+                "SELECT op_type, old_pk_payload, new_pk_payload FROM {outbox} ORDER BY id"
+            ))
+            .await?;
+        ensure!(
+            rows == [
+                ("I".into(), None, Some(key.encode()?)),
+                ("U".into(), Some(key.encode()?), Some(updated.encode()?)),
+                ("D".into(), Some(updated.encode()?), None),
+            ],
+            "Outbox contents differ from the Rust wire codec: {rows:?}"
+        );
+
+        // Replacing one definition with a business body makes the old registry entry stale.
+        conn.query_drop(format!("DROP TRIGGER {update_name}"))
+            .await?;
+        conn.query_drop(format!(
+            "CREATE TRIGGER {update_name} AFTER UPDATE ON {source} FOR EACH ROW SET @m2_probe = 2"
+        ))
+        .await?;
+        ensure!(manager.verify(conn, &table, &scope).await.is_err());
+        ensure!(
+            manager
+                .uninstall(conn, schema, &table.table_name, &scope)
+                .await
+                .is_err()
+        );
+        ensure!(
+            manager
+                .inspect(conn, schema, &table.table_name)
+                .await?
+                .len()
+                == 3
+        );
+        conn.query_drop(format!("DROP TRIGGER {update_name}"))
+            .await?;
+        manager.install(conn, &table, &scope).await?;
+        ensure!(
+            manager
+                .uninstall(conn, schema, &table.table_name, &scope)
+                .await?
+                .len()
+                == 3
+        );
+        ensure!(
+            manager
+                .inspect(conn, schema, &table.table_name)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+}
