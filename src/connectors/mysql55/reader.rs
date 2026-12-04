@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use indexmap::IndexMap;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Params, Pool, Row, Value};
+use mysql_async::{Conn, Params, Pool, Row, Value};
 use rust_decimal::Decimal;
 
 use crate::config::TableConfig;
@@ -28,6 +28,8 @@ use crate::core::models::{
     PkComponent, PkPayload, SourceGeneration, SyncValue,
 };
 use crate::core::traits::SourceReader;
+
+use super::MySql55Connector;
 
 /// Default MySQL 5.5 Outbox table name (`SPEC.md` Section 7.1).
 pub const DEFAULT_OUTBOX_TABLE: &str = "sync_outbox";
@@ -175,7 +177,7 @@ pub struct RawOutboxRow {
 /// MySQL 5.5 Outbox reader implementing `SourceReader` read, resolve, and watermark capabilities.
 #[derive(Debug, Clone)]
 pub struct MySql55Reader {
-    pool: Pool,
+    connection: ReaderConnection,
     schema_name: String,
     source_generation: SourceGeneration,
     outbox_table: String,
@@ -183,6 +185,12 @@ pub struct MySql55Reader {
     table_schemas: HashMap<String, TableSchema>,
     bool_columns: HashMap<String, HashSet<String>>,
     session_offset: FixedOffset,
+}
+
+#[derive(Debug, Clone)]
+enum ReaderConnection {
+    Pool(Pool),
+    Connector(MySql55Connector),
 }
 
 /// Backward-compatible alias for the Milestone 1 module skeleton name.
@@ -203,6 +211,20 @@ impl MySql55Reader {
 
     /// Constructs a validated [`MySql55Reader`] from an explicit [`MySql55ReaderConfig`].
     pub fn from_config(pool: Pool, config: MySql55ReaderConfig) -> SyncResult<Self> {
+        Self::from_connection(ReaderConnection::Pool(pool), config)
+    }
+
+    pub(crate) fn from_connector(
+        connector: MySql55Connector,
+        config: MySql55ReaderConfig,
+    ) -> SyncResult<Self> {
+        Self::from_connection(ReaderConnection::Connector(connector), config)
+    }
+
+    fn from_connection(
+        connection: ReaderConnection,
+        config: MySql55ReaderConfig,
+    ) -> SyncResult<Self> {
         validate_mysql_identifier(&config.schema_name)?;
         validate_mysql_identifier(&config.outbox_table)?;
         validate_mysql_identifier(&config.outbox_meta_table)?;
@@ -218,7 +240,7 @@ impl MySql55Reader {
         }
 
         Ok(Self {
-            pool,
+            connection,
             schema_name: config.schema_name,
             source_generation: config.source_generation,
             outbox_table: config.outbox_table,
@@ -254,9 +276,11 @@ impl MySql55Reader {
         self.table_schemas.get(table_name)
     }
 
-    /// Returns a reference to the underlying `mysql_async::Pool`.
-    pub fn pool(&self) -> &Pool {
-        &self.pool
+    async fn get_conn(&self) -> SyncResult<Conn> {
+        match &self.connection {
+            ReaderConnection::Pool(pool) => pool.get_conn().await.map_err(map_mysql_error),
+            ReaderConnection::Connector(connector) => connector.get_conn().await,
+        }
     }
 
     /// Polls up to `limit` pending events ready for delivery (`SPEC.md` Section 3.3).
@@ -272,7 +296,7 @@ impl MySql55Reader {
         })?;
         let sql = build_poll_pending_sql(&self.schema_name, &self.outbox_table)?;
 
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.get_conn().await?;
         let rows: Vec<Row> = conn
             .exec(&sql, Params::Positional(vec![Value::UInt(limit_u64)]))
             .await
@@ -320,7 +344,7 @@ impl MySql55Reader {
         }
 
         let bool_cols = self.bool_columns.get(&event.table_name);
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.get_conn().await?;
 
         let mut mappings = Vec::with_capacity(planned_lookups.len());
         for (pk, query) in planned_lookups {
@@ -349,7 +373,7 @@ impl MySql55Reader {
 
     /// Reads the singleton metadata row (`WHERE id = 1`) from `sync_outbox_meta`.
     pub async fn read_outbox_meta(&self) -> SyncResult<OutboxMetaRecord> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.get_conn().await?;
         read_outbox_meta_on_conn(&mut conn, &self.schema_name, &self.outbox_meta_table).await
     }
 
@@ -359,7 +383,7 @@ impl MySql55Reader {
         let max_id_sql = build_outbox_max_id_sql(&self.schema_name, &self.outbox_table)?;
         let auto_inc_sql = build_auto_increment_sql();
 
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.get_conn().await?;
 
         let meta =
             read_outbox_meta_on_conn(&mut conn, &self.schema_name, &self.outbox_meta_table).await?;

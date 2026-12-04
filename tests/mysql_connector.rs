@@ -1,0 +1,323 @@
+//! Milestone 2 acceptance against the local MySQL 5.5.62 PoC container.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, ensure};
+use bifrost::config::{DbDriver, InstallCredentialsConfig, NodeConfig, SecretString, TlsMode};
+use bifrost::connectors::mysql55::{
+    MySql55Connector,
+    dialect::{MySql55Dialect, OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE},
+    trigger::{TriggerError, TriggerManager},
+};
+use bifrost::core::errors::{SyncError, TransactionKind};
+use bifrost::core::metadata::TableSchema;
+use bifrost::core::models::EventScope;
+use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector};
+use bifrost::poc::PocDbConfig;
+use mysql_async::{Conn, OptsBuilder, prelude::Queryable};
+
+const GENERATION: u64 = 7;
+
+#[tokio::test]
+async fn mysql55_connector() -> Result<()> {
+    let local = PocDbConfig::from_env();
+    ensure!(
+        matches!(local.mysql_host.as_str(), "127.0.0.1" | "localhost" | "::1"),
+        "acceptance requires a loopback MySQL server"
+    );
+    let mut admin = Conn::new(
+        OptsBuilder::default()
+            .ip_or_hostname(local.mysql_host.clone())
+            .tcp_port(local.mysql_port)
+            .prefer_socket(false)
+            .user(Some("root"))
+            .pass(Some(local.mysql_root_password.clone())),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect to the local MySQL admin account"))?;
+    let version: Option<String> = admin.query_first("SELECT VERSION()").await?;
+    ensure!(
+        version.as_deref() == Some("5.5.62"),
+        "expected the MySQL 5.5.62 fixture"
+    );
+
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let schema = format!("bifrostm2{:x}{timestamp:x}", std::process::id());
+    let quoted = MySql55Dialect.quote_identifier(&schema)?;
+    admin
+        .query_drop(format!("CREATE DATABASE {quoted} CHARACTER SET utf8mb4"))
+        .await?;
+    let result = with_runtime_account(&mut admin, &local, &schema, &quoted, timestamp).await;
+    let cleanup = admin.query_drop(format!("DROP DATABASE {quoted}")).await;
+    finish_fixture(
+        result,
+        cleanup.context("drop dedicated MySQL acceptance schema"),
+    )
+}
+
+async fn with_runtime_account(
+    admin: &mut Conn,
+    local: &PocDbConfig,
+    schema: &str,
+    quoted_schema: &str,
+    timestamp: u128,
+) -> Result<()> {
+    let username = format!("bf{:014x}", timestamp & 0x00ff_ffff_ffff_ffff);
+    let password: String = admin
+        .query_first("SELECT REPLACE(UUID(), '-', '')")
+        .await?
+        .context("generate fixture credential")?;
+    ensure!(
+        password.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid fixture credential"
+    );
+    let account = format!("'{username}'@'%'");
+    admin
+        .query_drop(format!("CREATE USER {account} IDENTIFIED BY '{password}'"))
+        .await
+        .map_err(|_| anyhow::anyhow!("create dedicated MySQL acceptance account"))?;
+
+    let config = node_config(local, schema, username, password);
+    let result = async {
+        admin
+            .query_drop(format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON {quoted_schema}.* TO {account}"
+            ))
+            .await?;
+        exercise_connector(config, schema).await
+    }
+    .await;
+    let cleanup = admin.query_drop(format!("DROP USER {account}")).await;
+    finish_fixture(
+        result,
+        cleanup.context("drop dedicated MySQL acceptance account"),
+    )
+}
+
+fn finish_fixture(result: Result<()>, cleanup: Result<()>) -> Result<()> {
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("fixture cleanup failed: {cleanup:#}")))
+        }
+        (result, cleanup) => result.and(cleanup),
+    }
+}
+
+fn node_config(
+    local: &PocDbConfig,
+    schema: &str,
+    username: String,
+    password: String,
+) -> NodeConfig {
+    NodeConfig {
+        driver: DbDriver::Mysql55,
+        host: local.mysql_host.clone(),
+        port: local.mysql_port,
+        database: schema.to_owned(),
+        username,
+        password: Some(SecretString::new(password)),
+        password_env: None,
+        schema: None,
+        timezone: Some("+00:00".into()),
+        charset: Some("utf8mb4".into()),
+        pool: Default::default(),
+        tls: bifrost::config::TlsConfig {
+            mode: TlsMode::Prefer,
+            ..Default::default()
+        },
+        timeouts: Default::default(),
+        install_credentials: Some(InstallCredentialsConfig {
+            username: "root".into(),
+            password: Some(SecretString::new(local.mysql_root_password.clone())),
+            password_env: None,
+        }),
+    }
+}
+
+async fn exercise_connector(config: NodeConfig, schema: &str) -> Result<()> {
+    let connector = MySql55Connector::new(config.clone())?;
+    let mut runtime_only = config;
+    runtime_only.install_credentials = None;
+
+    connector.connect().await?;
+    connector.health_check().await?;
+    let info = connector.server_info().await?;
+    ensure!(info.version == "5.5.62");
+    ensure!(info.max_allowed_packet >= 1024);
+    let inspector = connector.metadata();
+    let mut install = connector.installation_conn().await?;
+    for ddl in MySql55Dialect.create_system_tables_sql(schema)? {
+        install.query_drop(ddl).await?;
+    }
+    for name in [OUTBOX_TABLE, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE] {
+        let table = inspector.inspect_table(schema, name).await?;
+        ensure!(table.storage_engine.as_deref() == Some("InnoDB"));
+        ensure!(!table.primary_key.is_empty());
+    }
+    println!("connected, validated MySQL settings and created the three system tables");
+
+    install
+        .query_drop(
+            "CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(40)) ENGINE=InnoDB",
+        )
+        .await?;
+    install
+        .query_drop("CREATE TABLE conflict_items (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB")
+        .await?;
+    install
+        .query_drop("CREATE TABLE no_key (id INT) ENGINE=InnoDB")
+        .await?;
+    install
+        .query_drop("CREATE TABLE non_transactional (id INT PRIMARY KEY) ENGINE=MyISAM")
+        .await?;
+    install
+        .query_drop(
+            "CREATE TABLE lossy_decimal (id INT PRIMARY KEY, amount DECIMAL(29, 3)) ENGINE=InnoDB",
+        )
+        .await?;
+    install.query_drop("CREATE TABLE collation_key (id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY) ENGINE=InnoDB").await?;
+    install
+        .query_drop("CREATE TABLE parent_items (id INT PRIMARY KEY) ENGINE=InnoDB")
+        .await?;
+    install.query_drop("CREATE TABLE child_items (id INT PRIMARY KEY, parent_id INT, \
+        FOREIGN KEY (parent_id) REFERENCES parent_items(id) ON UPDATE CASCADE ON DELETE SET NULL) ENGINE=InnoDB").await?;
+
+    inspector
+        .check_runtime_permissions(schema, OUTBOX_TABLE, &["items"])
+        .await?;
+    inspector
+        .check_install_permissions(schema, OUTBOX_TABLE, &["items"])
+        .await?;
+    let unprivileged = MySql55Connector::new(runtime_only)?;
+    ensure!(matches!(
+        unprivileged
+            .metadata()
+            .check_install_permissions(schema, OUTBOX_TABLE, &["items"])
+            .await,
+        Err(SyncError::AuthenticationError(_))
+    ));
+    let items = inspector.preflight_table(schema, "items").await?;
+    for table in [
+        "no_key",
+        "non_transactional",
+        "lossy_decimal",
+        "collation_key",
+        "parent_items",
+        "child_items",
+    ] {
+        ensure!(
+            matches!(
+                inspector.preflight_table(schema, table).await,
+                Err(SyncError::SchemaMismatch(_))
+            ),
+            "preflight should reject {table}"
+        );
+    }
+
+    let scope = EventScope {
+        pipeline_id: schema.into(),
+        source_node_id: "mysql55-acceptance".into(),
+        source_generation: GENERATION,
+    };
+    lease_lifecycle(&connector, &mut install, &scope.pipeline_id).await?;
+    let manager = TriggerManager::new(schema)?;
+    trigger_lifecycle(&manager, &mut install, &connector, &items, &scope).await?;
+    install.disconnect().await?;
+    connector.close().await?;
+    Ok(())
+}
+
+async fn lease_lifecycle(
+    connector: &MySql55Connector,
+    admin: &mut Conn,
+    pipeline: &str,
+) -> Result<()> {
+    let mut lease = connector.acquire_lease(pipeline).await?;
+    ensure!(matches!(
+        connector.acquire_lease(pipeline).await,
+        Err(SyncError::TransactionError {
+            kind: TransactionKind::LockConflict,
+            ..
+        })
+    ));
+    connector.reconnect().await?;
+    connector.health_check().await?;
+    lease.check().await?;
+    lease.release().await?;
+
+    let mut lease = connector.acquire_lease(pipeline).await?;
+    let owner: u64 = admin
+        .exec_first("SELECT IS_USED_LOCK(?)", (lease.lock_name(),))
+        .await?
+        .context("test lease should be held")?;
+    admin.query_drop(format!("KILL CONNECTION {owner}")).await?;
+    ensure!(matches!(
+        lease.check().await,
+        Err(SyncError::TransactionError {
+            kind: TransactionKind::LeaseLost,
+            ..
+        })
+    ));
+    connector.acquire_lease(pipeline).await?.release().await?;
+    println!("validated lease contention, pool reconnect, release and connection loss");
+    Ok(())
+}
+
+async fn trigger_lifecycle(
+    manager: &TriggerManager,
+    install: &mut Conn,
+    connector: &MySql55Connector,
+    items: &TableSchema,
+    scope: &EventScope,
+) -> Result<()> {
+    let schema = &items.schema_name;
+    ensure!(manager.inspect(install, schema, "items").await?.is_empty());
+    let installed = manager.install(install, items, scope).await?;
+    ensure!(installed.len() == 3);
+    manager.verify(install, items, scope).await?;
+    let repeated = manager.install(install, items, scope).await?;
+    ensure!(repeated == installed);
+    let metadata = connector
+        .metadata()
+        .inspect_triggers(schema, "items")
+        .await?;
+    ensure!(metadata.len() == 3);
+    ensure!(metadata.iter().all(|t| t.definer.is_some()
+        && t.sql_mode.is_some()
+        && t.character_set_client.as_deref() == Some("utf8mb4")
+        && t.collation_connection.as_deref() == Some("utf8mb4_bin")
+        && t.database_collation.is_some()));
+
+    install
+        .query_drop(
+            "CREATE TRIGGER business_after_insert AFTER INSERT ON conflict_items \
+         FOR EACH ROW SET @business_trigger_ran = 1",
+        )
+        .await?;
+    let conflict = connector
+        .metadata()
+        .inspect_table(schema, "conflict_items")
+        .await?;
+    let error = manager
+        .install(install, &conflict, scope)
+        .await
+        .err()
+        .context("a business AFTER INSERT trigger should occupy the capture slot")?;
+    ensure!(matches!(error.cause, TriggerError::Conflict(_)));
+    ensure!(error.installed.is_empty());
+    ensure!(
+        manager
+            .uninstall(install, schema, "conflict_items", scope)
+            .await?
+            .is_empty()
+    );
+    let live = manager.inspect(install, schema, "conflict_items").await?;
+    ensure!(live.len() == 1 && live[0].name == "business_after_insert");
+
+    let removed = manager.uninstall(install, schema, "items", scope).await?;
+    ensure!(removed.len() == 3);
+    ensure!(manager.inspect(install, schema, "items").await?.is_empty());
+    ensure!(manager.verify(install, items, scope).await.is_err());
+    println!("validated trigger inspection, registration, reuse, conflict refusal and uninstall");
+    Ok(())
+}

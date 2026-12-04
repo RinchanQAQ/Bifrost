@@ -6,7 +6,7 @@ pub mod metadata;
 pub mod reader;
 pub mod trigger;
 
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
@@ -21,12 +21,19 @@ use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind
 use crate::core::traits::DbConnector;
 
 use self::metadata::MySql55MetadataInspector;
+use self::reader::{MySql55Reader, MySql55ReaderConfig};
 
 #[derive(Clone)]
 pub struct MySql55Connector {
     config: Arc<NodeConfig>,
     opts: Opts,
     pool: Arc<Mutex<Option<Pool>>>,
+}
+
+impl fmt::Debug for MySql55Connector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MySql55Connector").finish_non_exhaustive()
+    }
 }
 
 impl MySql55Connector {
@@ -99,6 +106,11 @@ impl MySql55Connector {
         MySql55MetadataInspector::new(self.clone())
     }
 
+    /// Create a reader that follows this connector across pool replacements.
+    pub fn reader(&self, config: MySql55ReaderConfig) -> SyncResult<MySql55Reader> {
+        MySql55Reader::from_connector(self.clone(), config)
+    }
+
     pub async fn get_conn(&self) -> SyncResult<Conn> {
         let pool = self
             .pool
@@ -169,7 +181,8 @@ impl MySql55Connector {
         }
     }
 
-    pub(crate) async fn installation_conn(&self) -> SyncResult<Conn> {
+    /// Open an exclusive, non-pooled connection for explicitly authorized DDL.
+    pub async fn installation_conn(&self) -> SyncResult<Conn> {
         let mut opts = self.opts.clone();
         if let Some(install) = &self.config.install_credentials {
             opts = OptsBuilder::from_opts(opts)
@@ -434,6 +447,10 @@ pub struct MySql55Lease {
 }
 
 impl MySql55Lease {
+    pub fn lock_name(&self) -> &str {
+        &self.name
+    }
+
     pub async fn check(&mut self) -> SyncResult<()> {
         // Taking the connection also invalidates the lease if the caller cancels this future.
         let mut conn = self
