@@ -3,6 +3,8 @@
 //! Strictly limited to tracing initialization and delegating to `bifrost::cli::run`
 //! (`SPEC.md` Section 5, `PLAN.md` Milestone 1.2).
 
+use std::process::ExitCode;
+
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 
@@ -15,7 +17,7 @@ fn init_tracing() {
         .try_init();
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     init_tracing();
     bifrost::cli::run()
 }

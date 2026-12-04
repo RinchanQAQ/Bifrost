@@ -6,11 +6,13 @@
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing::info;
 
+use crate::config::{ConfigError, load_from_file};
 use crate::observability::StatusReport;
 
 /// Structured log output format.
@@ -240,13 +242,13 @@ pub enum TriggerAction {
 }
 
 /// Execute a parsed CLI command writing output to standard output.
-pub fn execute(cli: Cli) -> Result<()> {
+pub fn execute(cli: Cli) -> Result<ExitCode> {
     let mut stdout = io::stdout().lock();
     execute_with_writer(cli, &mut stdout)
 }
 
 /// Execute a parsed CLI command writing output to an arbitrary writer (for testing).
-pub fn execute_with_writer<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
+pub fn execute_with_writer<W: Write>(cli: Cli, out: &mut W) -> Result<ExitCode> {
     info!(
         config = %cli.config.display(),
         log_level = %cli.log_level,
@@ -270,13 +272,45 @@ pub fn execute_with_writer<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                     report.metrics.dead_letter_total,
                 )?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        Commands::ValidateConfig(_) => {
-            bail!(
-                "command `validate-config` is a Milestone 1.2 CLI skeleton; TOML config validation is scheduled for Milestone 1.5"
-            )
-        }
+        Commands::ValidateConfig(args) => match load_from_file(&cli.config) {
+            Ok(config) => {
+                if args.json {
+                    // SecretString serializes resolved and inline credentials as redacted values.
+                    let result = serde_json::json!({ "valid": true, "config": config });
+                    writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
+                } else {
+                    writeln!(
+                        out,
+                        "Configuration is valid ({} nodes, {} tables)",
+                        config.nodes.len(),
+                        config.tables.len()
+                    )?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => {
+                let diagnostic = match error {
+                    ConfigError::TomlParse {
+                        offset: Some(offset),
+                    } => {
+                        format!("{error} at byte offset {offset}")
+                    }
+                    _ => error.to_string(),
+                };
+                if args.json {
+                    writeln!(
+                        out,
+                        "{}",
+                        serde_json::json!({ "valid": false, "error": diagnostic })
+                    )?;
+                } else {
+                    writeln!(out, "{diagnostic}")?;
+                }
+                Ok(ExitCode::FAILURE)
+            }
+        },
         Commands::Preflight(_) => {
             bail!(
                 "command `preflight` is a Milestone 1.2 CLI skeleton; source/target preflight checks are scheduled for Milestones 2-5"
@@ -315,6 +349,32 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn validate_config_executes_with_redacted_json_and_failure_exit() {
+        let mut cli = Cli::try_parse_from(["bifrost", "validate-config", "--json"]).unwrap();
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+        cli.config = example.clone();
+        let mut output = Vec::new();
+        assert_eq!(
+            execute_with_writer(cli, &mut output).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(json["valid"], true);
+        assert!(json["config"]["nodes"]["mysql_source"]["password"].is_string());
+        assert!(!String::from_utf8(output).unwrap().contains("CHANGE_ME"));
+
+        let mut cli = Cli::try_parse_from(["bifrost", "validate-config", "--json"]).unwrap();
+        cli.config = example.with_extension("missing");
+        let mut output = Vec::new();
+        assert_eq!(
+            execute_with_writer(cli, &mut output).unwrap(),
+            ExitCode::FAILURE
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(json["valid"], false);
+    }
     use crate::observability::SPEC_METRIC_NAMES;
 
     #[test]
@@ -369,7 +429,10 @@ mod tests {
         let cli = Cli::try_parse_from(["bifrost", "status", "--json", "--pipeline", "p1"])
             .expect("status --json should parse");
         let mut buf = Vec::new();
-        execute_with_writer(cli, &mut buf).expect("status --json should succeed");
+        assert_eq!(
+            execute_with_writer(cli, &mut buf).expect("status --json should succeed"),
+            ExitCode::SUCCESS
+        );
 
         let output = String::from_utf8(buf).expect("status output must be valid UTF-8");
         let value: serde_json::Value =

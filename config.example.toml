@@ -1,0 +1,195 @@
+# Bifrost V1 Configuration Example (MySQL 5.5 -> PostgreSQL 18.7)
+#
+# Compatible with SPEC.md §13 and covers:
+# - One-way pipeline scheduling, single-consumer lease, and exponential retry
+# - Consistent snapshot bootstrap and resource protection limits (SPEC.md §9.5)
+# - Connection pool, TLS, timeouts, and optional separated install credentials (SPEC.md §16)
+# - Explicit type conversion policies (SPEC.md §10)
+# - Single & composite primary keys, explicit conflict keys, foreign-key ordering,
+#   shorthand and detailed column mappings, and ignored columns (SPEC.md §§ 11-12)
+#
+# Production note:
+# Restrict file permissions (e.g. chmod 600) and prefer `password_env` over
+# plaintext `password` values in production deployments.
+
+version = 1
+
+[pipeline]
+id = "mysql-to-pg"
+mode = "one_way"
+source = "mysql_source"
+target = "pg_target"
+batch_size = 300
+poll_interval_ms = 500
+retry_max_attempts = 10
+retention_days = 7
+# Local heartbeat failure budget. MySQL GET_LOCK remains connection-scoped.
+lease_ttl_secs = 30
+purge_batch_size = 1000
+
+[pipeline.retry]
+initial_delay_ms = 1000
+max_delay_ms = 30000
+backoff_multiplier = 2.0
+jitter_ratio = 0.1
+
+[bootstrap]
+enabled = true
+snapshot_batch_size = 500
+rate_limit_rows_per_second = 5000
+reset_on_failure = false
+max_snapshot_duration_secs = 3600
+verify_after_snapshot = true
+
+[resources]
+max_outbox_backlog = 100000
+max_outbox_disk_usage_bytes = 1073741824
+query_timeout_ms = 30000
+connection_timeout_ms = 10000
+statement_timeout_ms = 30000
+
+[type_policy]
+zero_date_policy = "error"
+tinyint_as_bool = false
+decimal_overflow_policy = "error"
+charset_policy = "strict"
+source_charset = "utf8mb4"
+timezone = "+08:00"
+unsigned_bigint_policy = "numeric20"
+enum_policy = "varchar"
+
+[nodes.mysql_source]
+driver = "mysql55"
+host = "127.0.0.1"
+port = 3306
+database = "source_db"
+username = "sync_user"
+password = "CHANGE_ME"
+# password_env = "BIFROST_MYSQL_PASSWORD"
+timezone = "+08:00"
+charset = "utf8mb4"
+
+[nodes.mysql_source.pool]
+min_connections = 1
+max_connections = 16
+acquire_timeout_ms = 10000
+idle_timeout_secs = 300
+max_lifetime_secs = 1800
+
+[nodes.mysql_source.tls]
+mode = "prefer"
+# ca_cert_path = "/etc/bifrost/certs/mysql-ca.pem"
+# client_cert_path = "/etc/bifrost/certs/mysql-client.pem"
+# client_key_path = "/etc/bifrost/certs/mysql-client-key.pem"
+
+[nodes.mysql_source.timeouts]
+connect_timeout_ms = 10000
+query_timeout_ms = 30000
+statement_timeout_ms = 30000
+
+# Optional separate credentials for trigger/system-table installation (SPEC.md §16.2):
+# [nodes.mysql_source.install_credentials]
+# username = "sync_admin"
+# password_env = "BIFROST_MYSQL_ADMIN_PASSWORD"
+
+[nodes.pg_target]
+driver = "postgres"
+host = "127.0.0.1"
+port = 5432
+database = "target_db"
+username = "sync_user"
+password = "CHANGE_ME"
+# password_env = "BIFROST_PG_PASSWORD"
+schema = "mirror"
+timezone = "UTC"
+
+[nodes.pg_target.pool]
+min_connections = 2
+max_connections = 16
+acquire_timeout_ms = 10000
+idle_timeout_secs = 300
+max_lifetime_secs = 1800
+
+[nodes.pg_target.tls]
+mode = "prefer"
+# ca_cert_path = "/etc/bifrost/certs/pg-ca.pem"
+
+[nodes.pg_target.timeouts]
+connect_timeout_ms = 10000
+query_timeout_ms = 30000
+statement_timeout_ms = 30000
+
+# Example 1: Single primary key table with SPEC.md §13 shorthand + detailed column mappings
+[tables.users]
+source = "users"
+target = "users"
+primary_key = ["id"]
+conflict_key = ["id"]
+ignore_columns = ["legacy_temp_flag"]
+
+[tables.users.columns]
+# SPEC.md §13 shorthand form: source column name -> target PostgreSQL type
+is_active = "boolean"
+
+[tables.users.columns.id]
+source_type = "bigint unsigned"
+target_type = "numeric(20,0)"
+nullable = false
+
+[tables.users.columns.email]
+source_type = "varchar(255)"
+target_type = "varchar(255)"
+nullable = false
+
+[tables.users.columns.birth_date]
+source_type = "date"
+target_type = "date"
+nullable = true
+zero_date_policy = "null_if_nullable"
+
+[tables.users.columns.created_at]
+source_type = "timestamp"
+target_type = "timestamptz"
+nullable = false
+timezone = "+08:00"
+
+# Example 2: Child table with composite primary key, column rename, and FK dependency
+[tables.order_items]
+source = "order_items"
+target = "order_items"
+primary_key = ["order_id", "item_seq"]
+conflict_key = ["order_id", "item_seq"]
+depends_on = ["users"]
+require_explicit_columns = true
+
+[tables.order_items.columns.order_id]
+source_type = "bigint unsigned"
+target_type = "numeric(20,0)"
+nullable = false
+
+[tables.order_items.columns.item_seq]
+source_type = "int unsigned"
+target_type = "bigint"
+nullable = false
+
+[tables.order_items.columns.user_id]
+source_type = "bigint unsigned"
+target_type = "numeric(20,0)"
+nullable = false
+
+[tables.order_items.columns.unit_price]
+source_type = "decimal(18,4)"
+target_type = "numeric(18,4)"
+nullable = false
+decimal_overflow_policy = "error"
+
+[tables.order_items.columns.status]
+source_type = "enum"
+target_type = "varchar(32)"
+nullable = false
+
+[tables.order_items.columns.raw_payload]
+target = "payload_bytes"
+source_type = "blob"
+target_type = "bytea"
+nullable = true
