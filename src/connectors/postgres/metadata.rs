@@ -126,8 +126,8 @@ pub struct VerifiedSourceTableSchema {
 
 impl VerifiedSourceTableSchema {
     /// Connects to the configured MySQL 5.5 source endpoint, verifies live `SELECT DATABASE()`
-    /// matches `source_node.database`, queries `schema_name.table_name`, and seals the result
-    /// with `(DbDriver::Mysql55, host, port, live_database)`.
+    /// matches `source_node.database` AND queries `schema_name.table_name` on the SAME checked-out
+    /// MySQL connection, sealing the result with `(DbDriver::Mysql55, host, port, live_database)`.
     pub async fn inspect_mysql55(
         source_node: &NodeConfig,
         schema_name: &str,
@@ -139,38 +139,12 @@ impl VerifiedSourceTableSchema {
                 source_node.driver
             )));
         }
-        use mysql_async::prelude::Queryable;
         let connector = crate::connectors::mysql55::MySql55Connector::new(source_node.clone())?;
         connector.connect().await?;
         let res = async {
-            let mut conn = connector.get_conn().await?;
-            let live_db: Option<String> = tokio::time::timeout(
-                connector.query_timeout(),
-                conn.query_first("SELECT DATABASE()"),
-            )
-            .await
-            .map_err(|_| {
-                SyncError::ConnectionError("timed out reading live MySQL DATABASE()".into())
-            })?
-            .map_err(|err| {
-                SyncError::ConnectionError(format!("read live MySQL DATABASE(): {err}"))
-            })?
-            .flatten();
-            let Some(live_db) = live_db.filter(|s| !s.is_empty()) else {
-                return Err(SyncError::SchemaMismatch(
-                    "MySQL source connection has no active DATABASE()".into(),
-                ));
-            };
-            if live_db != source_node.database {
-                return Err(SyncError::SchemaMismatch(format!(
-                    "live MySQL DATABASE() {live_db:?} does not match configured source database {:?}",
-                    source_node.database
-                )));
-            }
-            drop(conn);
-            let schema = connector
+            let (live_db, schema) = connector
                 .metadata()
-                .inspect_table(schema_name, table_name)
+                .inspect_table_and_database(&source_node.database, schema_name, table_name)
                 .await?;
             Self::from_queried(
                 DbDriver::Mysql55,
@@ -188,8 +162,8 @@ impl VerifiedSourceTableSchema {
     }
 
     /// Queries PostgreSQL live metadata from `inspector`, verifies `SELECT current_database()`
-    /// matches `inspector`'s configured `database`, and seals the result with
-    /// `(DbDriver::Postgres, host, port, live_database)`.
+    /// AND reads full table metadata on the SAME checked-out PostgreSQL client, sealing the result
+    /// with `(DbDriver::Postgres, host, port, live_database)`.
     pub async fn inspect_postgres(
         inspector: &PgMetadataInspector,
         schema_name: &str,
@@ -197,8 +171,9 @@ impl VerifiedSourceTableSchema {
     ) -> SyncResult<Self> {
         let node = inspector.pool.node_config();
         let client = inspector.pool.get_client_with_reconnect().await?;
+        let deadline = inspector.pool.query_timeout();
         let live_db: String = run_pg(
-            inspector.pool.query_timeout(),
+            deadline,
             "read live PostgreSQL current_database()",
             client.query_one("SELECT current_database()", &[]),
         )
@@ -210,8 +185,9 @@ impl VerifiedSourceTableSchema {
                 node.database
             )));
         }
-        drop(client);
-        let schema = inspector.inspect_table(schema_name, table_name).await?;
+        let meta = inspector
+            .inspect_table_detail_on_client(&client, deadline, schema_name, table_name)
+            .await?;
         Self::from_queried(
             DbDriver::Postgres,
             node.host.clone(),
@@ -219,7 +195,7 @@ impl VerifiedSourceTableSchema {
             live_db,
             schema_name,
             table_name,
-            schema,
+            meta.schema,
         )
     }
 
@@ -310,7 +286,17 @@ impl PgMetadataInspector {
     ) -> SyncResult<PgTableMetadata> {
         let client = self.pool.get_client_with_reconnect().await?;
         let deadline = self.pool.query_timeout();
+        self.inspect_table_detail_on_client(&client, deadline, schema_name, table_name)
+            .await
+    }
 
+    async fn inspect_table_detail_on_client(
+        &self,
+        client: &tokio_postgres::Client,
+        deadline: std::time::Duration,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<PgTableMetadata> {
         let rel_row = run_pg(
             deadline,
             "inspect PostgreSQL relation",
@@ -821,7 +807,7 @@ impl PgMetadataInspector {
         }
 
         let triggers = self
-            .inspect_triggers_on_oid(&client, schema_name, table_name, oid)
+            .inspect_triggers_on_oid(client, schema_name, table_name, oid)
             .await?;
 
         let table_schema = TableSchema {

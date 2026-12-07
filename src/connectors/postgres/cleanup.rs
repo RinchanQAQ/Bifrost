@@ -10,12 +10,16 @@
 //! inside the transaction via `pg_locks` that `pg_backend_pid()` holds the pipeline advisory lock,
 //! alongside `sync_pipeline_state FOR UPDATE` and `sync_outbox_meta FOR UPDATE`.
 
+use mysql_async::TxOpts;
+use mysql_async::prelude::Queryable;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Transaction;
 
+use crate::config::{DbDriver, NodeConfig};
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::models::{AckedEvents, ApplyContext, CleanedEvents};
+use crate::core::traits::DbConnector;
 
 use super::pool::{PgDedicatedConnection, PgPoolManager, run_pg};
 use super::schema::{
@@ -86,13 +90,206 @@ impl PgEndpointIdentity {
     }
 }
 
+/// Physical MySQL 5.5 endpoint identity observed inside a real MySQL database transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySqlEndpointIdentity {
+    server_id: u64,
+    host: String,
+    port: u16,
+    database_name: String,
+    managed_schema: String,
+    node_id: String,
+}
+
+impl MySqlEndpointIdentity {
+    pub(crate) fn from_live_tx(
+        server_id: u64,
+        host: String,
+        port: u16,
+        database_name: String,
+        managed_schema: String,
+        node_id: String,
+    ) -> SyncResult<Self> {
+        if host.trim().is_empty()
+            || port == 0
+            || database_name.trim().is_empty()
+            || managed_schema.trim().is_empty()
+            || node_id.trim().is_empty()
+        {
+            return Err(SyncError::LeaseLost(
+                "invalid MySQL endpoint identity for cleanup proof".into(),
+            ));
+        }
+        Ok(Self {
+            server_id,
+            host,
+            port,
+            database_name,
+            managed_schema,
+            node_id,
+        })
+    }
+
+    /// Reads the unforgeable MySQL 5.5 target endpoint identity inside a real MySQL transaction
+    /// (`SELECT DATABASE(), CAST(@@GLOBAL.server_id AS UNSIGNED)`), verifying `DATABASE()` matches
+    /// `target_node.database`.
+    pub async fn inspect_live(
+        target_node: &NodeConfig,
+        managed_schema: &str,
+        node_id: &str,
+    ) -> SyncResult<Self> {
+        if target_node.driver != DbDriver::Mysql55 {
+            return Err(SyncError::ConfigurationError(format!(
+                "expected mysql55 driver for MySQL target endpoint inspection, got {:?}",
+                target_node.driver
+            )));
+        }
+        if node_id.trim().is_empty() || managed_schema.trim().is_empty() {
+            return Err(SyncError::LeaseLost(
+                "MySQL endpoint identity inspection requires non-empty managed_schema and node_id"
+                    .into(),
+            ));
+        }
+        let connector = crate::connectors::mysql55::MySql55Connector::new(target_node.clone())?;
+        connector.connect().await?;
+        let deadline = connector.query_timeout();
+        let res = async {
+            let mut conn = connector.get_conn().await?;
+            let mut tx = tokio::time::timeout(deadline, conn.start_transaction(TxOpts::default()))
+                .await
+                .map_err(|_| {
+                    SyncError::ConnectionError(
+                        "timed out starting MySQL endpoint inspection tx".into(),
+                    )
+                })?
+                .map_err(|err| {
+                    SyncError::ConnectionError(format!("start MySQL endpoint inspection tx: {err}"))
+                })?;
+            let row: Option<(Option<String>, u64)> = tokio::time::timeout(
+                deadline,
+                tx.query_first("SELECT DATABASE(), CAST(@@GLOBAL.server_id AS UNSIGNED)"),
+            )
+            .await
+            .map_err(|_| {
+                SyncError::ConnectionError("timed out reading MySQL DATABASE()/server_id".into())
+            })?
+            .map_err(|err| {
+                SyncError::ConnectionError(format!("read MySQL DATABASE()/server_id: {err}"))
+            })?;
+            let Some((live_db_opt, server_id)) = row else {
+                return Err(SyncError::LeaseLost(
+                    "MySQL endpoint inspection returned empty result".into(),
+                ));
+            };
+            let Some(live_db) = live_db_opt.filter(|s| !s.is_empty()) else {
+                return Err(SyncError::LeaseLost(
+                    "MySQL target connection has no active DATABASE()".into(),
+                ));
+            };
+            if live_db != target_node.database {
+                return Err(SyncError::LeaseLost(format!(
+                    "live MySQL DATABASE() {live_db:?} does not match configured database {:?}",
+                    target_node.database
+                )));
+            }
+            tokio::time::timeout(deadline, tx.commit())
+                .await
+                .map_err(|_| {
+                    SyncError::ConnectionError(
+                        "timed out committing MySQL endpoint inspection".into(),
+                    )
+                })?
+                .map_err(|err| {
+                    SyncError::ConnectionError(format!("commit MySQL endpoint inspection: {err}"))
+                })?;
+            Self::from_live_tx(
+                server_id,
+                target_node.host.clone(),
+                target_node.port,
+                live_db,
+                managed_schema.to_owned(),
+                node_id.to_owned(),
+            )
+        }
+        .await;
+        let _ = connector.close().await;
+        res
+    }
+
+    pub fn server_id(&self) -> u64 {
+        self.server_id
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn database_name(&self) -> &str {
+        &self.database_name
+    }
+
+    pub fn managed_schema(&self) -> &str {
+        &self.managed_schema
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+}
+
+/// Cross-engine physical target endpoint identity bound into cleanup proofs and receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupTargetEndpoint {
+    Postgres(PgEndpointIdentity),
+    MySql(MySqlEndpointIdentity),
+}
+
+impl CleanupTargetEndpoint {
+    pub fn node_id(&self) -> &str {
+        match self {
+            Self::Postgres(ep) => ep.node_id(),
+            Self::MySql(ep) => ep.node_id(),
+        }
+    }
+
+    pub fn database_name(&self) -> &str {
+        match self {
+            Self::Postgres(ep) => ep.database_name(),
+            Self::MySql(ep) => ep.database_name(),
+        }
+    }
+
+    pub fn managed_schema(&self) -> &str {
+        match self {
+            Self::Postgres(ep) => ep.managed_schema(),
+            Self::MySql(ep) => ep.managed_schema(),
+        }
+    }
+}
+
+impl From<PgEndpointIdentity> for CleanupTargetEndpoint {
+    fn from(ep: PgEndpointIdentity) -> Self {
+        Self::Postgres(ep)
+    }
+}
+
+impl From<MySqlEndpointIdentity> for CleanupTargetEndpoint {
+    fn from(ep: MySqlEndpointIdentity) -> Self {
+        Self::MySql(ep)
+    }
+}
+
 /// Unforgeable proof of verified, retention-eligible source ACK IDs bound to a locked transaction
-/// fence, advisory lease lock key, and live source + target endpoint identities.
+/// fence, advisory lease lock key, and live source + cross-engine target endpoint identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgSourceAckProof {
     acked: AckedEvents,
     source_endpoint: PgEndpointIdentity,
-    target_endpoint: PgEndpointIdentity,
+    target_endpoint: CleanupTargetEndpoint,
     holder_id: String,
     source_fence_seq: i64,
     advisory_lock_key: i64,
@@ -104,7 +301,7 @@ impl PgSourceAckProof {
     pub(crate) fn issue_from_acker_tx(
         acked: AckedEvents,
         source_endpoint: PgEndpointIdentity,
-        target_endpoint: PgEndpointIdentity,
+        target_endpoint: CleanupTargetEndpoint,
         holder_id: String,
         source_fence_seq: i64,
         protected_max_id: Option<i64>,
@@ -150,7 +347,7 @@ impl PgSourceAckProof {
         &self.source_endpoint
     }
 
-    pub fn target_endpoint(&self) -> &PgEndpointIdentity {
+    pub fn target_endpoint(&self) -> &CleanupTargetEndpoint {
         &self.target_endpoint
     }
 
@@ -210,18 +407,18 @@ impl PgPurgeCandidates {
         self.proof.source_endpoint()
     }
 
-    pub fn target_endpoint(&self) -> &PgEndpointIdentity {
+    pub fn target_endpoint(&self) -> &CleanupTargetEndpoint {
         self.proof.target_endpoint()
     }
 }
 
 /// Unforgeable receipt proving target-side deduplication cleanup committed under a locked target
-/// fence transaction, bound to both source and target endpoint identities.
+/// fence transaction, bound to both PG source and cross-engine target endpoint identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgTargetCleanupReceipt {
     cleaned: CleanedEvents,
     source_endpoint: PgEndpointIdentity,
-    target_endpoint: PgEndpointIdentity,
+    target_endpoint: CleanupTargetEndpoint,
     holder_id: String,
     source_fence_seq: i64,
     target_fence_seq: i64,
@@ -232,7 +429,7 @@ impl PgTargetCleanupReceipt {
     /// Issues a cleanup receipt strictly inside a committed target cleanup/applier transaction.
     pub(crate) fn from_committed_target_tx(
         source_proof: &PgSourceAckProof,
-        target_endpoint: PgEndpointIdentity,
+        target_endpoint: CleanupTargetEndpoint,
         target_fence_seq: i64,
         deleted_applied_rows: u64,
     ) -> SyncResult<Self> {
@@ -253,6 +450,23 @@ impl PgTargetCleanupReceipt {
         })
     }
 
+    /// Issues a cleanup receipt strictly inside a committed MySQL fenced cleanup transaction
+    /// (`sync_applied_events` purge on MySQL target in PG -> MySQL direction).
+    #[allow(dead_code)]
+    pub(crate) fn from_committed_mysql_target_tx(
+        source_proof: &PgSourceAckProof,
+        target_endpoint: MySqlEndpointIdentity,
+        target_fence_seq: i64,
+        deleted_applied_rows: u64,
+    ) -> SyncResult<Self> {
+        Self::from_committed_target_tx(
+            source_proof,
+            CleanupTargetEndpoint::MySql(target_endpoint),
+            target_fence_seq,
+            deleted_applied_rows,
+        )
+    }
+
     pub fn cleaned(&self) -> &CleanedEvents {
         &self.cleaned
     }
@@ -265,7 +479,7 @@ impl PgTargetCleanupReceipt {
         &self.source_endpoint
     }
 
-    pub fn target_endpoint(&self) -> &PgEndpointIdentity {
+    pub fn target_endpoint(&self) -> &CleanupTargetEndpoint {
         &self.target_endpoint
     }
 
@@ -331,13 +545,24 @@ impl PgCoordinatedCleanup {
         Ok(ep)
     }
 
+    /// Reads live unforgeable [`MySqlEndpointIdentity`] wrapped as [`CleanupTargetEndpoint::MySql`].
+    pub async fn inspect_mysql_target_endpoint(
+        target_node: &NodeConfig,
+        managed_schema: &str,
+        node_id: &str,
+    ) -> SyncResult<CleanupTargetEndpoint> {
+        Ok(CleanupTargetEndpoint::MySql(
+            MySqlEndpointIdentity::inspect_live(target_node, managed_schema, node_id).await?,
+        ))
+    }
+
     /// Executes target-side exact deduplication cleanup in a fenced PostgreSQL transaction
     /// (`SPEC.md` §8.1.1):
     ///
     /// 1. Verifies `ack_proof` scope, `target_node_id`, `holder_id`, and non-zero `(generation, epoch)`.
     /// 2. Reads live target `PgEndpointIdentity` (`system_identifier`, `current_database()`,
-    ///    managed schema, `target_node_id`) inside the transaction and ensures it matches BOTH
-    ///    configured `database`, `sync_pipeline_state`, and the FULL `ack_proof.target_endpoint()`.
+    ///    managed schema, `target_node_id`) inside the transaction and ensures `ack_proof` targets
+    ///    `CleanupTargetEndpoint::Postgres` matching BOTH `database` and full endpoint identity.
     /// 3. Locks `sync_pipeline_state` `FOR UPDATE` and verifies `(source_generation, lease_epoch,
     ///    holder_id, target_node_id)`.
     /// 4. Deletes strictly the proven `event_id` set from `sync_applied_events` without lowering
@@ -364,6 +589,13 @@ impl PgCoordinatedCleanup {
                     .into(),
             ));
         }
+        let CleanupTargetEndpoint::Postgres(expected_pg_target) = ack_proof.target_endpoint()
+        else {
+            return Err(SyncError::LeaseLost(format!(
+                "PostgreSQL purge_applied_events cannot consume proof bound to non-PostgreSQL target endpoint {:?}",
+                ack_proof.target_endpoint()
+            )));
+        };
 
         let schema = self.pool.managed_schema();
         let state_table = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
@@ -382,11 +614,10 @@ impl PgCoordinatedCleanup {
             read_live_endpoint_identity_in_tx(&tx, deadline, schema, target_node_id).await?;
         let configured_db = &self.pool.node_config().database;
         if target_endpoint.database_name() != configured_db
-            || &target_endpoint != ack_proof.target_endpoint()
+            || &target_endpoint != expected_pg_target
         {
             return Err(SyncError::LeaseLost(format!(
-                "target endpoint identity mismatch during cleanup (live={target_endpoint:?}, configured_db={configured_db:?}, expected={:?})",
-                ack_proof.target_endpoint()
+                "target endpoint identity mismatch during cleanup (live={target_endpoint:?}, configured_db={configured_db:?}, expected={expected_pg_target:?})"
             )));
         }
         let (target_fence_seq, live_target_node) =
@@ -440,7 +671,7 @@ impl PgCoordinatedCleanup {
 
         PgTargetCleanupReceipt::from_committed_target_tx(
             ack_proof,
-            target_endpoint,
+            CleanupTargetEndpoint::Postgres(target_endpoint),
             target_fence_seq,
             deleted_applied_rows,
         )
@@ -448,12 +679,13 @@ impl PgCoordinatedCleanup {
 
     /// Selects PG source outbox purge candidates strictly on the dedicated lease connection
     /// (`&mut PgDedicatedConnection`; pooled connections rejected by type and by `pg_locks`
-    /// `ExclusiveLock` check), binding both source and expected target [`PgEndpointIdentity`].
+    /// `ExclusiveLock` check), binding both source [`PgEndpointIdentity`] and expected cross-engine
+    /// target [`CleanupTargetEndpoint`].
     pub async fn select_pg_outbox_purge_candidates(
         &self,
         lease_conn: &mut PgDedicatedConnection,
         context: &ApplyContext,
-        expected_target: &PgEndpointIdentity,
+        expected_target: &CleanupTargetEndpoint,
         holder_id: &str,
         retention_days: u32,
         limit: usize,
@@ -590,14 +822,13 @@ impl PgCoordinatedCleanup {
     /// Removes only the exact IDs proven by [`PgTargetCleanupReceipt`] from `sync_outbox`, strictly
     /// executing on the dedicated lease connection (`&mut PgDedicatedConnection`), proving exclusive
     /// advisory lock ownership (`mode = 'ExclusiveLock'`) in `pg_locks`, re-verifying BOTH live
-    /// source identity and full `expected_target` [`PgEndpointIdentity`] (`system_identifier`,
-    /// `database_name`, `managed_schema`, `node_id`) against `receipt`, locking
-    /// `sync_pipeline_state` + `sync_outbox_meta`, and enforcing retention + `id < MAX(id)` sentinel.
+    /// source identity and full `expected_target` [`CleanupTargetEndpoint`] against `receipt`,
+    /// locking `sync_pipeline_state` + `sync_outbox_meta`, and enforcing retention + `id < MAX(id)` sentinel.
     pub async fn purge_pg_outbox_acked(
         &self,
         lease_conn: &mut PgDedicatedConnection,
         context: &ApplyContext,
-        expected_target: &PgEndpointIdentity,
+        expected_target: &CleanupTargetEndpoint,
         holder_id: &str,
         receipt: &PgTargetCleanupReceipt,
     ) -> SyncResult<u64> {
@@ -925,13 +1156,15 @@ mod tests {
             "pg".into(),
         )
         .unwrap();
-        let dst_ep = PgEndpointIdentity::from_live_tx(
-            7714999725800525868,
-            "bifrost_target".into(),
-            "target_schema".into(),
-            "mysql".into(),
-        )
-        .unwrap();
+        let dst_ep = CleanupTargetEndpoint::Postgres(
+            PgEndpointIdentity::from_live_tx(
+                7714999725800525868,
+                "bifrost_target".into(),
+                "target_schema".into(),
+                "mysql".into(),
+            )
+            .unwrap(),
+        );
 
         let acked = AckedEvents::new(valid_ctx.clone(), 7, vec![1, 2]).unwrap();
         assert!(matches!(
@@ -997,7 +1230,7 @@ mod tests {
         ));
 
         let proof = PgSourceAckProof::issue_from_acker_tx(
-            acked,
+            acked.clone(),
             src_ep.clone(),
             dst_ep.clone(),
             "holder".into(),
@@ -1011,25 +1244,29 @@ mod tests {
         ));
 
         // Same node_id ("mysql"), different database -> MUST fail closed!
-        let same_node_diff_db = PgEndpointIdentity::from_live_tx(
-            7714999725800525868,
-            "wrong_target_db".into(),
-            "target_schema".into(),
-            "mysql".into(),
-        )
-        .unwrap();
+        let same_node_diff_db = CleanupTargetEndpoint::Postgres(
+            PgEndpointIdentity::from_live_tx(
+                7714999725800525868,
+                "wrong_target_db".into(),
+                "target_schema".into(),
+                "mysql".into(),
+            )
+            .unwrap(),
+        );
         assert!(matches!(
             PgTargetCleanupReceipt::from_committed_target_tx(&proof, same_node_diff_db, 9, 2),
             Err(SyncError::LeaseLost(_))
         ));
 
-        let wrong_target_ep = PgEndpointIdentity::from_live_tx(
-            7714999725800525868,
-            "bifrost_target".into(),
-            "target_schema".into(),
-            "wrong_target".into(),
-        )
-        .unwrap();
+        let wrong_target_ep = CleanupTargetEndpoint::Postgres(
+            PgEndpointIdentity::from_live_tx(
+                7714999725800525868,
+                "bifrost_target".into(),
+                "target_schema".into(),
+                "wrong_target".into(),
+            )
+            .unwrap(),
+        );
         assert!(matches!(
             PgTargetCleanupReceipt::from_committed_target_tx(&proof, wrong_target_ep, 9, 2),
             Err(SyncError::LeaseLost(_))
@@ -1042,6 +1279,55 @@ mod tests {
         assert_eq!(receipt.source_fence_seq(), 4);
         assert_eq!(receipt.target_fence_seq(), 9);
         assert_eq!(receipt.deleted_applied_rows(), 2);
+
+        // Cross-engine PG -> MySQL receipt path (for C-track MySQL sync_applied_events cleanup)
+        let mysql_target = MySqlEndpointIdentity::from_live_tx(
+            1,
+            "127.0.0.1".into(),
+            3306,
+            "bifrost_mysql_dst".into(),
+            "bifrost_mysql_dst".into(),
+            "mysql".into(),
+        )
+        .unwrap();
+        let mysql_proof = PgSourceAckProof::issue_from_acker_tx(
+            acked,
+            src_ep.clone(),
+            CleanupTargetEndpoint::MySql(mysql_target.clone()),
+            "holder".into(),
+            4,
+            Some(5),
+        )
+        .unwrap();
+        let wrong_mysql_db = MySqlEndpointIdentity::from_live_tx(
+            1,
+            "127.0.0.1".into(),
+            3306,
+            "other_mysql_db".into(),
+            "other_mysql_db".into(),
+            "mysql".into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            PgTargetCleanupReceipt::from_committed_mysql_target_tx(
+                &mysql_proof,
+                wrong_mysql_db,
+                7,
+                2
+            ),
+            Err(SyncError::LeaseLost(_))
+        ));
+        let mysql_receipt = PgTargetCleanupReceipt::from_committed_mysql_target_tx(
+            &mysql_proof,
+            mysql_target.clone(),
+            7,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            mysql_receipt.target_endpoint(),
+            &CleanupTargetEndpoint::MySql(mysql_target)
+        );
         assert!(pg_pipeline_advisory_lock_key("p1", "pg") > 0);
     }
 }

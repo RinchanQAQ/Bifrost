@@ -15,8 +15,8 @@ use crate::core::models::ApplyContext;
 use crate::core::traits::DbConnector;
 
 pub use self::cleanup::{
-    PgCoordinatedCleanup, PgEndpointIdentity, PgPurgeCandidates, PgSourceAckProof,
-    PgTargetCleanupReceipt, pg_pipeline_advisory_lock_key,
+    CleanupTargetEndpoint, MySqlEndpointIdentity, PgCoordinatedCleanup, PgEndpointIdentity,
+    PgPurgeCandidates, PgSourceAckProof, PgTargetCleanupReceipt, pg_pipeline_advisory_lock_key,
 };
 pub use self::metadata::{PgMetadataInspector, VerifiedSourceTableSchema};
 pub use self::pool::{PgDedicatedConnection, PgPoolManager, PgServerInfo};
