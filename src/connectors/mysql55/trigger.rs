@@ -208,6 +208,36 @@ pub struct BidirectionalCapture {
     pub pools: super::CapturePools,
 }
 
+/// Bidirectional capture that was installed or verified on the server through the capture's own
+/// write connector. Only [`TriggerManager::install_capture`] and
+/// [`TriggerManager::verify_capture`] construct it; bidirectional readers are built from it, so
+/// a reader is bound to the actual write pool and budget the live triggers were installed with.
+#[derive(Debug, Clone)]
+pub struct InstalledCapture {
+    capture: BidirectionalCapture,
+    table: TableSchema,
+    scope: EventScope,
+    trigger_names: Vec<String>,
+}
+
+impl InstalledCapture {
+    pub fn capture(&self) -> &BidirectionalCapture {
+        &self.capture
+    }
+
+    pub fn table(&self) -> &TableSchema {
+        &self.table
+    }
+
+    pub fn scope(&self) -> &EventScope {
+        &self.scope
+    }
+
+    pub fn trigger_names(&self) -> &[String] {
+        &self.trigger_names
+    }
+}
+
 impl BidirectionalCapture {
     fn validate(&self, table: &TableSchema, scope: &EventScope) -> SyncResult<()> {
         if &self.layout.table != table
@@ -730,17 +760,19 @@ impl TriggerManager {
     /// restores the previous Trigger protocol and leaves the additive columns in place.
     pub async fn switch_capture_mode(
         &self,
-        conn: &mut Conn,
         table: &TableSchema,
         scope: &EventScope,
         mode: CaptureMode,
     ) -> TriggerResult<Vec<String>> {
-        if self.capture.is_none() {
+        let Some(capture) = self.capture.as_ref() else {
             return Err(SyncError::ConfigurationError(
                 "capture migration requires a bidirectional mapping".into(),
             )
             .into());
-        }
+        };
+        // Bidirectional capture DDL runs only through the capture's own write connector.
+        let mut install_conn = capture.pools.writer().installation_conn().await?;
+        let conn = &mut install_conn;
         let legacy = Self::new(&self.outbox_schema)?;
         let (desired, previous) = match mode {
             CaptureMode::Bidirectional => (self, &legacy),
@@ -776,7 +808,7 @@ impl TriggerManager {
         }
         if !replace && complete {
             return desired
-                .install(conn, table, scope)
+                .install_on(conn, table, scope, None)
                 .await
                 .map_err(|error| error.cause);
         }
@@ -806,7 +838,7 @@ impl TriggerManager {
                     .await?;
             }
             desired
-                .install(conn, table, scope)
+                .install_on(conn, table, scope, None)
                 .await
                 .map_err(|error| error.cause)
         }
@@ -836,19 +868,17 @@ impl TriggerManager {
     /// Interruptions at any intermediate stage converge cleanly when re-run with the same plan.
     pub async fn upgrade_one_way_to_bidirectional(
         &self,
-        conn: &mut Conn,
         table: &TableSchema,
         plan: &CaptureUpgradePlan,
         configured: &ConfiguredCaptureTables,
     ) -> TriggerResult<Vec<String>> {
-        self.upgrade_one_way_to_bidirectional_with_fault(conn, table, plan, configured, None)
+        self.upgrade_one_way_to_bidirectional_with_fault(table, plan, configured, None)
             .await
     }
 
     #[doc(hidden)]
     pub async fn upgrade_one_way_to_bidirectional_with_fault(
         &self,
-        conn: &mut Conn,
         table: &TableSchema,
         plan: &CaptureUpgradePlan,
         configured: &ConfiguredCaptureTables,
@@ -860,7 +890,6 @@ impl TriggerManager {
             )
         })?;
         self.upgrade_pipeline_one_way_to_bidirectional_with_fault(
-            conn,
             &[(table, capture)],
             plan,
             configured,
@@ -875,13 +904,12 @@ impl TriggerManager {
     /// atomically once across the pipeline so any mid-upgrade interruption resumes cleanly.
     pub async fn upgrade_pipeline_one_way_to_bidirectional(
         &self,
-        conn: &mut Conn,
         tables: &[(&TableSchema, &BidirectionalCapture)],
         plan: &CaptureUpgradePlan,
         configured: &ConfiguredCaptureTables,
     ) -> TriggerResult<Vec<String>> {
         self.upgrade_pipeline_one_way_to_bidirectional_with_fault(
-            conn, tables, plan, configured, None, None,
+            tables, plan, configured, None, None,
         )
         .await
     }
@@ -889,7 +917,6 @@ impl TriggerManager {
     #[doc(hidden)]
     pub async fn upgrade_pipeline_one_way_to_bidirectional_with_fault(
         &self,
-        conn: &mut Conn,
         tables: &[(&TableSchema, &BidirectionalCapture)],
         plan: &CaptureUpgradePlan,
         configured: &ConfiguredCaptureTables,
@@ -902,6 +929,20 @@ impl TriggerManager {
             )
             .into());
         }
+        // The upgrade installs bidirectional capture, so it runs only through the captures'
+        // shared write connector, never an external connection.
+        let writer = tables[0].1.pools.writer().clone();
+        if tables
+            .iter()
+            .any(|(_, capture)| !capture.pools.same_writer(&writer))
+        {
+            return Err(SyncError::ConfigurationError(
+                "every capture in one pipeline upgrade must share the same write connector".into(),
+            )
+            .into());
+        }
+        let mut install_conn = writer.installation_conn().await?;
+        let conn = &mut install_conn;
         plan.validate()?;
         configured.require_plan(plan)?;
         let mut seen_tables = HashSet::new();
@@ -1687,7 +1728,11 @@ impl TriggerManager {
                 continue;
             }
             if !scan_schemas.contains(&trigger.schema_name)
-                && !writes_outbox(&trigger.definition, &self.outbox_schema)
+                && !writes_outbox(
+                    &trigger.schema_name,
+                    &trigger.definition,
+                    &self.outbox_schema,
+                )
             {
                 continue;
             }
@@ -2120,7 +2165,7 @@ impl TriggerManager {
         self.uninstall(conn, &table.schema_name, &table.table_name, scope)
             .await?;
         previous
-            .install(conn, table, scope)
+            .install_on(conn, table, scope, None)
             .await
             .map_err(|error| error.cause)?;
         Ok(())
@@ -2157,6 +2202,8 @@ impl TriggerManager {
             .map_err(|e| database("inspect table triggers", e))
     }
 
+    /// Installs one-way capture through `conn`. A bidirectional manager refuses an external
+    /// connection; use [`Self::install_capture`].
     pub async fn install(
         &self,
         conn: &mut Conn,
@@ -2168,6 +2215,94 @@ impl TriggerManager {
 
     #[doc(hidden)]
     pub async fn install_with_fault(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+        fault: Option<TriggerLifecycleFault>,
+    ) -> Result<Vec<String>, TriggerInstallError> {
+        if self.capture.is_some() {
+            return Err(TriggerInstallError {
+                installed: Vec::new(),
+                cause: SyncError::ConfigurationError(
+                    "bidirectional capture installs only through its CapturePools write connector (install_capture); an external connection is refused".into(),
+                )
+                .into(),
+            });
+        }
+        self.install_on(conn, table, scope, fault).await
+    }
+
+    /// Installs bidirectional capture through the capture's own write connector and returns the
+    /// handle a reader must be built from.
+    pub async fn install_capture(
+        &self,
+        table: &TableSchema,
+        scope: &EventScope,
+    ) -> Result<InstalledCapture, TriggerInstallError> {
+        self.install_capture_with_fault(table, scope, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn install_capture_with_fault(
+        &self,
+        table: &TableSchema,
+        scope: &EventScope,
+        fault: Option<TriggerLifecycleFault>,
+    ) -> Result<InstalledCapture, TriggerInstallError> {
+        let failed = |cause: TriggerError| TriggerInstallError {
+            installed: Vec::new(),
+            cause,
+        };
+        let capture = self.capture.as_ref().ok_or_else(|| {
+            failed(
+                SyncError::ConfigurationError(
+                    "install_capture requires a bidirectional capture".into(),
+                )
+                .into(),
+            )
+        })?;
+        let mut conn = capture
+            .pools
+            .writer()
+            .installation_conn()
+            .await
+            .map_err(|error| failed(error.into()))?;
+        let names = self.install_on(&mut conn, table, scope, fault).await?;
+        Ok(InstalledCapture {
+            capture: capture.clone(),
+            table: table.clone(),
+            scope: scope.clone(),
+            trigger_names: names,
+        })
+    }
+
+    /// Verifies already-installed bidirectional capture through the capture's own write
+    /// connector (for example after a restart or an upgrade) and returns the reader handle.
+    pub async fn verify_capture(
+        &self,
+        table: &TableSchema,
+        scope: &EventScope,
+    ) -> TriggerResult<InstalledCapture> {
+        let capture = self.capture.as_ref().ok_or_else(|| {
+            SyncError::ConfigurationError("verify_capture requires a bidirectional capture".into())
+        })?;
+        let mut conn = capture.pools.writer().installation_conn().await?;
+        self.verify(&mut conn, table, scope).await?;
+        let trigger_names = self
+            .generate(table, scope)?
+            .iter()
+            .map(|trigger| trigger.name.clone())
+            .collect();
+        Ok(InstalledCapture {
+            capture: capture.clone(),
+            table: table.clone(),
+            scope: scope.clone(),
+            trigger_names,
+        })
+    }
+
+    async fn install_on(
         &self,
         conn: &mut Conn,
         table: &TableSchema,
@@ -3015,14 +3150,13 @@ async fn require_complete_trigger_visibility(conn: &mut Conn) -> TriggerResult<(
 }
 
 fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult<()> {
-    use super::metadata::grants_privilege;
-    // Names no real table, so only global or schema-wide grants can match.
-    const ANY_TABLE: &str = "#bifrost any table#";
-    const NO_SCHEMA: &str = "#bifrost no schema#";
+    let parsed: Vec<ParsedGrant> = grants.iter().filter_map(|g| parse_grant(g)).collect();
+    // Only a grant ON *.* is global. Schema patterns never imply global visibility, and every
+    // schema must be covered by ONE grant line that itself carries TRIGGER.
     let global = |privilege: &str| {
-        grants
+        parsed
             .iter()
-            .any(|grant| grants_privilege(grant, NO_SCHEMA, ANY_TABLE, privilege))
+            .any(|grant| grant.database.is_none() && grant.grants(privilege))
     };
     if global("TRIGGER") {
         return Ok(());
@@ -3041,9 +3175,13 @@ fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult
             )
         })
         .filter(|schema| {
-            !grants
-                .iter()
-                .any(|grant| grants_privilege(grant, schema, ANY_TABLE, "TRIGGER"))
+            !parsed.iter().any(|grant| {
+                grant
+                    .database
+                    .as_deref()
+                    .is_some_and(|pattern| grant_schema_pattern_matches(pattern, schema))
+                    && grant.grants("TRIGGER")
+            })
         })
         .collect();
     if !hidden.is_empty() {
@@ -3054,13 +3192,101 @@ fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult
     Ok(())
 }
 
-/// Whether a trigger body writes `outbox_schema`.`sync_outbox` (identifier quoting ignored).
-fn writes_outbox(definition: &str, outbox_schema: &str) -> bool {
-    let compact: String = definition
-        .chars()
-        .filter(|c| *c != '`' && !c.is_whitespace())
-        .collect();
-    compact.contains(&format!("{outbox_schema}.{OUTBOX_TABLE}"))
+/// One `SHOW GRANTS` line that applies to every table of a scope: `ON *.*` (database `None`)
+/// or `ON \`pattern\`.*`. Table- and column-level grants never prove schema-wide visibility.
+struct ParsedGrant {
+    privileges: Vec<String>,
+    database: Option<String>,
+}
+
+impl ParsedGrant {
+    fn grants(&self, privilege: &str) -> bool {
+        self.privileges
+            .iter()
+            .any(|name| name == privilege || name == "ALL PRIVILEGES" || name == "ALL")
+    }
+}
+
+fn parse_grant(line: &str) -> Option<ParsedGrant> {
+    use super::metadata::{grant_identifier, split_grant_unquoted};
+    let grant = line.strip_prefix("GRANT ")?;
+    let (privileges, target) = split_grant_unquoted(grant, " ON ")?;
+    let (scope, _) = split_grant_unquoted(target, " TO ")?;
+    let (database, object) = split_grant_unquoted(scope, ".")?;
+    if object != "*" {
+        return None;
+    }
+    let database = if database == "*" {
+        None
+    } else {
+        Some(grant_identifier(database)?)
+    };
+    Some(ParsedGrant {
+        privileges: privileges
+            .split(", ")
+            .map(|name| name.trim().to_owned())
+            .collect(),
+        database,
+    })
+}
+
+/// MySQL database-name grant patterns: `_` matches one character, `%` any run, and a backslash
+/// makes the next character literal (so `db\_%` requires a real underscore).
+fn grant_schema_pattern_matches(pattern: &str, schema: &str) -> bool {
+    enum Part {
+        Literal(char),
+        One,
+        Any,
+    }
+    let mut parts = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        parts.push(match c {
+            '\\' => Part::Literal(chars.next().unwrap_or('\\')),
+            '_' => Part::One,
+            '%' => Part::Any,
+            other => Part::Literal(other),
+        });
+    }
+    let value: Vec<char> = schema.chars().collect();
+    // matches[j]: the parts consumed so far match value[..j].
+    let mut matches = vec![false; value.len() + 1];
+    matches[0] = true;
+    for part in &parts {
+        let mut next = vec![false; value.len() + 1];
+        match part {
+            Part::Any => {
+                let mut reachable = false;
+                for j in 0..=value.len() {
+                    reachable |= matches[j];
+                    next[j] = reachable;
+                }
+            }
+            Part::One => {
+                next[1..].copy_from_slice(&matches[..value.len()]);
+            }
+            Part::Literal(expected) => {
+                for j in 0..value.len() {
+                    next[j + 1] = matches[j] && value[j] == *expected;
+                }
+            }
+        }
+        matches = next;
+    }
+    matches[value.len()]
+}
+
+/// Whether a trigger body writes `outbox_schema`.`sync_outbox`. Uses the comment- and
+/// quote-aware SQL lexer, so comments between the parts of a qualified name cannot hide it;
+/// unqualified names resolve to the trigger's own schema.
+fn writes_outbox(trigger_schema: &str, definition: &str, outbox_schema: &str) -> bool {
+    detect_trigger_side_effect_targets(trigger_schema, definition)
+        .iter()
+        .any(|target| {
+            matches!(target, TriggerSideEffectTarget::Table { schema, table }
+                if schema.eq_ignore_ascii_case(outbox_schema)
+                    && table.eq_ignore_ascii_case(OUTBOX_TABLE))
+        })
 }
 
 /// Identity recorded in a registry fingerprint (see [`fingerprint_bytes_with_tag`]).
@@ -4298,20 +4524,116 @@ mod tests {
     }
 
     #[test]
-    fn outbox_writes_are_detected_regardless_of_quoting() {
+    fn grant_patterns_follow_wildcards_and_escapes_without_implying_global() {
+        let schemas = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let grants = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let show = "GRANT SHOW DATABASES ON *.* TO 'i'@'%'";
+        // A wildcard schema grant is never global, even when it matches everything.
+        assert!(
+            check_trigger_visibility(
+                &grants(&["GRANT ALL PRIVILEGES ON `%`.* TO 'i'@'%'"]),
+                &schemas(&["app"])
+            )
+            .is_err()
+        );
+        // With SHOW DATABASES, `%` covers each listed schema individually.
+        check_trigger_visibility(
+            &grants(&[show, "GRANT TRIGGER ON `%`.* TO 'i'@'%'"]),
+            &schemas(&["app", "other"]),
+        )
+        .unwrap();
+        // `ap_` matches exactly one character.
+        check_trigger_visibility(
+            &grants(&[show, "GRANT TRIGGER ON `ap_`.* TO 'i'@'%'"]),
+            &schemas(&["app", "apx"]),
+        )
+        .unwrap();
+        assert!(
+            check_trigger_visibility(
+                &grants(&[show, "GRANT TRIGGER ON `ap_`.* TO 'i'@'%'"]),
+                &schemas(&["apps"])
+            )
+            .is_err()
+        );
+        // An escaped underscore is a literal underscore.
+        check_trigger_visibility(
+            &grants(&[show, r"GRANT TRIGGER ON `db\_%`.* TO 'i'@'%'"]),
+            &schemas(&["db_main"]),
+        )
+        .unwrap();
+        assert!(
+            check_trigger_visibility(
+                &grants(&[show, r"GRANT TRIGGER ON `db\_%`.* TO 'i'@'%'"]),
+                &schemas(&["dbXmain"])
+            )
+            .is_err()
+        );
+        // Overlapping grants are not merged: the schema needs ONE grant line carrying TRIGGER.
+        assert!(
+            check_trigger_visibility(
+                &grants(&[
+                    show,
+                    "GRANT TRIGGER ON `a%`.* TO 'i'@'%'",
+                    "GRANT SELECT ON `%b`.* TO 'i'@'%'",
+                ]),
+                &schemas(&["ab", "cb"])
+            )
+            .is_err()
+        );
+        check_trigger_visibility(
+            &grants(&[
+                show,
+                "GRANT TRIGGER ON `a%`.* TO 'i'@'%'",
+                "GRANT SELECT ON `%b`.* TO 'i'@'%'",
+            ]),
+            &schemas(&["ab"]),
+        )
+        .unwrap();
+        assert!(grant_schema_pattern_matches("%", ""));
+        assert!(grant_schema_pattern_matches(r"a\%b", "a%b"));
+        assert!(!grant_schema_pattern_matches(r"a\%b", "axyb"));
+    }
+
+    #[test]
+    fn outbox_writes_are_found_by_the_sql_lexer() {
         assert!(writes_outbox(
+            "x",
             "BEGIN INSERT INTO `app`.`sync_outbox` (a) VALUES (1); END",
             "app"
         ));
+        // Comments between the parts of the qualified name cannot hide the target.
         assert!(writes_outbox(
-            "INSERT INTO app . sync_outbox VALUES (1)",
+            "x",
+            "INSERT INTO `app` /* hidden */ . -- note\n `sync_outbox` VALUES (1)",
+            "app"
+        ));
+        assert!(writes_outbox(
+            "x",
+            "INSERT INTO app#c\n.sync_outbox VALUES (1)",
+            "app"
+        ));
+        // Unqualified names resolve to the trigger's own schema.
+        assert!(writes_outbox(
+            "app",
+            "INSERT INTO sync_outbox VALUES (1)",
             "app"
         ));
         assert!(!writes_outbox(
+            "x",
+            "INSERT INTO sync_outbox VALUES (1)",
+            "app"
+        ));
+        assert!(!writes_outbox(
+            "x",
             "INSERT INTO `other`.`sync_outbox` VALUES (1)",
             "app"
         ));
-        assert!(!writes_outbox("INSERT INTO sync_outbox VALUES (1)", "app"));
+        // A quoted string mentioning the name is not a write.
+        assert!(!writes_outbox(
+            "x",
+            "INSERT INTO `other`.`log` VALUES ('app.sync_outbox')",
+            "app"
+        ));
     }
 
     #[test]
@@ -4527,13 +4849,13 @@ mod tests {
             layout: layout_a,
             peer_node_id: "pg".into(),
             apply_username: "writer".into(),
-            pools: super::super::CapturePools::for_test(0, 0),
+            pools: super::super::CapturePools::for_test(),
         };
         let cap_b = BidirectionalCapture {
             layout: layout_b,
             peer_node_id: "pg".into(),
             apply_username: "writer".into(),
-            pools: super::super::CapturePools::for_test(0, 0),
+            pools: super::super::CapturePools::for_test(),
         };
         let plan_isolate = CaptureUpgradePlan {
             old_scope: EventScope {

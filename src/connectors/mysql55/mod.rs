@@ -51,43 +51,60 @@ pub struct MySql55Connector {
     instance_id: u64,
 }
 
-/// The read and write connection pools a bidirectional capture and its reader run on. Only
-/// constructible from live connectors, so it always names real pools; capture installation and
-/// readers require their packet budget to have been measured on exactly these pools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The actual read and write connectors a bidirectional capture and its reader run on. It holds
+/// the connectors themselves: capture DDL is executed only through the write connector, and
+/// readers must be the read connector. The packet budget must have been measured on exactly
+/// these two connectors.
+#[derive(Debug, Clone)]
 pub struct CapturePools {
-    read_pool: u64,
-    write_pool: u64,
+    reader: MySql55Connector,
+    writer: MySql55Connector,
 }
 
 impl CapturePools {
     pub fn new(reader: &MySql55Connector, writer: &MySql55Connector) -> Self {
         Self {
-            read_pool: reader.instance_id(),
-            write_pool: writer.instance_id(),
+            reader: reader.clone(),
+            writer: writer.clone(),
         }
     }
 
+    /// Unconnected connector pair for pure unit tests.
     #[cfg(test)]
-    pub(crate) fn for_test(read_pool: u64, write_pool: u64) -> Self {
-        Self {
-            read_pool,
-            write_pool,
-        }
+    pub(crate) fn for_test() -> Self {
+        let config: NodeConfig = toml::from_str(
+            "driver = \"mysql55\"
+host = \"127.0.0.1\"
+port = 3306
+database = \"app\"
+username = \"u\"
+password = \"p\"",
+        )
+        .expect("unit-test node config");
+        let connector = MySql55Connector::new(config).expect("unit-test connector");
+        Self::new(&connector, &connector)
     }
 
-    pub(crate) fn read_pool(&self) -> u64 {
-        self.read_pool
+    pub(crate) fn reader(&self) -> &MySql55Connector {
+        &self.reader
     }
 
-    /// Both pool identities recorded in the budget must equal these pools.
+    pub(crate) fn writer(&self) -> &MySql55Connector {
+        &self.writer
+    }
+
+    pub(crate) fn same_writer(&self, writer: &MySql55Connector) -> bool {
+        self.writer.instance_id() == writer.instance_id()
+    }
+
+    /// Both pool identities recorded in the budget must equal these connectors.
     pub(crate) fn require_budget(
         &self,
         budget: &crate::core::metadata::VerifiedMysqlPacketBudget,
     ) -> SyncResult<()> {
         let binding = budget.binding();
-        binding.require_read_pool(self.read_pool)?;
-        binding.require_write_pool(self.write_pool)
+        binding.require_read_pool(self.reader.instance_id())?;
+        binding.require_write_pool(self.writer.instance_id())
     }
 }
 
@@ -215,6 +232,14 @@ impl MySql55Connector {
             let binding = layout.verified_packet_budget().binding();
             binding.require_read_pool(self.instance_id)?;
             binding.require_pipeline(&context.scope.pipeline_id)?;
+        }
+        if config
+            .installed_captures()
+            .any(|installed| installed.scope().pipeline_id != context.scope.pipeline_id)
+        {
+            return Err(SyncError::ConfigurationError(
+                "installed capture belongs to another pipeline than the source reader".into(),
+            ));
         }
         let mut acker = AckerConfig::new(context)?
             .with_schema(&config.schema_name)

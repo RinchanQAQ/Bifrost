@@ -34,7 +34,7 @@ use bifrost::connectors::mysql55::{
     reader::{MySql55Reader, MySql55ReaderConfig},
     trigger::{
         BidirectionalCapture, CaptureMode, CaptureUpgradePlan, ConfiguredCaptureTables,
-        LegacyOutboxPolicy, TriggerError, TriggerGenerator, TriggerLifecycleFault, TriggerManager,
+        InstalledCapture, LegacyOutboxPolicy, TriggerError, TriggerLifecycleFault, TriggerManager,
     },
 };
 use bifrost::core::conflict::{
@@ -224,7 +224,6 @@ async fn exercise_bidirectional_fixture(
         sync.pipeline.acknowledge_shared_pk_collision_risk = true;
         let verified_budget = inspector.check_bidirectional_preflight(&sync, &table, &peer_key, budget).await?;
         let layout = MySql55RowLayout::new(&table, &["id", "label", "note", "body"], fingerprint, payload, verified_budget)?;
-        verify_packet_budget_binding(&connector, other_pool_config, schema, &table, &layout).await?;
         ensure!(matches!(inspector.check_bidirectional_preflight(&sync, &table, &peer_key, MysqlPayloadBudget { target_write_packet_bytes: u64::MAX, ..budget }).await, Err(SyncError::PayloadLimitExceeded(_))));
 
         let scope = EventScope { pipeline_id: schema.into(), source_node_id: "mysql".into(), source_generation: GENERATION };
@@ -242,22 +241,30 @@ async fn exercise_bidirectional_fixture(
             )
             .await?;
         ensure!(inspector.inspect_table(schema, CAPTURE_VERSIONS_TABLE).await?.storage_engine.as_deref() == Some("InnoDB"));
-        ensure!(installed.len() == 3 && manager.install(&mut install, &table, &scope).await? == installed);
+        // M6: a bidirectional manager refuses an external connection; capture DDL runs only
+        // through the capture's own write connector and yields the reader handle.
+        ensure!(matches!(
+            manager.install(&mut install, &table, &scope).await,
+            Err(error) if matches!(error.cause, TriggerError::Sync(SyncError::ConfigurationError(_)))
+        ));
+        let items_installed = manager.install_capture(&table, &scope).await?;
+        ensure!(installed.len() == 3 && items_installed.trigger_names() == installed.as_slice());
         let incompatible = TriggerManager::new(schema)?.with_bidirectional_capture(BidirectionalCapture { peer_node_id: "other".into(), ..capture.clone() });
         ensure!(matches!(incompatible.verify(&mut install, &table, &scope).await, Err(TriggerError::Conflict(_))));
         install.query_drop("CREATE TABLE nested_items (id BIGINT PRIMARY KEY) ENGINE=InnoDB").await?;
         let nested_table = inspector.preflight_table(schema, "nested_items").await?;
         let nested_payload = PayloadConfig { max_inline_row_bytes: 64 * 1024 * 1024, ..PayloadConfig::default() };
         let nested_layout = MySql55RowLayout::new(&nested_table, &["id"], fingerprint, nested_payload, verified_budget)?;
-        TriggerManager::new(schema)?.with_bidirectional_capture(BidirectionalCapture { layout: nested_layout.clone(), ..capture })
-            .install(&mut install, &nested_table, &scope).await?;
+        let nested_installed = TriggerManager::new(schema)?.with_bidirectional_capture(BidirectionalCapture { layout: nested_layout.clone(), ..capture.clone() })
+            .install_capture(&nested_table, &scope).await?;
+        verify_packet_budget_binding(&connector, other_pool_config, schema, &table, &items_installed, (&sync, &peer_key, budget, fingerprint)).await?;
         install.query_drop("CREATE TRIGGER fixture_nested BEFORE UPDATE ON items FOR EACH ROW BEGIN IF NEW.note = 'nested' THEN INSERT INTO nested_items VALUES (NEW.id); END IF; END").await?;
 
         let absent_key = AuditKey::for_pipeline(&[0x42_u8; 32], schema)?;
         let context = BidirectionalApplyContext::new(ApplyContext { scope: scope.clone(), lease_epoch: LeaseEpoch(1) }, "pg".into())?
             .with_target_authority(4, absent_key)?;
         let lease = connector.acquire_lease(schema).await?;
-        let source = connector.source_reader(MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout).with_row_layout(nested_layout).with_capture_pools(CapturePools::new(&connector, &connector)), context.apply_context().clone(), lease, 1).await?;
+        let source = connector.source_reader(MySql55ReaderConfig::new(schema, GENERATION).with_installed_capture(&items_installed).with_installed_capture(&nested_installed), context.apply_context().clone(), lease, 1).await?;
         let mut business = connector.get_conn().await?;
         let target_table_schema = inspector.preflight_table(schema, "peer_items").await?;
         let writer_options = OptsBuilder::default().ip_or_hostname(&local.mysql_host).tcp_port(local.mysql_port)
@@ -289,21 +296,27 @@ async fn exercise_bidirectional_fixture(
     )
 }
 
-/// M6: a preflight budget is bound to the pool and pipeline it was measured on. Readers derive
-/// their budget only from preflight-produced layouts and reject any other binding.
+/// M6: budgets are bound to the pipeline and to the actual read/write connectors. Capture DDL runs
+/// only through the capture's write connector, and readers are built only from installed captures
+/// whose read connector is the reader itself.
 async fn verify_packet_budget_binding(
     connector: &MySql55Connector,
     other_pool_config: NodeConfig,
     schema: &str,
     table: &TableSchema,
-    layout: &MySql55RowLayout,
+    installed: &InstalledCapture,
+    swap: (
+        &SyncConfig,
+        &PrimaryKeyGeneration,
+        MysqlPayloadBudget,
+        MappingFingerprint,
+    ),
 ) -> Result<()> {
-    let own_pools = CapturePools::new(connector, connector);
-    let reader_config = || {
-        MySql55ReaderConfig::new(schema, GENERATION)
-            .with_row_layout(layout.clone())
-            .with_capture_pools(own_pools)
-    };
+    let (sync, peer_key, budget, fingerprint) = swap;
+    let layout = installed.capture().layout.clone();
+    let scope = installed.scope().clone();
+    let reader_config =
+        || MySql55ReaderConfig::new(schema, GENERATION).with_installed_capture(installed);
     let context_for = |pipeline_id: &str| ApplyContext {
         scope: EventScope {
             pipeline_id: pipeline_id.into(),
@@ -313,7 +326,7 @@ async fn verify_packet_budget_binding(
         lease_epoch: LeaseEpoch(1),
     };
     // Same server, same credentials, but another connection pool: rejected.
-    let other = MySql55Connector::new(other_pool_config.clone())?;
+    let other = MySql55Connector::new(other_pool_config)?;
     other.connect().await?;
     let foreign_pool_pipeline = format!("{schema}_foreign_pool");
     let lease = other.acquire_lease(&foreign_pool_pipeline).await?;
@@ -325,7 +338,6 @@ async fn verify_packet_budget_binding(
             1,
         )
         .await;
-    other.close().await?;
     ensure!(
         matches!(&foreign_pool, Err(SyncError::ConfigurationError(message)) if message.contains("another read connection pool")),
         "a budget measured on another pool must be rejected, got {:?}",
@@ -342,9 +354,6 @@ async fn verify_packet_budget_binding(
         "a budget verified for another pipeline must be rejected, got {:?}",
         wrong_pipeline.err()
     );
-    // A plain reader on another pool is rejected at construction; on the right pool it still
-    // refuses to poll another pipeline with this budget.
-    let other = MySql55Connector::new(other_pool_config)?;
     ensure!(matches!(
         other.reader(reader_config()),
         Err(SyncError::ConfigurationError(_))
@@ -357,42 +366,7 @@ async fn verify_packet_budget_binding(
         matches!(&polled, Err(SyncError::ConfigurationError(message)) if message.contains("another pipeline")),
         "polling another pipeline with this budget must be rejected, got {polled:?}"
     );
-
-    // Same pipeline, other pools: capture generation and readers compare BOTH the read and the
-    // write pool identity recorded in the budget with the pools they actually run on.
-    let scope = context_for(schema).scope;
-    let capture_with = |pools| BidirectionalCapture {
-        layout: layout.clone(),
-        peer_node_id: "pg".into(),
-        apply_username: "writer".into(),
-        pools,
-    };
-    TriggerGenerator.generate_bidirectional(table, schema, &scope, &capture_with(own_pools))?;
-    for (pools, label) in [
-        (
-            CapturePools::new(&other, &other),
-            "other read and write pools",
-        ),
-        (CapturePools::new(connector, &other), "other write pool"),
-        (CapturePools::new(&other, connector), "other read pool"),
-    ] {
-        let generated =
-            TriggerGenerator.generate_bidirectional(table, schema, &scope, &capture_with(pools));
-        ensure!(
-            matches!(generated, Err(SyncError::ConfigurationError(_))),
-            "capture with {label} must be rejected for the same pipeline, got {:?}",
-            generated.err()
-        );
-        let reader = connector.reader(
-            MySql55ReaderConfig::new(schema, GENERATION)
-                .with_row_layout(layout.clone())
-                .with_capture_pools(pools),
-        );
-        ensure!(
-            matches!(reader, Err(SyncError::ConfigurationError(_))),
-            "reader with {label} must be rejected for the same pipeline"
-        );
-    }
+    // A layout that did not come from an installed capture cannot build a reader.
     ensure!(
         matches!(
             connector.reader(
@@ -400,8 +374,84 @@ async fn verify_packet_budget_binding(
             ),
             Err(SyncError::ConfigurationError(_))
         ),
-        "a bidirectional reader without its capture pools must be rejected"
+        "a bidirectional layout without its installed capture must be rejected"
     );
+
+    // Same pipeline, other pools with the original budget: the capture cannot be installed (or
+    // verified) through those connectors.
+    let capture_with = |layout: MySql55RowLayout, pools| BidirectionalCapture {
+        layout,
+        peer_node_id: "pg".into(),
+        apply_username: installed.capture().apply_username.clone(),
+        pools,
+    };
+    for (pools, label) in [
+        (
+            CapturePools::new(&other, &other),
+            "other read and write connectors",
+        ),
+        (
+            CapturePools::new(connector, &other),
+            "other write connector",
+        ),
+        (CapturePools::new(&other, connector), "other read connector"),
+    ] {
+        let manager = TriggerManager::new(schema)?
+            .with_bidirectional_capture(capture_with(layout.clone(), pools));
+        let installed_elsewhere = manager.install_capture(table, &scope).await;
+        ensure!(
+            matches!(&installed_elsewhere, Err(error) if matches!(error.cause, TriggerError::Sync(SyncError::ConfigurationError(_)))),
+            "capture with {label} must be rejected for the same pipeline, got {:?}",
+            installed_elsewhere.err()
+        );
+        ensure!(
+            manager.verify_capture(table, &scope).await.is_err(),
+            "verifying a capture with {label} must be rejected"
+        );
+    }
+
+    // Replace the budget AND the pools together: a fresh preflight on another connector, installed
+    // through that connector. The handle is genuine, but it belongs to the other read connector,
+    // so this reader still refuses it.
+    let swapped_budget = other
+        .metadata()
+        .check_bidirectional_preflight(sync, table, peer_key, budget)
+        .await?;
+    let swapped_layout = MySql55RowLayout::new(
+        table,
+        &["id", "label", "note", "body"],
+        fingerprint,
+        sync.payload.clone(),
+        swapped_budget,
+    )?;
+    let swapped_installed = TriggerManager::new(schema)?
+        .with_bidirectional_capture(capture_with(
+            swapped_layout,
+            CapturePools::new(&other, &other),
+        ))
+        .install_capture(table, &scope)
+        .await?;
+    let swapped_reader = connector.reader(
+        MySql55ReaderConfig::new(schema, GENERATION).with_installed_capture(&swapped_installed),
+    );
+    ensure!(
+        matches!(&swapped_reader, Err(SyncError::ConfigurationError(message)) if message.contains("read connector")),
+        "a reader must refuse a capture installed for another read connector"
+    );
+    // Splicing the swapped budget's layout into the genuine handle is rejected too.
+    let mut spliced = reader_config();
+    spliced.row_layouts.insert(
+        table.table_name.clone(),
+        swapped_installed.capture().layout.clone(),
+    );
+    ensure!(
+        matches!(
+            connector.reader(spliced),
+            Err(SyncError::ConfigurationError(_))
+        ),
+        "a layout that differs from the installed capture must be rejected"
+    );
+    other.close().await?;
     Ok(())
 }
 
@@ -1495,13 +1545,29 @@ async fn validate_reader_output(
     }
     // Structured writes: the table and key come from the verified event and mapping.
     let same_key = validated_event.old_pk == validated_event.new_pk;
-    for change in &target_changes {
-        let write = match (change.change.op_type, validated_event.op_type) {
-            (OpType::Delete, _) => GuardedWrite::Delete,
-            (_, OpType::Update) if same_key => GuardedWrite::Update { columns: &[] },
-            _ => GuardedWrite::Insert { columns: &[] },
-        };
-        txn.execute(&verified, write).await?;
+    let writes: Vec<GuardedWrite<'_>> = target_changes
+        .iter()
+        .map(
+            |change| match (change.change.op_type, validated_event.op_type) {
+                (OpType::Delete, _) => GuardedWrite::Delete,
+                (_, OpType::Update) if same_key => GuardedWrite::Update { columns: &[] },
+                _ => GuardedWrite::Insert { columns: &[] },
+            },
+        )
+        .collect();
+    if let [first, second] = writes.as_slice() {
+        // B2: both halves of a primary-key move issued concurrently on the same transaction
+        // are serialized under its single state lock and both recorded for the commit check.
+        let (a, b) = tokio::join!(
+            txn.execute(&verified, *first),
+            txn.execute(&verified, *second)
+        );
+        a?;
+        b?;
+    } else {
+        for write in writes {
+            txn.execute(&verified, write).await?;
+        }
     }
     drop(verified);
     let (_conn, committed) = txn.commit().await?;
@@ -1578,7 +1644,7 @@ async fn exercise_capture_migration(
         .context("legacy event")?;
     ensure!(matches!(
         manager
-            .switch_capture_mode(install, table, scope, CaptureMode::Bidirectional)
+            .switch_capture_mode(table, scope, CaptureMode::Bidirectional)
             .await,
         Err(TriggerError::Sync(SyncError::ConflictPending(_)))
     ));
@@ -1592,23 +1658,23 @@ async fn exercise_capture_migration(
         .query_first("SELECT source_generation, high_water_mark FROM sync_outbox_meta WHERE id = 1")
         .await?;
     let upgraded = manager
-        .switch_capture_mode(install, table, scope, CaptureMode::Bidirectional)
+        .switch_capture_mode(table, scope, CaptureMode::Bidirectional)
         .await?;
     ensure!(
         manager
-            .switch_capture_mode(install, table, scope, CaptureMode::Bidirectional)
+            .switch_capture_mode(table, scope, CaptureMode::Bidirectional)
             .await?
             == upgraded
     );
     ensure!(
         manager
-            .switch_capture_mode(install, table, scope, CaptureMode::OneWay)
+            .switch_capture_mode(table, scope, CaptureMode::OneWay)
             .await?
             == original
     );
     ensure!(
         manager
-            .switch_capture_mode(install, table, scope, CaptureMode::OneWay)
+            .switch_capture_mode(table, scope, CaptureMode::OneWay)
             .await?
             == original
     );
@@ -1627,7 +1693,7 @@ async fn exercise_capture_migration(
         .await?;
     ensure!(
         manager
-            .switch_capture_mode(install, table, scope, CaptureMode::Bidirectional)
+            .switch_capture_mode(table, scope, CaptureMode::Bidirectional)
             .await?
             == upgraded
     );
@@ -2531,8 +2597,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             };
 
             let before_err = manager
-                .install_with_fault(
-                    &mut install,
+                .install_capture_with_fault(
                     &table,
                     &scope,
                     Some(TriggerLifecycleFault::BeforeTriggerCreate(OpType::Update)),
@@ -2542,8 +2607,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             ensure!(manager.verify(&mut install, &table, &scope).await.is_err());
 
             let after_err = manager
-                .install_with_fault(
-                    &mut install,
+                .install_capture_with_fault(
                     &table,
                     &scope,
                     Some(TriggerLifecycleFault::AfterTriggerCreateBeforeRegister(
@@ -2563,8 +2627,8 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 "verify must reject unpromoted pending trigger registrations"
             );
 
-            let installed = manager.install(&mut install, &table, &scope).await?;
-            ensure!(installed.len() == 3);
+            let installed = manager.install_capture(&table, &scope).await?;
+            ensure!(installed.trigger_names().len() == 3);
             manager.verify(&mut install, &table, &scope).await?;
             let active_tags: Vec<Option<Vec<u8>>> = install
                 .query(format!(
@@ -2623,7 +2687,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .query_drop("INSERT INTO items (id, label) VALUES (99, 'pending')")
                 .await?;
             let blocked = bi_mgr
-                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
+                .upgrade_one_way_to_bidirectional(&table, &plan, &configured)
                 .await;
             ensure!(matches!(
                 blocked,
@@ -2644,7 +2708,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             ] {
                 let err = bi_mgr
                     .upgrade_one_way_to_bidirectional_with_fault(
-                        &mut install,
                         &table,
                         &plan,
                         &configured,
@@ -2655,12 +2718,12 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             }
 
             let installed = bi_mgr
-                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
+                .upgrade_one_way_to_bidirectional(&table, &plan, &configured)
                 .await?;
             ensure!(installed.len() == 3);
             ensure!(
                 bi_mgr
-                    .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
+                    .upgrade_one_way_to_bidirectional(&table, &plan, &configured)
                     .await?
                     == installed
             );
@@ -2743,7 +2806,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         ] {
             let err = bi_mgr
                 .upgrade_one_way_to_bidirectional_with_fault(
-                    &mut install,
                     &table,
                     &plan,
                     &configured,
@@ -2754,12 +2816,12 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         }
 
         let installed = bi_mgr
-            .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
+            .upgrade_one_way_to_bidirectional(&table, &plan, &configured)
             .await?;
         ensure!(installed.len() == 3);
         ensure!(
             bi_mgr
-                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
+                .upgrade_one_way_to_bidirectional(&table, &plan, &configured)
                 .await?
                 == installed
         );
@@ -2832,8 +2894,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         let source = connector
             .source_reader(
                 MySql55ReaderConfig::new(&db.schema, 2)
-                    .with_row_layout(capture.layout)
-                    .with_capture_pools(capture.pools),
+                    .with_installed_capture(&bi_mgr.verify_capture(&table, &new_scope).await?),
                 context.apply_context().clone(),
                 lease,
                 1,
@@ -2899,7 +2960,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 layout: layout_b,
                 peer_node_id: "pg".into(),
                 apply_username: writer.clone(),
-                pools: capture_a.pools,
+                pools: capture_a.pools.clone(),
             };
 
             let legacy_mgr = TriggerManager::new(&db.schema)?;
@@ -2943,7 +3004,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             )?;
             let config_omitted = bi_mgr
                 .upgrade_pipeline_one_way_to_bidirectional(
-                    &mut install,
                     &targets,
                     &plan,
                     &configured_extra,
@@ -2967,13 +3027,22 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                         db.quoted
                     ))
                     .await?;
-                let low_opts = OptsBuilder::default()
-                    .ip_or_hostname(&db.local.mysql_host)
-                    .tcp_port(db.local.mysql_port)
-                    .prefer_socket(false)
-                    .db_name(Some(&db.schema))
-                    .user(Some(&low))
-                    .pass(Some(&password));
+                // The upgrade installs through the captures' write connector, so the
+                // low-privilege account is that connector's (installation) identity.
+                let low_mgr = MySql55Connector::new(NodeConfig {
+                    install_credentials: None,
+                    ..node_config(&db.local, &db.schema, low.clone(), password.clone())
+                })?;
+                let low_pools = CapturePools::new(&low_mgr, &low_mgr);
+                let low_a = BidirectionalCapture {
+                    pools: low_pools.clone(),
+                    ..capture_a.clone()
+                };
+                let low_b = BidirectionalCapture {
+                    pools: low_pools,
+                    ..capture_b.clone()
+                };
+                let low_targets = [(&table_a, &low_a), (&table_b, &low_b)];
                 for (grant, expected) in [
                     // Table-level TRIGGER only: items_b's registered triggers would be hidden.
                     (format!("GRANT TRIGGER ON {}.items TO '{low}'@'%'", db.quoted), "TRIGGER ON *.*"),
@@ -2983,16 +3052,9 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     (format!("GRANT SHOW DATABASES ON *.* TO '{low}'@'%'"), "cannot see triggers in"),
                 ] {
                     db.admin.query_drop(grant).await?;
-                    let mut low_conn = Conn::new(low_opts.clone()).await?;
                     let hidden = bi_mgr
-                        .upgrade_pipeline_one_way_to_bidirectional(
-                            &mut low_conn,
-                            &targets,
-                            &plan,
-                            &configured,
-                        )
+                        .upgrade_pipeline_one_way_to_bidirectional(&low_targets, &plan, &configured)
                         .await;
-                    let _ = low_conn.disconnect().await;
                     ensure!(
                         matches!(&hidden, Err(TriggerError::Sync(SyncError::AuthenticationError(message))) if message.contains(expected)),
                         "an installer with incomplete trigger visibility must fail closed ({expected}), got {hidden:?}"
@@ -3030,7 +3092,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     .await?;
                 let stray = bi_mgr
                     .upgrade_pipeline_one_way_to_bidirectional(
-                        &mut install,
                         &targets,
                         &plan,
                         &configured,
@@ -3059,7 +3120,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             // one-way triggers in DB MUST fail closed BEFORE switching generation or mutating state!
             let fresh_partial_err = bi_mgr
                 .upgrade_pipeline_one_way_to_bidirectional(
-                    &mut install,
                     &[(&table_a, &capture_a)],
                     &plan,
                     &configured,
@@ -3102,7 +3162,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             ] {
                 let err = bi_mgr
                     .upgrade_pipeline_one_way_to_bidirectional_with_fault(
-                        &mut install,
                         &targets,
                         &plan,
                         &configured,
@@ -3119,7 +3178,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             // Partial subset resume or changed policy MUST be rejected and NEVER mark COMPLETED.
             let partial_err = bi_mgr
                 .upgrade_pipeline_one_way_to_bidirectional(
-                    &mut install,
                     &[(&table_a, &capture_a)],
                     &plan,
                     &configured,
@@ -3147,7 +3205,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             };
             let policy_err = bi_mgr
                 .upgrade_pipeline_one_way_to_bidirectional(
-                    &mut install,
                     &targets,
                     &altered_policy_plan,
                     &configured,
@@ -3159,7 +3216,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             );
 
             let installed = bi_mgr
-                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
+                .upgrade_pipeline_one_way_to_bidirectional(&targets, &plan, &configured)
                 .await?;
             ensure!(installed.len() == 6);
             let final_sentinel_phase: Option<String> = install
@@ -3178,7 +3235,6 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             ensure!(verified_table_count == Some(2));
             let partial_after_done = bi_mgr
                 .upgrade_pipeline_one_way_to_bidirectional(
-                    &mut install,
                     &[(&table_a, &capture_a)],
                     &plan,
                     &configured,
@@ -3211,7 +3267,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
             };
             let residual_err = bi_mgr
-                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &gen3_plan, &configured)
+                .upgrade_pipeline_one_way_to_bidirectional(&targets, &gen3_plan, &configured)
                 .await;
             ensure!(
                 residual_err.is_err(),
@@ -3234,7 +3290,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             ensure!(installed.len() == 6);
             ensure!(
                 bi_mgr
-                    .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
+                    .upgrade_pipeline_one_way_to_bidirectional(&targets, &plan, &configured)
                     .await?
                     == installed
             );
@@ -3271,7 +3327,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .query_drop(format!("DROP TRIGGER `{dropped}`"))
                 .await?;
             let missing = bi_mgr
-                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
+                .upgrade_pipeline_one_way_to_bidirectional(&targets, &plan, &configured)
                 .await;
             ensure!(
                 matches!(&missing, Err(TriggerError::Sync(SyncError::SchemaMismatch(message))) if message.contains("not visible")),
@@ -3279,11 +3335,11 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             );
             TriggerManager::new(&db.schema)?
                 .with_bidirectional_capture(capture_b.clone())
-                .install(&mut install, &table_b, &plan.new_scope)
+                .install_capture(&table_b, &plan.new_scope)
                 .await?;
             ensure!(
                 bi_mgr
-                    .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
+                    .upgrade_pipeline_one_way_to_bidirectional(&targets, &plan, &configured)
                     .await?
                     == installed
             );
@@ -3356,7 +3412,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             source_node_id: "mysql".into(),
             source_generation: 1,
         };
-        let install_err = default_mgr.install(&mut install, &table, &scope).await;
+        let install_err = default_mgr.install_capture(&table, &scope).await;
         ensure!(
             matches!(
                 install_err,
@@ -3389,8 +3445,8 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             )
             .await?;
         let registered_mgr = default_mgr.with_allowed_side_effect_table(&db.schema, "unguarded_audit");
-        let installed = registered_mgr.install(&mut install, &table, &scope).await?;
-        ensure!(installed.len() == 3);
+        let installed = registered_mgr.install_capture(&table, &scope).await?;
+        ensure!(installed.trigger_names().len() == 3);
         registered_mgr.verify(&mut install, &table, &scope).await?;
 
         // M3 (stored function + forged tag-only registry check):
@@ -3628,6 +3684,15 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
                 ) ENGINE=InnoDB",
             )
             .await?;
+        install
+            .query_drop(
+                "CREATE TABLE big_docs_over (
+                    id BIGINT NOT NULL PRIMARY KEY,
+                    doc_blob LONGBLOB NOT NULL,
+                    doc_text LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
+                ) ENGINE=InnoDB",
+            )
+            .await?;
         let table = write_conn_mgr
             .metadata()
             .preflight_table(&db.schema, "big_docs")
@@ -3689,12 +3754,18 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             },
             "pg".into(),
         )?;
+        // The reader consumes the capture installed through its own write connector.
+        let big_mgr = TriggerManager::new(&db.schema)?.with_bidirectional_capture(BidirectionalCapture {
+            layout: layout.clone(),
+            peer_node_id: "pg".into(),
+            apply_username: writer.clone(),
+            pools: CapturePools::new(&read_conn_mgr, &write_conn_mgr),
+        });
+        let big_installed = big_mgr.install_capture(&table, &scope).await?;
         let constrained_lease = read_conn_mgr.acquire_lease(&scope.pipeline_id).await?;
         let constrained_source = read_conn_mgr
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 1)
-                    .with_row_layout(layout.clone())
-                    .with_capture_pools(CapturePools::new(&read_conn_mgr, &write_conn_mgr)),
+                MySql55ReaderConfig::new(&db.schema, 1).with_installed_capture(&big_installed),
                 context.apply_context().clone(),
                 constrained_lease,
                 1,
@@ -3704,7 +3775,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             event_id: 999_999,
             source_generation: 1,
             origin_node_id: Some("mysql".into()),
-            table_name: "big_docs".into(),
+            table_name: "big_docs_over".into(),
             op_type: OpType::Insert,
             old_pk: None,
             new_pk: Some(PkPayload::new(vec![PkComponent::I64(1)])),
@@ -3717,8 +3788,12 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         absent_identity.event_id = 999_999;
         // Request chunk = expected_limit - 32 (so chunk + 64 overhead > live max_allowed_packet) to prove
         // pre-query PayloadLimitExceeded without any separate write_max_allowed_packet override.
+        let over_table = write_conn_mgr
+            .metadata()
+            .preflight_table(&db.schema, "big_docs_over")
+            .await?;
         let oversized_layout = MySql55RowLayout::new(
-            &table,
+            &over_table,
             &["id", "doc_blob", "doc_text"],
             MappingFingerprint([0xd7; 32]),
             PayloadConfig {
@@ -3728,12 +3803,24 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             },
             over_budget,
         )?;
+        let over_scope = EventScope {
+            pipeline_id: format!("{}_big_over", db.schema),
+            source_node_id: "mysql".into(),
+            source_generation: 1,
+        };
+        let over_installed = TriggerManager::new(&db.schema)?
+            .with_bidirectional_capture(BidirectionalCapture {
+                layout: oversized_layout,
+                peer_node_id: "pg".into(),
+                apply_username: writer.clone(),
+                pools: CapturePools::new(&read_conn_mgr, &write_conn_mgr),
+            })
+            .install_capture(&over_table, &over_scope)
+            .await?;
         let oversized_lease = read_conn_mgr.acquire_lease(&format!("{}_big_over", db.schema)).await?;
         let oversized_reader = read_conn_mgr
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 1)
-                    .with_row_layout(oversized_layout)
-                    .with_capture_pools(CapturePools::new(&read_conn_mgr, &write_conn_mgr)),
+                MySql55ReaderConfig::new(&db.schema, 1).with_installed_capture(&over_installed),
                 ApplyContext {
                     scope: EventScope {
                         pipeline_id: format!("{}_big_over", db.schema),
@@ -3753,7 +3840,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
                 source_generation: 1,
             },
             key: AffectedKey {
-                table_name: "big_docs".into(),
+                table_name: "big_docs_over".into(),
                 pk: PkPayload::new(vec![PkComponent::I64(1)]),
             },
             mapping_fingerprint: MappingFingerprint([0xd7; 32]),
@@ -3777,6 +3864,10 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         );
         drop(oversized_reader);
         drop(constrained_source);
+        // Part 2 installs its own capture on big_docs; remove Part 1's.
+        big_mgr
+            .uninstall(&mut install, &db.schema, "big_docs", &scope)
+            .await?;
         drop(install);
         read_conn_mgr.close().await?;
         write_conn_mgr.close().await?;
@@ -3919,7 +4010,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             pools: CapturePools::new(&low_connector, &high_connector),
         });
         let mut install_asym = high_connector.installation_conn().await?;
-        asym_mgr.install(&mut install_asym, &asym_table, &asym_scope).await?;
+        asym_mgr.install_capture(&asym_table, &asym_scope).await?;
         let mut high_write = high_connector.get_conn().await?;
         let mid_blob_350k = vec![0xcd_u8; 358_400];
         high_write
@@ -3955,7 +4046,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         low_connector.close().await?;
 
         // Phase B: Prepare bidirectional triggers on `big_docs` and write > 1 MiB BLOB + TEXT.
-        let mut install = high_connector.installation_conn().await?;
+        let install = high_connector.installation_conn().await?;
         let table = high_connector
             .metadata()
             .preflight_table(&db.schema, "big_docs")
@@ -3995,7 +4086,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             pools: CapturePools::new(&high_connector, &high_connector),
         };
         let manager = TriggerManager::new(&db.schema)?.with_bidirectional_capture(capture);
-        manager.install(&mut install, &table, &scope).await?;
+        let big_installed = manager.install_capture(&table, &scope).await?;
         drop(install);
 
         let big_blob: Vec<u8> = (0..1_572_864usize)
@@ -4028,9 +4119,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         let lease = high_connector.acquire_lease(&scope.pipeline_id).await?;
         let source = high_connector
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 1)
-                    .with_row_layout(layout)
-                    .with_capture_pools(CapturePools::new(&high_connector, &high_connector)),
+                MySql55ReaderConfig::new(&db.schema, 1).with_installed_capture(&big_installed),
                 context.apply_context().clone(),
                 lease,
                 1,

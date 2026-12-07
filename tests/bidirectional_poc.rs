@@ -1743,20 +1743,19 @@ async fn poc_bi_2_inner(
     for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(schema)? {
         mysql_root.query_drop(ddl).await?;
     }
-    TriggerManager::new(schema)?
+    // Bidirectional capture is installed through the capture's own write connector, and the
+    // reader is built from the resulting handle.
+    let regular_installed = TriggerManager::new(schema)?
         .with_bidirectional_capture(BidirectionalCapture {
-            layout: regular_layout.clone(),
+            layout: regular_layout,
             peer_node_id: PG_NODE_ID.into(),
             apply_username: app_user.into(),
             pools: CapturePools::new(&connector, &connector),
         })
-        .install(mysql_root, &regular_table, &regular_scope)
+        .install_capture(&regular_table, &regular_scope)
         .await?;
-    let regular_reader = connector.reader(
-        MySql55ReaderConfig::new(schema, 1)
-            .with_row_layout(regular_layout)
-            .with_capture_pools(CapturePools::new(&connector, &connector)),
-    )?;
+    let regular_reader = connector
+        .reader(MySql55ReaderConfig::new(schema, 1).with_installed_capture(&regular_installed))?;
 
     // PostgreSQL 18.7 table + Trigger producing the EXACT SAME RowPayload bytes!
     pg.batch_execute(&format!(

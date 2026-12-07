@@ -511,6 +511,12 @@ impl RequiredWrites {
     }
 }
 
+/// Connection and write ledger of one guarded transaction, guarded together.
+struct TxnState {
+    conn: Option<Conn>,
+    writes: Vec<EventWrites>,
+}
+
 #[derive(Debug, Clone)]
 struct EventWrites {
     verified: GuardedVerifiedEvent,
@@ -612,14 +618,15 @@ fn guarded_dml(
 /// Any database error, uncertain guard state, or drop without commit discards the connection,
 /// which rolls the transaction back on the server.
 pub struct GuardedApplyTxn {
-    conn: Mutex<Option<Conn>>,
+    /// The connection and the write ledger live under ONE lock: every write and its ledger
+    /// update happen atomically, and commit inspects the same state with exclusive ownership.
+    inner: Mutex<TxnState>,
     context: BidirectionalApplyContext,
     proof_key: AuditKey,
     pipeline_schema: String,
     mappings: BTreeMap<String, GuardedTargetMapping>,
     fence: TargetFence,
     identity: GuardedTxnIdentity,
-    writes: std::sync::Mutex<Vec<EventWrites>>,
 }
 
 impl std::fmt::Debug for GuardedApplyTxn {
@@ -643,14 +650,16 @@ impl GuardedApplyTxn {
     ) -> SyncResult<Self> {
         match Self::begin_on(&mut conn, pipeline_schema, context, mappings).await {
             Ok((proof_key, mappings, fence, identity)) => Ok(Self {
-                conn: Mutex::new(Some(conn)),
+                inner: Mutex::new(TxnState {
+                    conn: Some(conn),
+                    writes: Vec::new(),
+                }),
                 context: context.clone(),
                 proof_key,
                 pipeline_schema: pipeline_schema.to_owned(),
                 mappings,
                 fence,
                 identity,
-                writes: std::sync::Mutex::new(Vec::new()),
             }),
             Err(error) => {
                 let _ = conn.disconnect().await;
@@ -747,11 +756,12 @@ impl GuardedApplyTxn {
         let mapping = self.mapping_for(event)?;
         let keys = self.keys_needing_absence(event)?;
         let mut proofs = Vec::with_capacity(keys.len());
-        let mut guard = self.conn.lock().await;
+        let mut guard = self.inner.lock().await;
+        let guard = &mut guard.conn;
         for key in keys {
             let (qualified, predicate, params) =
                 row_key_predicate(&mapping.target.schema_name, &mapping.target, &key)?;
-            let conn = live_conn(&mut guard)?;
+            let conn = live_conn(guard)?;
             let count: Option<u64> = match conn
                 .exec_first(
                     format!("SELECT COUNT(*) FROM {qualified} WHERE {predicate} FOR UPDATE"),
@@ -761,7 +771,7 @@ impl GuardedApplyTxn {
             {
                 Ok(count) => count,
                 Err(error) => {
-                    discard(&mut guard).await;
+                    discard(guard).await;
                     return Err(mysql_error(
                         "lock and check target primary key absence",
                         error,
@@ -949,18 +959,17 @@ impl GuardedApplyTxn {
             },
             peer_image: &peer_image,
         };
-        let mut writes = self
+        // Ledger check, DML, and ledger update all happen under the single state lock.
+        let mut state = self.inner.lock().await;
+        let state = &mut *state;
+        let index = match state
             .writes
-            .lock()
-            .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))?
-            .clone();
-        let index = match writes
             .iter()
             .position(|entry| entry.verified.event == *verified)
         {
             Some(index) => index,
             None => {
-                writes.push(EventWrites {
+                state.writes.push(EventWrites {
                     verified: GuardedVerifiedEvent {
                         event: verified.clone(),
                         target_table: mapping.qualified_target.clone(),
@@ -969,24 +978,23 @@ impl GuardedApplyTxn {
                     deleted_old: false,
                     wrote_new: false,
                 });
-                writes.len() - 1
+                state.writes.len() - 1
             }
         };
-        if (deletes && writes[index].deleted_old) || (!deletes && writes[index].wrote_new) {
+        let entry = &state.writes[index];
+        if (deletes && entry.deleted_old) || (!deletes && entry.wrote_new) {
             return Err(SyncError::UnsupportedOperation(format!(
                 "event {} already has its {} write in this transaction",
                 verified.event_id,
                 if deletes { "old-key" } else { "new-key" }
             )));
         }
-
-        let mut guard = self.conn.lock().await;
-        let conn = live_conn(&mut guard)?;
+        let conn = live_conn(&mut state.conn)?;
         let outcome = guarded_statement_on(conn, &statement, &sql, params, fault).await;
         let counted = match outcome {
             Ok(Ok(counted)) => counted,
             Ok(Err(error)) | Err(error) => {
-                discard(&mut guard).await;
+                discard(&mut state.conn).await;
                 return Err(error);
             }
         };
@@ -995,23 +1003,18 @@ impl GuardedApplyTxn {
             RowExpectation::Matched => counted.matched,
         };
         if observed != Some(1) {
-            discard(&mut guard).await;
+            discard(&mut state.conn).await;
             return Err(SyncError::ConflictPending(format!(
                 "guarded {expectation:?} count for event {} on {} was {observed:?}, expected exactly 1; transaction discarded",
                 verified.event_id, mapping.qualified_target
             )));
         }
-        drop(guard);
+        let entry = &mut state.writes[index];
         if deletes {
-            writes[index].deleted_old = true;
+            entry.deleted_old = true;
         } else {
-            writes[index].wrote_new = true;
+            entry.wrote_new = true;
         }
-        *self
-            .writes
-            .lock()
-            .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))? =
-            writes;
         Ok(())
     }
 
@@ -1027,13 +1030,11 @@ impl GuardedApplyTxn {
         mut self,
         fault: Option<GuardFault>,
     ) -> SyncResult<(Conn, GuardedCommitReceipt)> {
-        let mut conn = self.conn.get_mut().take().ok_or_else(discarded_error)?;
-        let writes = std::mem::take(
-            &mut *self
-                .writes
-                .lock()
-                .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))?,
-        );
+        // Exclusive ownership: no write can be in flight, and the ledger checked here is the
+        // exact state the connection's transaction reflects.
+        let state = self.inner.get_mut();
+        let mut conn = state.conn.take().ok_or_else(discarded_error)?;
+        let writes = std::mem::take(&mut state.writes);
         if let Some(incomplete) = writes.iter().find(|entry| !entry.is_complete()) {
             let event_id = incomplete.verified.event.event_id;
             let _ = conn.disconnect().await;
@@ -1064,7 +1065,12 @@ impl GuardedApplyTxn {
 
     /// Rolls back and returns the connection; a failed rollback discards it.
     pub async fn rollback(mut self) -> SyncResult<Conn> {
-        let mut conn = self.conn.get_mut().take().ok_or_else(discarded_error)?;
+        let mut conn = self
+            .inner
+            .get_mut()
+            .conn
+            .take()
+            .ok_or_else(discarded_error)?;
         if let Err(error) = conn.query_drop("ROLLBACK").await {
             let _ = conn.disconnect().await;
             return Err(mysql_error("roll back guarded target transaction", error));
@@ -1119,8 +1125,9 @@ impl GuardedApplyTxn {
     }
 
     async fn recheck_fence(&self) -> SyncResult<()> {
-        let mut guard = self.conn.lock().await;
-        let conn = live_conn(&mut guard)?;
+        let mut state = self.inner.lock().await;
+        let guard = &mut state.conn;
+        let conn = live_conn(guard)?;
         let checked: SyncResult<()> = async {
             let session: Option<u64> = conn
                 .query_first("SELECT CONNECTION_ID()")
@@ -1143,7 +1150,7 @@ impl GuardedApplyTxn {
         }
         .await;
         if checked.is_err() {
-            discard(&mut guard).await;
+            discard(guard).await;
         }
         checked
     }
@@ -1152,7 +1159,7 @@ impl GuardedApplyTxn {
 impl Drop for GuardedApplyTxn {
     fn drop(&mut self) {
         // An abandoned transaction must not return to a pool with its locks and loop guard.
-        if let Some(conn) = self.conn.get_mut().take()
+        if let Some(conn) = self.inner.get_mut().conn.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             handle.spawn(async move {

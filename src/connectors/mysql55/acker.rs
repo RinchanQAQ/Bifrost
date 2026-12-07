@@ -359,12 +359,47 @@ impl OutboxSession for MySqlConn {
         qualified_outbox_table: &str,
         ids: &[u64],
     ) -> SyncResult<u64> {
+        // Resolve the Outbox exactly as the server does: identifier case rules come from
+        // lower_case_table_names; anything else, or an unresolvable table, fails closed.
+        let session: Option<(u64, Option<String>)> = self
+            .query_first("SELECT @@lower_case_table_names, DATABASE()")
+            .await
+            .map_err(|e| map_mysql_error("read lower_case_table_names", e))?;
+        let Some((lower_case_table_names, current_schema)) = session else {
+            return Err(SyncError::SchemaMismatch(
+                "MySQL did not report lower_case_table_names".into(),
+            ));
+        };
+        let Some(schema) = schema.map(str::to_owned).or(current_schema) else {
+            return Err(SyncError::ConfigurationError(
+                "cannot resolve the Outbox schema to classify ACKed events".into(),
+            ));
+        };
+        let candidates: Vec<(String, String)> = self
+            .exec(
+                "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES                  WHERE LOWER(TABLE_SCHEMA) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)",
+                (&schema, outbox_table),
+            )
+            .await
+            .map_err(|e| map_mysql_error("resolve Outbox table", e))?;
+        let mut resolved = Vec::new();
+        for (stored_schema, stored_table) in candidates {
+            if mysql_identifier_eq(&stored_schema, &schema, lower_case_table_names)?
+                && mysql_identifier_eq(&stored_table, outbox_table, lower_case_table_names)?
+            {
+                resolved.push((stored_schema, stored_table));
+            }
+        }
+        let [(stored_schema, stored_table)] = resolved.as_slice() else {
+            return Err(SyncError::SchemaMismatch(format!(
+                "cannot resolve Outbox `{schema}`.`{outbox_table}` unambiguously under lower_case_table_names={lower_case_table_names} ({} match(es))",
+                resolved.len()
+            )));
+        };
         let has_origin: Option<u64> = self
             .exec_first(
-                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS \
-                 WHERE BINARY TABLE_SCHEMA = BINARY COALESCE(?, DATABASE()) \
-                 AND BINARY TABLE_NAME = BINARY ? AND COLUMN_NAME = 'origin_node_id'",
-                (schema, outbox_table),
+                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS                  WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?                  AND LOWER(COLUMN_NAME) = 'origin_node_id'",
+                (stored_schema, stored_table),
             )
             .await
             .map_err(|e| map_mysql_error("inspect outbox origin column", e))?;
@@ -383,6 +418,23 @@ impl OutboxSession for MySqlConn {
             .await
             .map_err(|e| map_mysql_error("count bidirectional outbox events", e))?;
         Ok(count.unwrap_or(0))
+    }
+}
+
+/// Compares a stored identifier with a configured one under the server's
+/// `lower_case_table_names` rule: 0 is case-sensitive; 1 (stored lowercase) and 2 (stored as
+/// given, compared lowercase) are case-insensitive. Any other value cannot be interpreted.
+pub(crate) fn mysql_identifier_eq(
+    stored: &str,
+    configured: &str,
+    lower_case_table_names: u64,
+) -> SyncResult<bool> {
+    match lower_case_table_names {
+        0 => Ok(stored == configured),
+        1 | 2 => Ok(stored.to_lowercase() == configured.to_lowercase()),
+        other => Err(SyncError::SchemaMismatch(format!(
+            "unsupported lower_case_table_names={other}; cannot compare identifiers"
+        ))),
     }
 }
 
@@ -2045,6 +2097,19 @@ mod tests {
         }
         let truncated_48 = format_sanitized_error(&unicode_err, 48);
         assert!(truncated_48.ends_with(TRUNCATED_SUFFIX));
+    }
+
+    #[test]
+    fn identifier_comparison_follows_lower_case_table_names() {
+        assert!(mysql_identifier_eq("sync_outbox", "sync_outbox", 0).unwrap());
+        assert!(!mysql_identifier_eq("Sync_Outbox", "sync_outbox", 0).unwrap());
+        assert!(mysql_identifier_eq("sync_outbox", "Sync_Outbox", 1).unwrap());
+        assert!(mysql_identifier_eq("Sync_Outbox", "sync_OUTBOX", 2).unwrap());
+        assert!(!mysql_identifier_eq("sync_outbox", "other", 1).unwrap());
+        assert!(matches!(
+            mysql_identifier_eq("sync_outbox", "sync_outbox", 3),
+            Err(SyncError::SchemaMismatch(_))
+        ));
     }
 
     #[tokio::test]

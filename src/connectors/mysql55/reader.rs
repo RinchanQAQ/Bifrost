@@ -80,8 +80,9 @@ pub struct MySql55ReaderConfig {
     /// Strictest packet budget of the registered row layouts. Private: it is derived only from
     /// preflight-produced layouts, never supplied separately.
     verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
-    /// Read/write pools of the capture this reader consumes. Required for bidirectional layouts.
-    capture_pools: Option<super::CapturePools>,
+    /// Installed captures this reader consumes, keyed by source table. Every bidirectional layout
+    /// must come from one of them.
+    installed: HashMap<String, super::trigger::InstalledCapture>,
 }
 
 impl MySql55ReaderConfig {
@@ -97,15 +98,23 @@ impl MySql55ReaderConfig {
             bool_columns: HashMap::new(),
             session_offset: FixedOffset::east_opt(0).expect("UTC offset +00:00 is always valid"),
             verified_packet_budget: None,
-            capture_pools: None,
+            installed: HashMap::new(),
         }
     }
 
-    /// Declares the read and write pools whose preflight produced the row layouts' budgets. The
-    /// read pool must be the reader's own connector pool.
-    pub fn with_capture_pools(mut self, pools: super::CapturePools) -> Self {
-        self.capture_pools = Some(pools);
+    /// Consumes an installed (or verified) capture: its layout, budget, and actual read/write
+    /// connectors come from the same handle the live triggers were installed with.
+    pub fn with_installed_capture(mut self, installed: &super::trigger::InstalledCapture) -> Self {
+        self = self.with_row_layout(installed.capture().layout.clone());
+        self.installed
+            .insert(installed.table().table_name.clone(), installed.clone());
         self
+    }
+
+    pub(crate) fn installed_captures(
+        &self,
+    ) -> impl Iterator<Item = &super::trigger::InstalledCapture> {
+        self.installed.values()
     }
 
     /// Registers a single source [`TableSchema`].
@@ -307,18 +316,35 @@ impl MySql55Reader {
                     "bidirectional MySQL reader must be created by its connector so its packet budget is bound to that pool".into(),
                 ));
             };
-            let Some(pools) = config.capture_pools else {
-                return Err(SyncError::ConfigurationError(
-                    "bidirectional MySQL reader requires the capture's read and write pools".into(),
-                ));
-            };
-            if pools.read_pool() != connector.instance_id() {
-                return Err(SyncError::ConfigurationError(
-                    "bidirectional MySQL reader must read through the capture's read pool".into(),
-                ));
-            }
-            for layout in config.row_layouts.values() {
+            let mut writer: Option<u64> = None;
+            for (name, layout) in &config.row_layouts {
+                let Some(installed) = config.installed.get(name) else {
+                    return Err(SyncError::ConfigurationError(format!(
+                        "bidirectional MySQL reader layout `{name}` must come from an installed capture"
+                    )));
+                };
+                let pools = &installed.capture().pools;
+                if &installed.capture().layout != layout {
+                    return Err(SyncError::ConfigurationError(format!(
+                        "bidirectional MySQL reader layout `{name}` differs from its installed capture"
+                    )));
+                }
+                if pools.reader().instance_id() != connector.instance_id() {
+                    return Err(SyncError::ConfigurationError(
+                        "bidirectional MySQL reader must read through the capture's read connector"
+                            .into(),
+                    ));
+                }
                 pools.require_budget(&layout.verified_packet_budget())?;
+                let writer_id = pools.writer().instance_id();
+                if writer
+                    .replace(writer_id)
+                    .is_some_and(|previous| previous != writer_id)
+                {
+                    return Err(SyncError::ConfigurationError(
+                        "bidirectional MySQL reader captures must share one write connector".into(),
+                    ));
+                }
             }
         }
         // Recompute from the layouts: a budget can never come from anywhere else.
