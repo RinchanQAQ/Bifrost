@@ -224,6 +224,16 @@ pub trait OutboxSession: Send {
 
     /// Queries an optional `BIGINT UNSIGNED` scalar (e.g. `SELECT MAX(id) FROM sync_outbox`).
     async fn query_opt_u64(&mut self, sql: &str, params: Vec<SqlParam>) -> SyncResult<Option<u64>>;
+
+    /// Counts `ids` stored as bidirectional events (non-empty `origin_node_id`). A legacy outbox
+    /// without that column holds no bidirectional events.
+    async fn count_bidirectional_events(
+        &mut self,
+        schema: Option<&str>,
+        outbox_table: &str,
+        qualified_outbox_table: &str,
+        ids: &[u64],
+    ) -> SyncResult<u64>;
 }
 
 #[async_trait]
@@ -340,6 +350,39 @@ impl OutboxSession for MySqlConn {
             SyncError::DataConversionError("expected nullable BIGINT UNSIGNED column in row".into())
         })?;
         Ok(value)
+    }
+
+    async fn count_bidirectional_events(
+        &mut self,
+        schema: Option<&str>,
+        outbox_table: &str,
+        qualified_outbox_table: &str,
+        ids: &[u64],
+    ) -> SyncResult<u64> {
+        let has_origin: Option<u64> = self
+            .exec_first(
+                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE BINARY TABLE_SCHEMA = BINARY COALESCE(?, DATABASE()) \
+                 AND BINARY TABLE_NAME = BINARY ? AND COLUMN_NAME = 'origin_node_id'",
+                (schema, outbox_table),
+            )
+            .await
+            .map_err(|e| map_mysql_error("inspect outbox origin column", e))?;
+        if has_origin.unwrap_or(0) == 0 || ids.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = build_placeholders(ids.len());
+        let count: Option<u64> = self
+            .exec_first(
+                format!(
+                    "SELECT COUNT(*) FROM {qualified_outbox_table} \
+                     WHERE `id` IN ({placeholders}) AND `origin_node_id` <> ''"
+                ),
+                MySqlParams::Positional(ids.iter().copied().map(MySqlValue::from).collect()),
+            )
+            .await
+            .map_err(|e| map_mysql_error("count bidirectional outbox events", e))?;
+        Ok(count.unwrap_or(0))
     }
 }
 
@@ -523,6 +566,26 @@ impl<S: OutboxSession> MySql55Acker<S> {
 
         let tx_result = async {
             let meta = self.lock_and_verify_meta(&mut *session, context).await?;
+
+            // A bidirectional event may be ACKed only with the receipt of the committed guarded
+            // target transaction that wrote it (decided from the stored rows, not the caller).
+            if !committed.is_guarded() {
+                for chunk in ids.chunks(self.config.max_in_batch_size) {
+                    let bidirectional = session
+                        .count_bidirectional_events(
+                            self.config.schema_name.as_deref(),
+                            &self.config.outbox_table,
+                            &self.outbox_table_sql,
+                            chunk,
+                        )
+                        .await?;
+                    if bidirectional != 0 {
+                        return Err(SyncError::LoopGuardViolation(format!(
+                            "{bidirectional} bidirectional event(s) can only be ACKed with a committed guarded target transaction receipt"
+                        )));
+                    }
+                }
+            }
 
             let mut newly_acked = 0u64;
             for chunk in ids.chunks(self.config.max_in_batch_size) {
@@ -1503,6 +1566,7 @@ mod tests {
         in_tx: Option<FakeDbState>,
         recorded: Vec<RecordedQuery>,
         fail_next_dml: Option<SyncError>,
+        bidirectional_ids: HashSet<u64>,
     }
 
     impl FakeMySqlSession {
@@ -1527,6 +1591,7 @@ mod tests {
                 in_tx: None,
                 recorded: Vec::new(),
                 fail_next_dml: None,
+                bidirectional_ids: HashSet::new(),
             }
         }
 
@@ -1772,6 +1837,23 @@ mod tests {
             assert!(sql.contains("SELECT MAX(`id`)"));
             Ok(self.active_state().outbox.keys().next_back().copied())
         }
+
+        async fn count_bidirectional_events(
+            &mut self,
+            _schema: Option<&str>,
+            _outbox_table: &str,
+            qualified_outbox_table: &str,
+            ids: &[u64],
+        ) -> SyncResult<u64> {
+            self.recorded.push(RecordedQuery {
+                sql: format!("COUNT bidirectional FROM {qualified_outbox_table}"),
+                params: ids.iter().copied().map(SqlParam::U64).collect(),
+            });
+            Ok(ids
+                .iter()
+                .filter(|id| self.bidirectional_ids.contains(id))
+                .count() as u64)
+        }
     }
 
     fn base_time() -> DateTime<Utc> {
@@ -1963,6 +2045,42 @@ mod tests {
         }
         let truncated_48 = format_sanitized_error(&unicode_err, 48);
         assert!(truncated_48.ends_with(TRUNCATED_SUFFIX));
+    }
+
+    #[tokio::test]
+    async fn bidirectional_events_require_a_guarded_commit_receipt() {
+        let ctx = test_context(3, 7);
+        let mut fake = FakeMySqlSession::new(
+            ctx.scope.source_generation,
+            1,
+            vec![pending_row(5), pending_row(6)],
+        );
+        fake.bidirectional_ids.insert(6);
+        let session = Arc::new(Mutex::new(fake));
+        let config = AckerConfig::new(ctx.clone())
+            .unwrap()
+            .with_lock_name("bifrost:v1:mysql-to-pg");
+        let acker = MySql55Acker::with_session(Arc::clone(&session), config).unwrap();
+
+        // A receipt without a guarded commit cannot ACK a stored bidirectional event.
+        let unguarded = build_committed_events(&ctx, &[5, 6]);
+        assert!(!unguarded.is_guarded());
+        assert!(matches!(
+            acker.ack_events(&unguarded).await,
+            Err(SyncError::LoopGuardViolation(_))
+        ));
+        {
+            let guard = session.lock().await;
+            assert_eq!(guard.committed.outbox[&5].status, OutboxStatus::Pending);
+            assert_eq!(guard.committed.outbox[&6].status, OutboxStatus::Pending);
+            assert_eq!(guard.committed.meta.unwrap().high_water_mark, 1);
+        }
+        // Legacy one-way events are still ACKed with an ordinary receipt.
+        let report = acker
+            .ack_events(&build_committed_events(&ctx, &[5]))
+            .await
+            .unwrap();
+        assert_eq!(report.newly_acked, 1);
     }
 
     #[tokio::test]

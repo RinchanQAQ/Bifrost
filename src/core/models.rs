@@ -984,6 +984,9 @@ pub struct CommittedEvents {
     context: ApplyContext,
     event_ids: Vec<u64>,
     stats: ApplyStats,
+    /// Identity of the committed guarded target transaction. Required to ACK any bidirectional
+    /// event; only [`Self::from_guarded_commit`] sets it.
+    guarded: Option<crate::core::conflict::GuardedTxnIdentity>,
 }
 
 impl CommittedEvents {
@@ -997,21 +1000,6 @@ impl CommittedEvents {
         Ok(Self::for_batch(context, batch, stats))
     }
 
-    /// Construct only after guarded target commit and durable convergence and audit for every
-    /// related conflict. The receipt preserves the existing exact source-side ACK scope.
-    pub fn from_committed_bidirectional_batch(
-        context: &BidirectionalApplyContext,
-        batch: &BidirectionalApplyBatch,
-        stats: ApplyStats,
-    ) -> SyncResult<Self> {
-        batch.validate_context(context)?;
-        Ok(Self::for_batch(
-            context.apply_context(),
-            &batch.batch,
-            stats,
-        ))
-    }
-
     /// Construct after a guarded target transaction committed. Events whose peer baseline was
     /// proven absent are accepted only with the receipt of the transaction that proved it.
     pub fn from_guarded_commit(
@@ -1021,11 +1009,9 @@ impl CommittedEvents {
         stats: ApplyStats,
     ) -> SyncResult<Self> {
         batch.validate_guarded_commit(context, receipt)?;
-        Ok(Self::for_batch(
-            context.apply_context(),
-            &batch.batch,
-            stats,
-        ))
+        let mut committed = Self::for_batch(context.apply_context(), &batch.batch, stats);
+        committed.guarded = Some(receipt.txn.clone());
+        Ok(committed)
     }
 
     fn for_batch(context: &ApplyContext, batch: &ApplyBatch, stats: ApplyStats) -> Self {
@@ -1033,7 +1019,14 @@ impl CommittedEvents {
             context: context.clone(),
             event_ids: batch.events().iter().map(|event| event.event_id).collect(),
             stats,
+            guarded: None,
         }
+    }
+
+    /// Whether these events were written by a committed guarded target transaction. Every
+    /// bidirectional event ACK requires it.
+    pub fn is_guarded(&self) -> bool {
+        self.guarded.is_some()
     }
 
     pub fn context(&self) -> &ApplyContext {
@@ -1686,11 +1679,7 @@ mod tests {
             policies: absent_policy,
         };
         assert!(matches!(
-            CommittedEvents::from_committed_bidirectional_batch(
-                &context,
-                &absent_batch,
-                ApplyStats::default()
-            ),
+            absent_batch.validate_context(&context),
             Err(SyncError::ConflictPending(_))
         ));
         let verified = |event: &OutboxEvent| GuardedVerifiedEvent {
@@ -1707,6 +1696,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ack.event_ids(), &[1]);
+        assert!(ack.is_guarded());
         for receipt in [
             GuardedCommitReceipt::new(other_txn.clone(), fence, vec![verified(&proven)]),
             GuardedCommitReceipt::new(txn.clone(), fence, Vec::new()),
@@ -1756,14 +1746,7 @@ mod tests {
             },
         );
         guarded.validate_context(&context).unwrap();
-        let receipt = CommittedEvents::from_committed_bidirectional_batch(
-            &context,
-            &guarded,
-            ApplyStats::default(),
-        )
-        .unwrap();
-        assert_eq!(receipt.context(), &apply);
-        assert_eq!(receipt.event_ids(), &[1]);
+        // Even a fully valid bidirectional batch has no ACK receipt without a guarded commit.
         assert!(
             CommittedEvents::from_committed_batch(&apply, &guarded.batch, ApplyStats::default())
                 .is_err()

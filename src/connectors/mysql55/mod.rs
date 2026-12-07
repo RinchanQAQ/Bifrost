@@ -740,6 +740,12 @@ impl SourceReader for MySql55SourceReader {
     }
 
     async fn ack_events(&self, committed: &CommittedEvents) -> SyncResult<()> {
+        if self.reader.is_bidirectional() && !committed.is_guarded() {
+            return Err(SyncError::LoopGuardViolation(
+                "a bidirectional source ACKs only committed guarded target transaction receipts"
+                    .into(),
+            ));
+        }
         self.with_acker(|acker| async move { acker.ack_events(committed).await.map(|_| ()) })
             .await
     }

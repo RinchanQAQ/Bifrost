@@ -77,7 +77,7 @@ pub async fn execute_guarded_statement_with_fault(
     fault: Option<GuardFault>,
 ) -> SyncResult<(Conn, SyncResult<u64>)> {
     match guarded_statement_on(&mut conn, statement, sql, params, fault).await {
-        Ok(write) => Ok((conn, write)),
+        Ok(write) => Ok((conn, write.map(|counted| counted.affected))),
         Err(error) => {
             let _ = conn.disconnect().await;
             Err(error)
@@ -93,7 +93,7 @@ async fn guarded_statement_on(
     sql: &str,
     params: Params,
     fault: Option<GuardFault>,
-) -> SyncResult<SyncResult<u64>> {
+) -> SyncResult<SyncResult<DmlCount>> {
     let context = statement.parameters()?;
     if fault == Some(GuardFault::FailReadBefore) {
         return Err(SyncError::LoopGuardViolation(
@@ -115,7 +115,10 @@ async fn guarded_statement_on(
         .await
         .map_err(|error| mysql_error("set MySQL statement guard", error))?;
     let write = conn.exec_drop(sql, params).await;
-    let affected_rows = conn.affected_rows();
+    let counted = DmlCount {
+        affected: conn.affected_rows(),
+        matched: rows_matched(&conn.info()),
+    };
     if fault == Some(GuardFault::FailRestoreReset) {
         return Err(SyncError::LoopGuardViolation(
             "injected failure restoring MySQL statement guard".into(),
@@ -134,8 +137,22 @@ async fn guarded_statement_on(
         ));
     }
     Ok(write
-        .map(|()| affected_rows)
+        .map(|()| counted)
         .map_err(|error| mysql_error("execute guarded MySQL write", error)))
+}
+
+/// Row counts reported by MySQL for one DML statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DmlCount {
+    affected: u64,
+    /// `Rows matched` from the UPDATE info string (counts unchanged rows too).
+    matched: Option<u64>,
+}
+
+fn rows_matched(info: &str) -> Option<u64> {
+    let rest = info.split("Rows matched:").nth(1)?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// Runs a single guarded statement inside its own transaction and evicts the connection on any
@@ -455,6 +472,137 @@ impl std::fmt::Debug for GuardedEvent<'_> {
     }
 }
 
+/// One business-row write of a verified event. The target table and primary key are never
+/// supplied: `Delete` targets the event's old key and `Insert`/`Update` its new key, on the
+/// table of the event's verified mapping. Columns are non-key target columns only.
+#[derive(Debug, Clone, Copy)]
+pub enum GuardedWrite<'a> {
+    /// `INSERT` the new key; exactly one row must be inserted.
+    Insert { columns: &'a [(&'a str, Value)] },
+    /// `UPDATE` the row at the new key; exactly one row must match.
+    Update { columns: &'a [(&'a str, Value)] },
+    /// `DELETE` the old key; exactly one row must be deleted.
+    Delete,
+}
+
+/// Writes an event needs before its transaction may produce a receipt.
+#[derive(Debug, Clone, Copy)]
+struct RequiredWrites {
+    delete_old: bool,
+    write_new: bool,
+}
+
+impl RequiredWrites {
+    fn of(event: &OutboxEvent) -> Self {
+        match event.op_type {
+            OpType::Insert => Self {
+                delete_old: false,
+                write_new: true,
+            },
+            OpType::Update => Self {
+                delete_old: event.old_pk != event.new_pk,
+                write_new: true,
+            },
+            OpType::Delete => Self {
+                delete_old: true,
+                write_new: false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EventWrites {
+    verified: GuardedVerifiedEvent,
+    deleted_old: bool,
+    wrote_new: bool,
+}
+
+impl EventWrites {
+    fn is_complete(&self) -> bool {
+        let needs = RequiredWrites::of(&self.verified.event);
+        (!needs.delete_old || self.deleted_old) && (!needs.write_new || self.wrote_new)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowExpectation {
+    Affected,
+    Matched,
+}
+
+/// Builds the DML for `write` on the mapped target table and derived key.
+fn guarded_dml(
+    target: &TableSchema,
+    key: &PkPayload,
+    write: &GuardedWrite<'_>,
+) -> SyncResult<(String, Params, RowExpectation)> {
+    let (qualified, predicate, key_params) = row_key_predicate(&target.schema_name, target, key)?;
+    let columns: &[(&str, Value)] = match write {
+        GuardedWrite::Insert { columns } | GuardedWrite::Update { columns } => columns,
+        GuardedWrite::Delete => &[],
+    };
+    let mut seen = BTreeSet::new();
+    let mut quoted = Vec::with_capacity(columns.len());
+    for (name, _) in columns {
+        if !target.columns.iter().any(|column| &column.name == name)
+            || target.primary_key.iter().any(|pk| pk == name)
+            || !seen.insert(*name)
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "column {name:?} is not a distinct non-key column of the mapped target table"
+            )));
+        }
+        quoted.push(MySql55Dialect.quote_identifier(name)?);
+    }
+    let values = columns.iter().map(|(_, value)| value.clone());
+    Ok(match write {
+        GuardedWrite::Delete => (
+            format!("DELETE FROM {qualified} WHERE {predicate}"),
+            Params::Positional(key_params),
+            RowExpectation::Affected,
+        ),
+        GuardedWrite::Insert { .. } => {
+            let mut names = target
+                .primary_key
+                .iter()
+                .map(|pk| MySql55Dialect.quote_identifier(pk))
+                .collect::<SyncResult<Vec<_>>>()?;
+            names.extend(quoted);
+            let placeholders = vec!["?"; names.len()].join(", ");
+            let mut params = key_params;
+            params.extend(values);
+            (
+                format!(
+                    "INSERT INTO {qualified} ({}) VALUES ({placeholders})",
+                    names.join(", ")
+                ),
+                Params::Positional(params),
+                RowExpectation::Affected,
+            )
+        }
+        GuardedWrite::Update { .. } => {
+            let assignments = if quoted.is_empty() {
+                let pk = MySql55Dialect.quote_identifier(&target.primary_key[0])?;
+                format!("{pk} = {pk}")
+            } else {
+                quoted
+                    .iter()
+                    .map(|name| format!("{name} = ?"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut params: Vec<Value> = values.collect();
+            params.extend(key_params);
+            (
+                format!("UPDATE {qualified} SET {assignments} WHERE {predicate}"),
+                Params::Positional(params),
+                RowExpectation::Matched,
+            )
+        }
+    })
+}
+
 /// One fenced target InnoDB transaction (SPEC §3.8.1, §7.5, §7.6). It owns the connection, holds
 /// the `sync_pipeline_state` row lock from `begin` until `commit`/`rollback`, and is the only
 /// way to observe absence, verify, and write: every step runs on the same session inside the
@@ -471,7 +619,7 @@ pub struct GuardedApplyTxn {
     mappings: BTreeMap<String, GuardedTargetMapping>,
     fence: TargetFence,
     identity: GuardedTxnIdentity,
-    verified: std::sync::Mutex<Vec<GuardedVerifiedEvent>>,
+    writes: std::sync::Mutex<Vec<EventWrites>>,
 }
 
 impl std::fmt::Debug for GuardedApplyTxn {
@@ -502,7 +650,7 @@ impl GuardedApplyTxn {
                 mappings,
                 fence,
                 identity,
-                verified: std::sync::Mutex::new(Vec::new()),
+                writes: std::sync::Mutex::new(Vec::new()),
             }),
             Err(error) => {
                 let _ = conn.disconnect().await;
@@ -707,70 +855,83 @@ impl GuardedApplyTxn {
         })
     }
 
-    /// Executes one business INSERT, UPDATE, or DELETE for `event` under the loop guard. The
-    /// guarded table, keys, and peer image are derived from the verified event and its mapping.
-    /// Any failure discards the transaction.
+    /// Writes one business row for `event` under the loop guard. The target table and primary key
+    /// come only from the verified event and its [`GuardedTargetMapping`]: `Delete` removes the
+    /// event's old key, `Insert`/`Update` write its new key. The caller supplies only non-key
+    /// column values. INSERT and DELETE must affect exactly one row and UPDATE must match exactly
+    /// one row; anything else (and any database error) discards the transaction, so no receipt
+    /// is produced.
     pub async fn execute(
         &self,
         event: &GuardedEvent<'_>,
-        sql: &str,
-        params: Params,
-    ) -> SyncResult<u64> {
-        self.execute_with_fault(event, sql, params, None).await
+        write: GuardedWrite<'_>,
+    ) -> SyncResult<()> {
+        self.execute_with_fault(event, write, None).await
     }
 
     #[doc(hidden)]
     pub async fn execute_with_fault(
         &self,
         event: &GuardedEvent<'_>,
-        sql: &str,
-        params: Params,
+        write: GuardedWrite<'_>,
         fault: Option<GuardFault>,
-    ) -> SyncResult<u64> {
+    ) -> SyncResult<()> {
         if event.txn != self.identity {
             return Err(SyncError::PayloadVerificationFailed(
                 "event was verified in a different guarded target transaction".into(),
             ));
         }
-        require_single_business_dml(sql)?;
         let verified = &event.event;
         let mapping = self.mapping_for(verified)?;
-        let (written_key, peer_image) = match verified.op_type {
-            OpType::Delete => (
-                verified.old_pk.as_ref(),
-                PeerImageEvidence {
-                    mapping_fingerprint: mapping.fingerprint,
-                    image_digest: PeerImageEvidence::tombstone_digest(),
-                    row: None,
-                    absent_proof: None,
-                },
-            ),
-            OpType::Insert | OpType::Update => {
-                let row = verified.new_row_payload.clone().ok_or_else(|| {
-                    SyncError::PayloadVerificationFailed("guarded write lacks its new row".into())
-                })?;
-                let image_digest = match row.wire_bytes() {
-                    Some(wire) => Sha256::digest(wire).into(),
-                    None => row.digest(RowPayloadLimits::UNBOUNDED)?,
-                };
-                (
-                    verified.new_pk.as_ref(),
-                    PeerImageEvidence {
-                        mapping_fingerprint: mapping.fingerprint,
-                        image_digest,
-                        row: Some(row),
-                        absent_proof: None,
-                    },
-                )
+        let needs = RequiredWrites::of(verified);
+        let (key, deletes) = match write {
+            GuardedWrite::Delete if needs.delete_old => (verified.old_pk.as_ref(), true),
+            GuardedWrite::Insert { .. } | GuardedWrite::Update { .. } if needs.write_new => {
+                (verified.new_pk.as_ref(), false)
+            }
+            _ => {
+                return Err(SyncError::UnsupportedOperation(format!(
+                    "{write:?} is not part of the {:?} event {}",
+                    verified.op_type, verified.event_id
+                )));
             }
         };
-        let written_key = written_key.ok_or_else(|| {
+        let key = key.ok_or_else(|| {
             SyncError::ConflictPending("guarded write lacks its primary key".into())
         })?;
+        let (sql, params, expectation) = guarded_dml(&mapping.target, key, &write)?;
+        // The loop-guard scope follows the event (a PK move runs both writes under its UPDATE
+        // scope with the new row image), exactly as captured.
+        let scope_key = match verified.op_type {
+            OpType::Delete => verified.old_pk.as_ref(),
+            OpType::Insert | OpType::Update => verified.new_pk.as_ref(),
+        };
+        let peer_image = if verified.op_type == OpType::Delete {
+            PeerImageEvidence {
+                mapping_fingerprint: mapping.fingerprint,
+                image_digest: PeerImageEvidence::tombstone_digest(),
+                row: None,
+                absent_proof: None,
+            }
+        } else {
+            let row = verified.new_row_payload.clone().ok_or_else(|| {
+                SyncError::PayloadVerificationFailed("guarded write lacks its new row".into())
+            })?;
+            let image_digest = match row.wire_bytes() {
+                Some(wire) => Sha256::digest(wire).into(),
+                None => row.digest(RowPayloadLimits::UNBOUNDED)?,
+            };
+            PeerImageEvidence {
+                mapping_fingerprint: mapping.fingerprint,
+                image_digest,
+                row: Some(row),
+                absent_proof: None,
+            }
+        };
         let version = verified
             .causality
             .as_ref()
-            .and_then(|causality| causality.keys.iter().find(|e| &e.key == written_key))
+            .and_then(|causality| causality.keys.iter().find(|e| Some(&e.key) == scope_key))
             .map(|evidence| evidence.new_version)
             .ok_or_else(|| {
                 SyncError::ConflictPending("guarded write lacks causal evidence for its key".into())
@@ -788,33 +949,75 @@ impl GuardedApplyTxn {
             },
             peer_image: &peer_image,
         };
+        let mut writes = self
+            .writes
+            .lock()
+            .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))?
+            .clone();
+        let index = match writes
+            .iter()
+            .position(|entry| entry.verified.event == *verified)
+        {
+            Some(index) => index,
+            None => {
+                writes.push(EventWrites {
+                    verified: GuardedVerifiedEvent {
+                        event: verified.clone(),
+                        target_table: mapping.qualified_target.clone(),
+                        mapping_fingerprint: mapping.fingerprint,
+                    },
+                    deleted_old: false,
+                    wrote_new: false,
+                });
+                writes.len() - 1
+            }
+        };
+        if (deletes && writes[index].deleted_old) || (!deletes && writes[index].wrote_new) {
+            return Err(SyncError::UnsupportedOperation(format!(
+                "event {} already has its {} write in this transaction",
+                verified.event_id,
+                if deletes { "old-key" } else { "new-key" }
+            )));
+        }
+
         let mut guard = self.conn.lock().await;
         let conn = live_conn(&mut guard)?;
-        let outcome = guarded_statement_on(conn, &statement, sql, params, fault).await;
-        let affected = match outcome {
-            Ok(Ok(affected)) => affected,
+        let outcome = guarded_statement_on(conn, &statement, &sql, params, fault).await;
+        let counted = match outcome {
+            Ok(Ok(counted)) => counted,
             Ok(Err(error)) | Err(error) => {
                 discard(&mut guard).await;
                 return Err(error);
             }
         };
-        drop(guard);
-        let mut recorded = self
-            .verified
-            .lock()
-            .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))?;
-        if !recorded.iter().any(|entry| entry.event == *verified) {
-            recorded.push(GuardedVerifiedEvent {
-                event: verified.clone(),
-                target_table: mapping.qualified_target.clone(),
-                mapping_fingerprint: mapping.fingerprint,
-            });
+        let observed = match expectation {
+            RowExpectation::Affected => Some(counted.affected),
+            RowExpectation::Matched => counted.matched,
+        };
+        if observed != Some(1) {
+            discard(&mut guard).await;
+            return Err(SyncError::ConflictPending(format!(
+                "guarded {expectation:?} count for event {} on {} was {observed:?}, expected exactly 1; transaction discarded",
+                verified.event_id, mapping.qualified_target
+            )));
         }
-        Ok(affected)
+        drop(guard);
+        if deletes {
+            writes[index].deleted_old = true;
+        } else {
+            writes[index].wrote_new = true;
+        }
+        *self
+            .writes
+            .lock()
+            .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))? =
+            writes;
+        Ok(())
     }
 
-    /// Commits and returns the connection plus the receipt naming every event written here. A
-    /// failed or uncertain commit discards the connection and returns an error (no ACK).
+    /// Commits and returns the connection plus the receipt naming every event fully written here.
+    /// An event with a missing required write rolls the transaction back instead. A failed or
+    /// uncertain commit discards the connection and returns an error (no ACK).
     pub async fn commit(self) -> SyncResult<(Conn, GuardedCommitReceipt)> {
         self.commit_with_fault(None).await
     }
@@ -825,12 +1028,19 @@ impl GuardedApplyTxn {
         fault: Option<GuardFault>,
     ) -> SyncResult<(Conn, GuardedCommitReceipt)> {
         let mut conn = self.conn.get_mut().take().ok_or_else(discarded_error)?;
-        let events = std::mem::take(
+        let writes = std::mem::take(
             &mut *self
-                .verified
+                .writes
                 .lock()
                 .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))?,
         );
+        if let Some(incomplete) = writes.iter().find(|entry| !entry.is_complete()) {
+            let event_id = incomplete.verified.event.event_id;
+            let _ = conn.disconnect().await;
+            return Err(SyncError::ConflictPending(format!(
+                "event {event_id} is missing a required target write; guarded transaction rolled back"
+            )));
+        }
         if let Err(error) = conn.query_drop("COMMIT").await {
             let _ = conn.disconnect().await;
             return Err(SyncError::TransactionError {
@@ -845,6 +1055,7 @@ impl GuardedApplyTxn {
                 message: "injected uncertain guarded target COMMIT; connection evicted".into(),
             });
         }
+        let events = writes.into_iter().map(|entry| entry.verified).collect();
         Ok((
             conn,
             GuardedCommitReceipt::new(self.identity.clone(), self.fence, events),
@@ -968,26 +1179,6 @@ async fn discard(guard: &mut Option<Conn>) {
     }
 }
 
-/// Business writes inside the guarded transaction are a single prepared INSERT, UPDATE, or
-/// DELETE, so caller SQL cannot end the transaction (COMMIT, DDL) or release its locks.
-fn require_single_business_dml(sql: &str) -> SyncResult<()> {
-    let keyword: String = sql
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect();
-    if !matches!(
-        keyword.to_ascii_uppercase().as_str(),
-        "INSERT" | "UPDATE" | "DELETE"
-    ) || sql.contains(';')
-    {
-        return Err(SyncError::UnsupportedOperation(
-            "guarded target transaction only executes a single INSERT, UPDATE, or DELETE".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn has_active_applying(previous: &[Value]) -> bool {
     match previous.first() {
         None | Some(Value::NULL) | Some(Value::Int(0)) | Some(Value::UInt(0)) => false,
@@ -1005,4 +1196,124 @@ async fn read_context(conn: &mut Conn) -> SyncResult<Vec<Value>> {
             SyncError::LoopGuardViolation("MySQL did not return its statement guard".into())
         })?;
     Ok(row.unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::metadata::ColumnSchema;
+    use crate::core::models::PkComponent;
+
+    fn target() -> TableSchema {
+        let column = |name: &str| ColumnSchema {
+            name: name.into(),
+            data_type: "bigint".into(),
+            nullable: name != "id",
+            unsigned: false,
+            max_length: None,
+            precision: None,
+            scale: None,
+            character_set: None,
+            collation: None,
+            default_expression: None,
+        };
+        TableSchema {
+            schema_name: "tgt".into(),
+            table_name: "peer_items".into(),
+            storage_engine: Some("InnoDB".into()),
+            columns: vec![column("id"), column("qty")],
+            primary_key: vec!["id".into()],
+            unique_constraints: vec![],
+            foreign_keys: vec![],
+        }
+    }
+
+    #[test]
+    fn guarded_dml_targets_only_the_mapped_table_and_derived_key() {
+        let key = PkPayload::new(vec![PkComponent::I64(7)]);
+        let qty = [("qty", Value::Int(3))];
+        let (sql, params, expect) =
+            guarded_dml(&target(), &key, &GuardedWrite::Insert { columns: &qty }).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO `tgt`.`peer_items` (`id`, `qty`) VALUES (?, ?)"
+        );
+        assert_eq!(
+            params,
+            Params::Positional(vec![Value::Int(7), Value::Int(3)])
+        );
+        assert_eq!(expect, RowExpectation::Affected);
+        let (sql, params, expect) =
+            guarded_dml(&target(), &key, &GuardedWrite::Update { columns: &qty }).unwrap();
+        assert_eq!(
+            sql,
+            "UPDATE `tgt`.`peer_items` SET `qty` = ? WHERE `id` = ?"
+        );
+        assert_eq!(
+            params,
+            Params::Positional(vec![Value::Int(3), Value::Int(7)])
+        );
+        assert_eq!(expect, RowExpectation::Matched);
+        let (sql, _, expect) = guarded_dml(&target(), &key, &GuardedWrite::Delete).unwrap();
+        assert_eq!(sql, "DELETE FROM `tgt`.`peer_items` WHERE `id` = ?");
+        assert_eq!(expect, RowExpectation::Affected);
+        // Key columns, unknown columns, and duplicates cannot be written by the caller.
+        for columns in [
+            &[("id", Value::Int(8))][..],
+            &[("other", Value::Int(1))][..],
+            &[("qty", Value::Int(1)), ("qty", Value::Int(2))][..],
+        ] {
+            assert!(matches!(
+                guarded_dml(&target(), &key, &GuardedWrite::Update { columns }),
+                Err(SyncError::SchemaMismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn primary_key_moves_need_both_writes_before_a_receipt() {
+        let event = OutboxEvent {
+            event_id: 9,
+            source_generation: 1,
+            origin_node_id: Some("pg".into()),
+            table_name: "items".into(),
+            op_type: OpType::Update,
+            old_pk: Some(PkPayload::new(vec![PkComponent::I64(1)])),
+            new_pk: Some(PkPayload::new(vec![PkComponent::I64(2)])),
+            old_row_payload: None,
+            new_row_payload: None,
+            causality: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let entry = |deleted_old, wrote_new| EventWrites {
+            verified: GuardedVerifiedEvent {
+                event: event.clone(),
+                target_table: "tgt.peer_items".into(),
+                mapping_fingerprint: MappingFingerprint([0; 32]),
+            },
+            deleted_old,
+            wrote_new,
+        };
+        assert!(!entry(false, true).is_complete());
+        assert!(!entry(true, false).is_complete());
+        assert!(entry(true, true).is_complete());
+        let same_key = OutboxEvent {
+            new_pk: event.old_pk.clone(),
+            ..event.clone()
+        };
+        assert!(!RequiredWrites::of(&same_key).delete_old);
+    }
+
+    #[test]
+    fn update_row_counts_use_rows_matched() {
+        assert_eq!(
+            rows_matched("Rows matched: 1  Changed: 0  Warnings: 0"),
+            Some(1)
+        );
+        assert_eq!(
+            rows_matched("Rows matched: 0  Changed: 0  Warnings: 0"),
+            Some(0)
+        );
+        assert_eq!(rows_matched(""), None);
+    }
 }

@@ -21,9 +21,9 @@ use bifrost::config::{
 };
 use bifrost::connectors::mysql55::{
     MySql55Connector,
-    acker::OutboxStatus,
+    acker::{AckerConfig, MySql55Acker, OutboxStatus},
     apply_guard::{
-        ApplyStatement, GuardFault, GuardedApplyTxn, GuardedTargetMapping,
+        ApplyStatement, GuardFault, GuardedApplyTxn, GuardedTargetMapping, GuardedWrite,
         execute_guarded_statement, execute_guarded_statement_with_fault,
         execute_guarded_transaction_with_fault,
     },
@@ -1329,6 +1329,63 @@ async fn validate_reader_output(
             "apply tx must reject proof from previous fence_seq even in same generation/epoch, got {fence_mismatch:?}"
         );
         txn_d.rollback().await?;
+
+        // Receipts must be real: a write that touches no row discards the transaction, and an
+        // event without its required write never enters the commit receipt.
+        let txn_e = GuardedApplyTxn::begin(
+            target.get_conn().await?,
+            pipeline_schema,
+            context,
+            [mapping.clone()],
+        )
+        .await?;
+        let proofs = txn_e.observe_absent(event).await?;
+        let verified_e = txn_e.verify(event, proofs).await?;
+        let zero_rows = txn_e
+            .execute(&verified_e, GuardedWrite::Update { columns: &[] })
+            .await;
+        ensure!(
+            matches!(zero_rows, Err(SyncError::ConflictPending(_))),
+            "an UPDATE matching 0 rows must fail, got {zero_rows:?}"
+        );
+        drop(verified_e);
+        ensure!(
+            txn_e.commit().await.is_err(),
+            "a discarded transaction cannot commit"
+        );
+
+        let txn_f = GuardedApplyTxn::begin(
+            target.get_conn().await?,
+            pipeline_schema,
+            context,
+            [mapping.clone()],
+        )
+        .await?;
+        let proofs = txn_f.observe_absent(event).await?;
+        let verified_f = txn_f.verify(event, proofs).await?;
+        // Wrong key: an INSERT event has no old key to delete; the key column is not writable.
+        ensure!(matches!(
+            txn_f.execute(&verified_f, GuardedWrite::Delete).await,
+            Err(SyncError::UnsupportedOperation(_))
+        ));
+        let wrong_key = [("id", mysql_async::Value::Int(424_242))];
+        ensure!(matches!(
+            txn_f
+                .execute(
+                    &verified_f,
+                    GuardedWrite::Insert {
+                        columns: &wrong_key
+                    }
+                )
+                .await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        drop(verified_f);
+        let (_conn, unwritten) = txn_f.commit().await?;
+        ensure!(
+            unwritten.event_ids().is_empty(),
+            "an event without its target write must not be in the commit receipt"
+        );
     }
 
     // Real guarded target transaction: lock the fence row, lock and prove the target PK absent,
@@ -1382,39 +1439,19 @@ async fn validate_reader_output(
         )]
         .into(),
     };
-    ensure!(
-        txn.execute(&verified, "COMMIT", Params::Empty)
-            .await
-            .is_err(),
-        "transaction control must not run inside the guarded transaction"
-    );
     if !needs_absence_check {
+        // A fully valid bidirectional batch is still not ACKable outside a guarded commit.
         guarded.validate_context(context)?;
     }
-    // The rejected statement above was refused before reaching MySQL, so the txn is intact.
+    // Structured writes: the table and key come from the verified event and mapping.
+    let same_key = validated_event.old_pk == validated_event.new_pk;
     for change in &target_changes {
-        let pk = first_pk(std::slice::from_ref(change))?;
-        match change.change.op_type {
-            OpType::Delete => {
-                txn.execute(
-                    &verified,
-                    &format!("DELETE FROM {quoted_target} WHERE `id` = ?"),
-                    Params::Positional(vec![pk.into()]),
-                )
-                .await?;
-            }
-            OpType::Insert | OpType::Update => {
-                txn.execute(
-                    &verified,
-                    &format!(
-                        "INSERT INTO {quoted_target} (`id`) VALUES (?) \
-                         ON DUPLICATE KEY UPDATE `id` = VALUES(`id`)"
-                    ),
-                    Params::Positional(vec![pk.into()]),
-                )
-                .await?;
-            }
-        }
+        let write = match (change.change.op_type, validated_event.op_type) {
+            (OpType::Delete, _) => GuardedWrite::Delete,
+            (_, OpType::Update) if same_key => GuardedWrite::Update { columns: &[] },
+            _ => GuardedWrite::Insert { columns: &[] },
+        };
+        txn.execute(&verified, write).await?;
     }
     drop(verified);
     let (_conn, committed) = txn.commit().await?;
@@ -1422,14 +1459,7 @@ async fn validate_reader_output(
     if needs_absence_check {
         // Without the committed transaction's receipt there is no authority for the proof.
         ensure!(matches!(
-            CommittedEvents::from_committed_bidirectional_batch(
-                context,
-                &guarded,
-                ApplyStats {
-                    applied_events: 1,
-                    ..Default::default()
-                },
-            ),
+            guarded.validate_context(context),
             Err(SyncError::ConflictPending(_))
         ));
     }
@@ -1445,6 +1475,38 @@ async fn validate_reader_output(
         },
     )?;
     ensure!(receipt.event_ids() == [validated_event.event_id]);
+    ensure!(receipt.is_guarded());
+
+    // An ordinary receipt can never ACK the bidirectional event: neither through the source
+    // reader nor through an acker deciding from the stored outbox row.
+    let mut stripped = validated_event.clone();
+    stripped.origin_node_id = None;
+    stripped.old_row_payload = None;
+    stripped.new_row_payload = None;
+    stripped.causality = None;
+    let one_way = CommittedEvents::from_committed_batch(
+        context.apply_context(),
+        &ApplyBatch::new(
+            context.apply_context().scope.clone(),
+            vec![stripped],
+            target_changes.clone(),
+        )?,
+        ApplyStats::default(),
+    )?;
+    ensure!(!one_way.is_guarded());
+    ensure!(matches!(
+        source.ack_events(&one_way).await,
+        Err(SyncError::LoopGuardViolation(_))
+    ));
+    let acker = MySql55Acker::from_conn(
+        target.get_conn().await?,
+        AckerConfig::new(context.apply_context().clone())?.with_schema(pipeline_schema),
+    )?;
+    let unguarded_ack = acker.ack_events(&one_way).await;
+    ensure!(
+        matches!(unguarded_ack, Err(SyncError::LoopGuardViolation(_))),
+        "the acker must refuse an unguarded ACK of a stored bidirectional event, got {unguarded_ack:?}"
+    );
     Ok(())
 }
 
