@@ -10,6 +10,8 @@ use bifrost::config::{
     ColumnMappingConfig, DbDriver, InstallCredentialsConfig, NodeConfig, PoolConfig, SecretString,
     SyncConfig, SyncMode, TableConfig, TimeoutConfig, TlsConfig, TlsMode,
 };
+use bifrost::connectors::mysql55::MySql55Connector;
+use bifrost::connectors::mysql55::metadata::MySql55MetadataInspector;
 use bifrost::connectors::postgres::metadata::{
     PgPreflightOptions, StringPkEquivalenceOptions, check_string_pk_equivalence,
     validate_string_pk_collation,
@@ -19,13 +21,15 @@ use bifrost::connectors::postgres::schema::{
     OUTBOX_TABLE, PIPELINE_STATE_TABLE, U64_MAX_STR, quote_pg_identifier, quote_qualified_pg_table,
 };
 use bifrost::connectors::postgres::{
-    PgDedicatedConnection, PostgresConnector, pg_pipeline_advisory_lock_key,
+    PgDedicatedConnection, PostgresConnector, VerifiedSourceTableSchema,
+    pg_pipeline_advisory_lock_key,
 };
 use bifrost::core::errors::{SyncError, TransactionKind};
-use bifrost::core::metadata::{ColumnSchema, ReferentialAction, TableSchema, TriggerTiming};
+use bifrost::core::metadata::{ColumnSchema, ReferentialAction, TriggerTiming};
 use bifrost::core::models::{ApplyContext, EventScope, LeaseEpoch, OpType, SourceGeneration};
 use bifrost::core::traits::{DbConnector, SchemaInspector};
 use bifrost::poc::PocDbConfig;
+use mysql_async::prelude::Queryable;
 use rust_decimal::Decimal;
 
 static NEXT_PG_SCHEMA_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -603,6 +607,16 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                  CREATE TABLE {s}.\"pk_bpchar\" (
                      \"id\" CHAR(8) COLLATE \"C\" PRIMARY KEY
                  );
+                 CREATE TABLE {s}.\"pk_c_utf8_ok\" (
+                     \"id\" VARCHAR(32) COLLATE \"C.utf8\" PRIMARY KEY
+                 );
+                 CREATE TABLE {s}.\"pk_bytea_ok\" (
+                     \"id\" BYTEA PRIMARY KEY
+                 );
+                 CREATE TABLE {s}.\"pk_bypass_pg\" (
+                     \"id\" BIGINT NOT NULL UNIQUE,
+                     \"code\" VARCHAR(32) COLLATE \"C\" NOT NULL PRIMARY KEY
+                 );
 
                  -- Business triggers
                  CREATE FUNCTION {s}.\"audit_fn\"() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -954,132 +968,336 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
             }
         }
 
-        // preflight_config must enforce string-PK equivalence across every configured table in SyncConfig.
+        // preflight_config must bind real queried source metadata (via VerifiedSourceTableSchema),
+        // enforce matching source driver & qualified `(schema, table, column)` keys, verify PK
+        // alignment before checking string PK collations, and reject forged/wrong-engine schemas.
         {
-            let mut pk_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
-            pk_cfg.tables.clear();
-            let mut cols = indexmap::IndexMap::new();
-            cols.insert(
-                "id".into(),
-                ColumnMappingConfig {
-                    target: None,
-                    source_type: Some("varchar(32)".into()),
-                    target_type: "varchar(32)".into(),
-                    nullable: Some(false),
-                    default_value: None,
-                    tinyint_as_bool: None,
-                    zero_date_policy: None,
-                    charset_policy: None,
-                    decimal_overflow_policy: None,
-                    timezone: None,
-                },
-            );
-            pk_cfg.tables.insert(
-                "pk_c_ok".into(),
-                TableConfig {
-                    source_schema: None,
-                    source: "pk_c_ok".into(),
+            let mysql_db = format!("bifrost_m3_pgcore_mysql_{}", unique_token()?);
+            let mysql_root = fixture.local.mysql_root_pool();
+            {
+                let mut mc = mysql_root.get_conn().await?;
+                mc.query_drop(format!("CREATE DATABASE `{mysql_db}`"))
+                    .await?;
+                mc.query_drop(format!(
+                    "CREATE TABLE `{mysql_db}`.`pk_mysql_bin` (
+                        `id` VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY
+                     ) ENGINE=InnoDB"
+                ))
+                .await?;
+                mc.query_drop(format!(
+                    "CREATE TABLE `{mysql_db}`.`pk_mysql_rawbin` (
+                        `id` VARBINARY(32) NOT NULL PRIMARY KEY
+                     ) ENGINE=InnoDB"
+                ))
+                .await?;
+                mc.query_drop(format!(
+                    "CREATE TABLE `{mysql_db}`.`pk_bypass_src` (
+                        `id` BIGINT NOT NULL,
+                        `code` VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+                        UNIQUE KEY `uq_bypass_id` (`id`),
+                        PRIMARY KEY (`code`)
+                     ) ENGINE=InnoDB"
+                ))
+                .await?;
+            }
+
+            let mysql_outcome: Result<()> = async {
+                let mut pk_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+                {
+                    let mysql_node = pk_cfg.nodes.get_mut("mysql_source").unwrap();
+                    mysql_node.driver = DbDriver::Mysql55;
+                    mysql_node.host = fixture.local.mysql_host.clone();
+                    mysql_node.port = fixture.local.mysql_port;
+                    mysql_node.database = mysql_db.clone();
+                    mysql_node.username = "root".into();
+                    mysql_node.password =
+                        Some(SecretString::new(fixture.local.mysql_root_password.clone()));
+                    mysql_node.password_env = None;
+                }
+                let mysql_conn =
+                    MySql55Connector::new(pk_cfg.nodes.get("mysql_source").unwrap().clone())?;
+                mysql_conn.connect().await?;
+                let mysql_inspector = MySql55MetadataInspector::new(mysql_conn.clone());
+
+                let mut cols = indexmap::IndexMap::new();
+                cols.insert(
+                    "id".into(),
+                    ColumnMappingConfig {
+                        target: None,
+                        source_type: Some("varchar(32)".into()),
+                        target_type: "varchar(32)".into(),
+                        nullable: Some(false),
+                        default_value: None,
+                        tinyint_as_bool: None,
+                        zero_date_policy: None,
+                        charset_policy: None,
+                        decimal_overflow_policy: None,
+                        timezone: None,
+                    },
+                );
+                let base_tbl_cfg = TableConfig {
+                    source_schema: Some(mysql_db.clone()),
+                    source: "pk_mysql_bin".into(),
                     target_schema: Some(schema.to_owned()),
                     target: "pk_c_ok".into(),
                     primary_key: vec!["id".into()],
                     conflict_key: None,
-                    columns: cols,
+                    columns: cols.clone(),
                     ignore_columns: vec![],
                     depends_on: vec![],
                     deferrable_fk: false,
                     require_explicit_columns: false,
                     type_policy: None,
                     conflict: Default::default(),
-                },
-            );
-            // Source schemas omitted (None) -> MUST reject in preflight_config (never synthesize)!
-            let bad_cfg_res = inspector
-                .preflight_config(
-                    &pk_cfg,
-                    None,
-                    &PgPreflightOptions::default(),
-                    StringPkEquivalenceOptions::default(),
-                )
-                .await;
-            ensure!(
-                matches!(bad_cfg_res, Err(SyncError::SchemaMismatch(_))),
-                "preflight_config without queried source metadata must fail closed, got {bad_cfg_res:?}"
-            );
+                };
 
-            // Supplying wrong source schema (`wrong_db`, "pk_c_ok") MUST fail closed (strict qualified match)!
-            let mut wrong_schema_src = BTreeMap::new();
-            wrong_schema_src.insert(
-                ("wrong_db".into(), "pk_c_ok".into()),
-                TableSchema {
-                    schema_name: "wrong_db".into(),
-                    table_name: "pk_c_ok".into(),
-                    storage_engine: Some("postgresql".into()),
-                    columns: vec![ColumnSchema {
-                        name: "id".into(),
-                        data_type: "varchar".into(),
-                        nullable: false,
-                        unsigned: false,
-                        max_length: Some(32),
-                        precision: None,
-                        scale: None,
-                        character_set: Some("UTF8".into()),
-                        collation: Some("C.UTF-8".into()),
-                        default_expression: None,
-                    }],
-                    primary_key: vec!["id".into()],
-                    unique_constraints: vec![],
-                    foreign_keys: vec![],
-                },
-            );
-            let wrong_schema_res = inspector
-                .preflight_config(
-                    &pk_cfg,
-                    Some(&wrong_schema_src),
-                    &PgPreflightOptions::default(),
-                    StringPkEquivalenceOptions {
-                        allow_compatible_no_pad_aliases: true,
-                    },
-                )
-                .await;
-            ensure!(matches!(wrong_schema_res, Err(SyncError::SchemaMismatch(_))));
+                // 1. Source schemas omitted (`None`) -> MUST fail closed (never synthesize)!
+                pk_cfg.tables.clear();
+                pk_cfg.tables.insert("t".into(), base_tbl_cfg.clone());
+                ensure!(matches!(
+                    inspector
+                        .preflight_config(
+                            &pk_cfg,
+                            None,
+                            &PgPreflightOptions::default(),
+                            StringPkEquivalenceOptions::default(),
+                        )
+                        .await,
+                    Err(SyncError::SchemaMismatch(_))
+                ));
 
-            // Supplying full qualified queried source NO PAD schema (`source_db`, `pk_c_ok`) with opt-in succeeds!
-            let expected_src_schema = pk_cfg.source_node().unwrap().database.clone();
-            let mut src_schemas = BTreeMap::new();
-            src_schemas.insert(
-                (expected_src_schema.clone(), "pk_c_ok".into()),
-                TableSchema {
-                    schema_name: expected_src_schema,
-                    table_name: "pk_c_ok".into(),
-                    storage_engine: Some("postgresql".into()),
-                    columns: vec![ColumnSchema {
-                        name: "id".into(),
-                        data_type: "varchar".into(),
-                        nullable: false,
-                        unsigned: false,
-                        max_length: Some(32),
-                        precision: None,
-                        scale: None,
-                        character_set: Some("UTF8".into()),
-                        collation: Some("C.UTF-8".into()),
-                        default_expression: None,
-                    }],
-                    primary_key: vec!["id".into()],
-                    unique_constraints: vec![],
-                    foreign_keys: vec![],
-                },
-            );
-            let ok_cfg_res = inspector
-                .preflight_config(
-                    &pk_cfg,
-                    Some(&src_schemas),
-                    &PgPreflightOptions::default(),
-                    StringPkEquivalenceOptions {
-                        allow_compatible_no_pad_aliases: true,
-                    },
+                // 2. Feeding PG-queried metadata (`DbDriver::Postgres`) into MySQL source config MUST reject!
+                let pg_c_verified =
+                    VerifiedSourceTableSchema::inspect_postgres(&inspector, schema, "pk_c_ok")
+                        .await?;
+                let mut wrong_engine_map = BTreeMap::new();
+                wrong_engine_map
+                    .insert((mysql_db.clone(), "pk_mysql_bin".into()), pg_c_verified.clone());
+                let engine_err = inspector
+                    .preflight_config(
+                        &pk_cfg,
+                        Some(&wrong_engine_map),
+                        &PgPreflightOptions::default(),
+                        StringPkEquivalenceOptions {
+                            allow_compatible_no_pad_aliases: true,
+                        },
+                    )
+                    .await;
+                ensure!(
+                    matches!(engine_err, Err(SyncError::SchemaMismatch(_))),
+                    "MySQL source config must reject PG-queried VerifiedSourceTableSchema, got {engine_err:?}"
+                );
+
+                // 3. Real MySQL query of `utf8mb4_bin` (`PAD SPACE`) MUST reject against PG `C` even with opt-in!
+                let mysql_bin_verified = VerifiedSourceTableSchema::inspect_mysql55(
+                    &mysql_inspector,
+                    &mysql_db,
+                    "pk_mysql_bin",
                 )
                 .await?;
-            ensure!(ok_cfg_res.contains_key("pk_c_ok"));
+                let mut mysql_bin_map = BTreeMap::new();
+                mysql_bin_map.insert((mysql_db.clone(), "pk_mysql_bin".into()), mysql_bin_verified);
+                let mysql_str_err = inspector
+                    .preflight_config(
+                        &pk_cfg,
+                        Some(&mysql_bin_map),
+                        &PgPreflightOptions::default(),
+                        StringPkEquivalenceOptions {
+                            allow_compatible_no_pad_aliases: true,
+                        },
+                    )
+                    .await;
+                ensure!(
+                    matches!(mysql_str_err, Err(SyncError::SchemaMismatch(_))),
+                    "real MySQL PAD SPACE utf8mb4_bin PK must reject against PG NO PAD, got {mysql_str_err:?}"
+                );
+
+                // 4. Attempting to bypass string PK check by pointing config `primary_key = ["id"]` (BIGINT)
+                //    when actual MySQL/PG tables have `PRIMARY KEY (code)` (VARCHAR) MUST reject!
+                let mysql_bypass_verified = VerifiedSourceTableSchema::inspect_mysql55(
+                    &mysql_inspector,
+                    &mysql_db,
+                    "pk_bypass_src",
+                )
+                .await?;
+                let mut bypass_map = BTreeMap::new();
+                bypass_map.insert(
+                    (mysql_db.clone(), "pk_bypass_src".into()),
+                    mysql_bypass_verified,
+                );
+                let mut bypass_cols = indexmap::IndexMap::new();
+                bypass_cols.insert(
+                    "id".into(),
+                    ColumnMappingConfig {
+                        target: None,
+                        source_type: Some("bigint".into()),
+                        target_type: "bigint".into(),
+                        nullable: Some(false),
+                        default_value: None,
+                        tinyint_as_bool: None,
+                        zero_date_policy: None,
+                        charset_policy: None,
+                        decimal_overflow_policy: None,
+                        timezone: None,
+                    },
+                );
+                pk_cfg.tables.clear();
+                pk_cfg.tables.insert(
+                    "bypass".into(),
+                    TableConfig {
+                        source: "pk_bypass_src".into(),
+                        target: "pk_bypass_pg".into(),
+                        primary_key: vec!["id".into()],
+                        columns: bypass_cols,
+                        ..base_tbl_cfg.clone()
+                    },
+                );
+                let bypass_err = inspector
+                    .preflight_config(
+                        &pk_cfg,
+                        Some(&bypass_map),
+                        &PgPreflightOptions::default(),
+                        StringPkEquivalenceOptions {
+                            allow_compatible_no_pad_aliases: true,
+                        },
+                    )
+                    .await;
+                ensure!(
+                    matches!(bypass_err, Err(SyncError::SchemaMismatch(_))),
+                    "config remapping primary_key to non-string column must reject against actual string PK, got {bypass_err:?}"
+                );
+
+                // 5. Real MySQL `VARBINARY(32)` PK (`pk_mysql_rawbin`) inspected via MySql55MetadataInspector:
+                //    - wrong schema key MUST reject;
+                //    - exact `(mysql_db, "pk_mysql_rawbin")` against PG `pk_bytea_ok` & `pk_c_ok` PASSES!
+                let mysql_rawbin_verified = VerifiedSourceTableSchema::inspect_mysql55(
+                    &mysql_inspector,
+                    &mysql_db,
+                    "pk_mysql_rawbin",
+                )
+                .await?;
+                let mut wrong_key_map = BTreeMap::new();
+                wrong_key_map.insert(
+                    ("wrong_db".into(), "pk_mysql_rawbin".into()),
+                    mysql_rawbin_verified.clone(),
+                );
+                let mut rawbin_cols = indexmap::IndexMap::new();
+                rawbin_cols.insert(
+                    "id".into(),
+                    ColumnMappingConfig {
+                        target: None,
+                        source_type: Some("varbinary(32)".into()),
+                        target_type: "bytea".into(),
+                        nullable: Some(false),
+                        default_value: None,
+                        tinyint_as_bool: None,
+                        zero_date_policy: None,
+                        charset_policy: None,
+                        decimal_overflow_policy: None,
+                        timezone: None,
+                    },
+                );
+                pk_cfg.tables.clear();
+                pk_cfg.tables.insert(
+                    "rawbin".into(),
+                    TableConfig {
+                        source: "pk_mysql_rawbin".into(),
+                        target: "pk_bytea_ok".into(),
+                        columns: rawbin_cols,
+                        ..base_tbl_cfg.clone()
+                    },
+                );
+                ensure!(matches!(
+                    inspector
+                        .preflight_config(
+                            &pk_cfg,
+                            Some(&wrong_key_map),
+                            &PgPreflightOptions::default(),
+                            StringPkEquivalenceOptions::default(),
+                        )
+                        .await,
+                    Err(SyncError::SchemaMismatch(_))
+                ));
+
+                let mut rawbin_map = BTreeMap::new();
+                rawbin_map.insert(
+                    (mysql_db.clone(), "pk_mysql_rawbin".into()),
+                    mysql_rawbin_verified,
+                );
+                let ok_mysql_res = inspector
+                    .preflight_config(
+                        &pk_cfg,
+                        Some(&rawbin_map),
+                        &PgPreflightOptions::default(),
+                        StringPkEquivalenceOptions::default(),
+                    )
+                    .await?;
+                ensure!(ok_mysql_res.contains_key("rawbin"));
+
+                // 6. Bidirectional PG -> PG (`driver = Postgres`): real PG `pk_c_ok` (`C`) -> `pk_c_utf8_ok` (`C.UTF-8`):
+                //    rejects under default options, succeeds under explicit `allow_compatible_no_pad_aliases = true`.
+                let mut pg_peer_cfg = pk_cfg.clone();
+                {
+                    let src_node = pg_peer_cfg.nodes.get_mut("mysql_source").unwrap();
+                    src_node.driver = DbDriver::Postgres;
+                    src_node.database = fixture.local.pg_database.clone();
+                    src_node.schema = Some(schema.to_owned());
+                }
+                pg_peer_cfg.tables.clear();
+                pg_peer_cfg.tables.insert(
+                    "pg_str".into(),
+                    TableConfig {
+                        source_schema: Some(schema.to_owned()),
+                        source: "pk_c_ok".into(),
+                        target_schema: Some(schema.to_owned()),
+                        target: "pk_c_utf8_ok".into(),
+                        primary_key: vec!["id".into()],
+                        conflict_key: None,
+                        columns: cols,
+                        ignore_columns: vec![],
+                        depends_on: vec![],
+                        deferrable_fk: false,
+                        require_explicit_columns: false,
+                        type_policy: None,
+                        conflict: Default::default(),
+                    },
+                );
+                let mut pg_src_map = BTreeMap::new();
+                pg_src_map.insert((schema.to_owned(), "pk_c_ok".into()), pg_c_verified);
+                ensure!(matches!(
+                    inspector
+                        .preflight_config(
+                            &pg_peer_cfg,
+                            Some(&pg_src_map),
+                            &PgPreflightOptions::default(),
+                            StringPkEquivalenceOptions::default(),
+                        )
+                        .await,
+                    Err(SyncError::SchemaMismatch(_))
+                ));
+                let ok_pg_res = inspector
+                    .preflight_config(
+                        &pg_peer_cfg,
+                        Some(&pg_src_map),
+                        &PgPreflightOptions::default(),
+                        StringPkEquivalenceOptions {
+                            allow_compatible_no_pad_aliases: true,
+                        },
+                    )
+                    .await?;
+                ensure!(ok_pg_res.contains_key("pg_str"));
+                mysql_conn.close().await?;
+                Ok(())
+            }
+            .await;
+
+            {
+                let mut mc = mysql_root.get_conn().await?;
+                mc.query_drop(format!("DROP DATABASE IF EXISTS `{mysql_db}`"))
+                    .await?;
+            }
+            mysql_root.disconnect().await?;
+            mysql_outcome?;
         }
 
         for bad_coll_tbl in ["pk_locale", "pk_icu_locale", "pk_nondet", "pk_bpchar"] {

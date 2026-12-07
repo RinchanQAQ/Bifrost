@@ -111,6 +111,66 @@ pub struct StringPkEquivalenceOptions {
     pub allow_compatible_no_pad_aliases: bool,
 }
 
+/// Sealed, unforgeable source-table schema metadata queried directly from a concrete connector
+/// inspector (`MySql55MetadataInspector` or `PgMetadataInspector`), binding engine driver and
+/// real primary key / collation metadata so hand-crafted or mismatched-engine schemas are rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSourceTableSchema {
+    driver: DbDriver,
+    schema: TableSchema,
+}
+
+impl VerifiedSourceTableSchema {
+    /// Queries MySQL 5.5 live metadata and seals it with `DbDriver::Mysql55`.
+    pub async fn inspect_mysql55(
+        inspector: &crate::connectors::mysql55::metadata::MySql55MetadataInspector,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<Self> {
+        let schema = inspector.inspect_table(schema_name, table_name).await?;
+        Self::from_queried(DbDriver::Mysql55, schema_name, table_name, schema)
+    }
+
+    /// Queries PostgreSQL live metadata and seals it with `DbDriver::Postgres`.
+    pub async fn inspect_postgres(
+        inspector: &PgMetadataInspector,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<Self> {
+        let schema = inspector.inspect_table(schema_name, table_name).await?;
+        Self::from_queried(DbDriver::Postgres, schema_name, table_name, schema)
+    }
+
+    fn from_queried(
+        driver: DbDriver,
+        expected_schema: &str,
+        expected_table: &str,
+        schema: TableSchema,
+    ) -> SyncResult<Self> {
+        if schema.schema_name != expected_schema || schema.table_name != expected_table {
+            return Err(SyncError::SchemaMismatch(format!(
+                "queried source table {}.{} does not match requested {expected_schema}.{expected_table}",
+                schema.schema_name, schema.table_name
+            )));
+        }
+        validate_driver_storage_engine(&driver, &schema)?;
+        Ok(Self { driver, schema })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(driver: DbDriver, schema: TableSchema) -> Self {
+        Self { driver, schema }
+    }
+
+    pub fn driver(&self) -> &DbDriver {
+        &self.driver
+    }
+
+    pub fn schema(&self) -> &TableSchema {
+        &self.schema
+    }
+}
+
 /// Metadata inspector for PostgreSQL 18.7 endpoints.
 #[derive(Clone)]
 pub struct PgMetadataInspector {
@@ -704,15 +764,17 @@ impl PgMetadataInspector {
         .await
     }
 
-    /// Preflights one configured table with live-queried peer schemas keyed strictly by full
-    /// qualified `(source_schema, source_table)`. Never synthesizes peer collation metadata.
+    /// Preflights one configured table against real sealed peer schemas queried via
+    /// [`VerifiedSourceTableSchema`] keyed strictly by `(source_schema, source_table)`.
+    /// Rejects hand-crafted/unverified schemas, mismatched source drivers, and any config PK
+    /// mapping that deviates from actual endpoint primary keys.
     pub async fn preflight_table_for_config_with_sources(
         &self,
         config: &SyncConfig,
         schema_name: &str,
         table_name: &str,
         allow_secondary_unique_swap: bool,
-        source_schemas: Option<&BTreeMap<(String, String), TableSchema>>,
+        source_schemas: Option<&BTreeMap<(String, String), VerifiedSourceTableSchema>>,
         equivalence_options: StringPkEquivalenceOptions,
     ) -> SyncResult<PgTableMetadata> {
         let meta = self.inspect_table_detail(schema_name, table_name).await?;
@@ -746,21 +808,22 @@ impl PgMetadataInspector {
                 )?;
             }
         }
-        if !matched_mapping && table_has_pg_string_pk(&meta) {
+        if !matched_mapping && (table_has_pg_string_pk(&meta) || source_schemas.is_some()) {
             return Err(SyncError::SchemaMismatch(format!(
-                "PostgreSQL string-PK table {schema_name}.{table_name} has no matching table mapping in SyncConfig; cannot verify cross-engine collation without queried source metadata"
+                "PostgreSQL table {schema_name}.{table_name} has no matching table mapping in SyncConfig; cannot verify primary keys and cross-engine collation"
             )));
         }
         Ok(meta)
     }
 
-    /// Runs startup preflight across EVERY table in `SyncConfig`, enforcing cross-engine string
-    /// primary-key collation equivalence strictly against live-queried `source_schemas` keyed by
-    /// `(source_schema, source_table)`. Fails closed when string-PK tables lack real peer metadata.
+    /// Runs startup preflight across EVERY table in `SyncConfig`, enforcing exact PK alignment and
+    /// cross-engine string primary-key collation equivalence strictly against live-queried
+    /// [`VerifiedSourceTableSchema`] entries keyed by `(source_schema, source_table)`.
+    /// Fails closed when verified peer metadata is missing or comes from a mismatched driver.
     pub async fn preflight_config(
         &self,
         config: &SyncConfig,
-        source_schemas: Option<&BTreeMap<(String, String), TableSchema>>,
+        source_schemas: Option<&BTreeMap<(String, String), VerifiedSourceTableSchema>>,
         table_options: &PgPreflightOptions,
         equivalence_options: StringPkEquivalenceOptions,
     ) -> SyncResult<BTreeMap<String, PgTableMetadata>> {
@@ -1178,6 +1241,75 @@ fn table_has_pg_string_pk(meta: &PgTableMetadata) -> bool {
     })
 }
 
+fn validate_driver_storage_engine(driver: &DbDriver, schema: &TableSchema) -> SyncResult<()> {
+    match driver {
+        DbDriver::Mysql55 => match schema.storage_engine.as_deref() {
+            Some(engine) if !engine.eq_ignore_ascii_case("postgresql") => Ok(()),
+            other => Err(SyncError::SchemaMismatch(format!(
+                "MySQL 5.5 source table {}.{} has incompatible storage_engine {other:?}",
+                schema.schema_name, schema.table_name
+            ))),
+        },
+        DbDriver::Postgres => match schema.storage_engine.as_deref() {
+            Some(engine) if engine.eq_ignore_ascii_case("postgresql") => Ok(()),
+            other => Err(SyncError::SchemaMismatch(format!(
+                "PostgreSQL source table {}.{} has incompatible storage_engine {other:?}",
+                schema.schema_name, schema.table_name
+            ))),
+        },
+        DbDriver::Unsupported(name) => Err(SyncError::UnsupportedOperation(format!(
+            "unsupported source database driver {name:?} for {}.{}",
+            schema.schema_name, schema.table_name
+        ))),
+    }
+}
+
+fn is_source_string_type(col: &ColumnSchema) -> bool {
+    if col.collation.is_some() || col.character_set.is_some() {
+        return true;
+    }
+    let dt = col.data_type.to_ascii_lowercase();
+    let base = dt.split('(').next().unwrap_or(dt.as_str()).trim();
+    matches!(
+        base,
+        "char"
+            | "nchar"
+            | "varchar"
+            | "nvarchar"
+            | "character"
+            | "character varying"
+            | "bpchar"
+            | "text"
+            | "tinytext"
+            | "mediumtext"
+            | "longtext"
+            | "enum"
+            | "set"
+            | "citext"
+    )
+}
+
+fn resolve_expected_source_driver<'a>(
+    peer_node: Option<&'a NodeConfig>,
+    table_cfg: &TableConfig,
+) -> SyncResult<&'a DbDriver> {
+    match peer_node {
+        Some(node) => {
+            if matches!(node.driver, DbDriver::Unsupported(_)) {
+                return Err(SyncError::UnsupportedOperation(format!(
+                    "unsupported peer database driver {:?} for table {:?}",
+                    node.driver, table_cfg.source
+                )));
+            }
+            Ok(&node.driver)
+        }
+        None => Err(SyncError::ConfigurationError(format!(
+            "cannot resolve source driver for table {:?}: missing source node configuration",
+            table_cfg.source
+        ))),
+    }
+}
+
 fn resolve_expected_source_schema<'a>(
     peer_node: Option<&'a NodeConfig>,
     table_cfg: &'a TableConfig,
@@ -1205,10 +1337,10 @@ fn validate_configured_table_string_pks(
     peer_node: Option<&NodeConfig>,
     table_cfg: &TableConfig,
     pg_meta: &PgTableMetadata,
-    source_schemas: Option<&BTreeMap<(String, String), TableSchema>>,
+    source_schemas: Option<&BTreeMap<(String, String), VerifiedSourceTableSchema>>,
     equivalence_options: StringPkEquivalenceOptions,
 ) -> SyncResult<()> {
-    let mapped_pks = table_cfg.mapped_primary_key();
+    let expected_src_driver = resolve_expected_source_driver(peer_node, table_cfg)?;
     let expected_src_schema = resolve_expected_source_schema(peer_node, table_cfg)?;
     let qualified_pg_tbl = format!(
         "{}.{}",
@@ -1216,14 +1348,84 @@ fn validate_configured_table_string_pks(
     );
     let qualified_src_tbl = format!("{expected_src_schema}.{}", table_cfg.source);
 
-    for (idx, target_pk_col) in mapped_pks.iter().enumerate() {
+    // Step 1: Verify the configured PK mapping matches the ACTUAL PostgreSQL primary key
+    // in exact column set and order so remapping to non-string columns can NEVER bypass checks.
+    let mapped_cfg_pks = table_cfg.mapped_primary_key();
+    if mapped_cfg_pks != pg_meta.schema.primary_key {
+        return Err(SyncError::SchemaMismatch(format!(
+            "configured primary key mapping {:?} -> {mapped_cfg_pks:?} does not match actual PostgreSQL primary key {:?} on {qualified_pg_tbl}",
+            table_cfg.primary_key, pg_meta.schema.primary_key
+        )));
+    }
+
+    // Step 2: Require live-queried sealed peer metadata matched strictly by `(source_schema, source_table)`
+    // AND matching the configured source engine driver (never synthesize or accept forged schemas).
+    let Some(schema_map) = source_schemas else {
+        return Err(SyncError::SchemaMismatch(format!(
+            "preflight for {qualified_src_tbl} -> {qualified_pg_tbl} requires live-queried VerifiedSourceTableSchema metadata (cannot synthesize)"
+        )));
+    };
+    let lookup_key = (expected_src_schema.to_owned(), table_cfg.source.clone());
+    let Some(verified_src) = schema_map.get(&lookup_key) else {
+        return Err(SyncError::SchemaMismatch(format!(
+            "live-queried source metadata missing full qualified table {qualified_src_tbl}"
+        )));
+    };
+    if &verified_src.driver != expected_src_driver {
+        return Err(SyncError::SchemaMismatch(format!(
+            "source metadata driver {:?} for {qualified_src_tbl} does not match configured source node driver {:?}",
+            verified_src.driver, expected_src_driver
+        )));
+    }
+    validate_driver_storage_engine(expected_src_driver, &verified_src.schema)?;
+
+    let src_tbl = &verified_src.schema;
+    if src_tbl.schema_name != expected_src_schema || src_tbl.table_name != table_cfg.source {
+        return Err(SyncError::SchemaMismatch(format!(
+            "queried source metadata {}.{} does not match expected qualified table {qualified_src_tbl}",
+            src_tbl.schema_name, src_tbl.table_name
+        )));
+    }
+
+    // Step 3: Verify configured `primary_key` matches the ACTUAL queried source primary key
+    // in exact column set and order, and both endpoints align in PK length.
+    if table_cfg.primary_key != src_tbl.primary_key {
+        return Err(SyncError::SchemaMismatch(format!(
+            "configured source primary key {:?} does not match actual queried primary key {:?} on {qualified_src_tbl}",
+            table_cfg.primary_key, src_tbl.primary_key
+        )));
+    }
+    if src_tbl.primary_key.len() != pg_meta.schema.primary_key.len() {
+        return Err(SyncError::SchemaMismatch(format!(
+            "queried source PK {:?} on {qualified_src_tbl} length differs from PostgreSQL PK {:?} on {qualified_pg_tbl}",
+            src_tbl.primary_key, pg_meta.schema.primary_key
+        )));
+    }
+
+    // Step 4: Validate string PK collation equivalence strictly over the ACTUAL PK columns on both sides.
+    for (src_pk_name, target_pk_col) in src_tbl
+        .primary_key
+        .iter()
+        .zip(pg_meta.schema.primary_key.iter())
+    {
+        let expected_mapped_target = table_cfg
+            .columns
+            .get(src_pk_name)
+            .map(|c| c.target_column_name(src_pk_name))
+            .unwrap_or(src_pk_name.as_str());
+        if expected_mapped_target != target_pk_col {
+            return Err(SyncError::SchemaMismatch(format!(
+                "configured column mapping maps source PK {qualified_src_tbl}.{src_pk_name} to {expected_mapped_target:?}, expected actual PostgreSQL PK column {qualified_pg_tbl}.{target_pk_col}"
+            )));
+        }
+
         let mut pg_matches = pg_meta
             .column_details
             .iter()
             .filter(|c| &c.column.name == target_pk_col);
         let Some(pg_detail) = pg_matches.next() else {
             return Err(SyncError::SchemaMismatch(format!(
-                "configured primary key column {qualified_pg_tbl}.{target_pk_col} missing on PostgreSQL table"
+                "actual primary key column {qualified_pg_tbl}.{target_pk_col} missing in PostgreSQL column metadata"
             )));
         };
         if pg_matches.next().is_some() {
@@ -1231,39 +1433,11 @@ fn validate_configured_table_string_pks(
                 "ambiguous PostgreSQL primary key column {qualified_pg_tbl}.{target_pk_col}"
             )));
         }
-        if !is_pg_string_type(&pg_detail.udt_name, &pg_detail.column.data_type) {
-            continue;
-        }
-        let Some(src_pk_name) = table_cfg.primary_key.get(idx) else {
-            return Err(SyncError::SchemaMismatch(format!(
-                "table mapping {qualified_pg_tbl} lacks matching source PK column at index {idx}"
-            )));
-        };
-
-        // Never synthesize peer collation from config defaults: require real queried source metadata
-        // matched strictly by full qualified `(source_schema, source_table, source_column)`.
-        let Some(schema_map) = source_schemas else {
-            return Err(SyncError::SchemaMismatch(format!(
-                "string PK equivalence check for {qualified_src_tbl}.{src_pk_name} -> {qualified_pg_tbl}.{target_pk_col} requires live-queried source table metadata (cannot synthesize)"
-            )));
-        };
-        let lookup_key = (expected_src_schema.to_owned(), table_cfg.source.clone());
-        let Some(src_tbl) = schema_map.get(&lookup_key) else {
-            return Err(SyncError::SchemaMismatch(format!(
-                "live-queried source metadata missing full qualified table {qualified_src_tbl} required for string PK check"
-            )));
-        };
-        if src_tbl.schema_name != expected_src_schema || src_tbl.table_name != table_cfg.source {
-            return Err(SyncError::SchemaMismatch(format!(
-                "queried source metadata {}.{} does not match expected qualified table {qualified_src_tbl}",
-                src_tbl.schema_name, src_tbl.table_name
-            )));
-        }
 
         let mut src_matches = src_tbl.columns.iter().filter(|c| &c.name == src_pk_name);
         let Some(src_col) = src_matches.next() else {
             return Err(SyncError::SchemaMismatch(format!(
-                "configured source PK column {qualified_src_tbl}.{src_pk_name} missing in queried source table"
+                "actual source PK column {qualified_src_tbl}.{src_pk_name} missing in queried source table"
             )));
         };
         if src_matches.next().is_some() {
@@ -1271,7 +1445,15 @@ fn validate_configured_table_string_pks(
                 "ambiguous source PK column {qualified_src_tbl}.{src_pk_name}"
             )));
         }
-        check_string_pk_equivalence(src_col, pg_detail, equivalence_options)?;
+
+        if is_pg_string_type(&pg_detail.udt_name, &pg_detail.column.data_type) {
+            check_string_pk_equivalence(src_col, pg_detail, equivalence_options)?;
+        } else if is_source_string_type(src_col) {
+            return Err(SyncError::SchemaMismatch(format!(
+                "source PK column {qualified_src_tbl}.{src_pk_name} is string type {:?} (collation={:?}), cannot map onto non-string PostgreSQL PK {qualified_pg_tbl}.{target_pk_col} ({})",
+                src_col.data_type, src_col.collation, pg_detail.udt_name
+            )));
+        }
     }
     Ok(())
 }
@@ -1657,7 +1839,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_string_pk_never_synthesizes_and_requires_qualified_match() {
+    fn preflight_string_pk_enforces_engine_binding_pk_alignment_and_qualified_match() {
         let mut cfg = SyncConfig::load_from_str(include_str!("../../../config.example.toml"))
             .expect("load example config");
         cfg.tables.clear();
@@ -1681,14 +1863,19 @@ mod tests {
         );
         let mut meta = sample_meta();
         meta.schema.primary_key = vec!["code".into()];
-        let tbl_cfg = cfg.tables.get("orders").unwrap();
-        let peer = cfg.source_node();
+        let tbl_cfg = cfg.tables.get("orders").unwrap().clone();
 
-        // Missing source_schemas MUST fail closed rather than synthesize MySQL collation.
+        // 1. Switch config source node to Postgres so C.UTF-8 PG metadata is valid for engine=Postgres.
+        let mut pg_peer_cfg = cfg.clone();
+        pg_peer_cfg.nodes.get_mut("mysql_source").unwrap().driver = DbDriver::Postgres;
+        let pg_peer = pg_peer_cfg.source_node();
+        let mysql_peer = cfg.source_node();
+
+        // Missing source_schemas MUST fail closed rather than synthesize.
         assert!(matches!(
             validate_configured_table_string_pks(
-                peer,
-                tbl_cfg,
+                pg_peer,
+                &tbl_cfg,
                 &meta,
                 None,
                 StringPkEquivalenceOptions::default()
@@ -1696,35 +1883,60 @@ mod tests {
             Err(SyncError::SchemaMismatch(_))
         ));
 
-        // Wrong source schema with same table name MUST be rejected.
-        let mut wrong_schema_map = BTreeMap::new();
-        wrong_schema_map.insert(
-            ("other_db".into(), "orders".into()),
-            TableSchema {
-                schema_name: "other_db".into(),
-                table_name: "orders".into(),
-                storage_engine: Some("postgresql".into()),
-                columns: vec![ColumnSchema {
-                    name: "code".into(),
-                    data_type: "varchar".into(),
-                    nullable: false,
-                    unsigned: false,
-                    max_length: Some(64),
-                    precision: None,
-                    scale: None,
-                    character_set: Some("UTF8".into()),
-                    collation: Some("C.UTF-8".into()),
-                    default_expression: None,
-                }],
-                primary_key: vec!["code".into()],
-                unique_constraints: vec![],
-                foreign_keys: vec![],
-            },
+        let pg_src_schema = TableSchema {
+            schema_name: "source_db".into(),
+            table_name: "orders".into(),
+            storage_engine: Some("postgresql".into()),
+            columns: vec![ColumnSchema {
+                name: "code".into(),
+                data_type: "varchar".into(),
+                nullable: false,
+                unsigned: false,
+                max_length: Some(64),
+                precision: None,
+                scale: None,
+                character_set: Some("UTF8".into()),
+                collation: Some("C.UTF-8".into()),
+                default_expression: None,
+            }],
+            primary_key: vec!["code".into()],
+            unique_constraints: vec![],
+            foreign_keys: vec![],
+        };
+
+        // 2. Feeding PG source metadata into a Mysql55 source config MUST reject (engine mismatch!).
+        let mut pg_sealed_map = BTreeMap::new();
+        pg_sealed_map.insert(
+            ("source_db".into(), "orders".into()),
+            VerifiedSourceTableSchema::for_test(DbDriver::Postgres, pg_src_schema.clone()),
         );
         assert!(matches!(
             validate_configured_table_string_pks(
-                peer,
-                tbl_cfg,
+                mysql_peer,
+                &tbl_cfg,
+                &meta,
+                Some(&pg_sealed_map),
+                StringPkEquivalenceOptions::default()
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        // 3. Wrong source schema with same table name MUST be rejected.
+        let mut wrong_schema_map = BTreeMap::new();
+        wrong_schema_map.insert(
+            ("other_db".into(), "orders".into()),
+            VerifiedSourceTableSchema::for_test(
+                DbDriver::Postgres,
+                TableSchema {
+                    schema_name: "other_db".into(),
+                    ..pg_src_schema.clone()
+                },
+            ),
+        );
+        assert!(matches!(
+            validate_configured_table_string_pks(
+                pg_peer,
+                &tbl_cfg,
                 &meta,
                 Some(&wrong_schema_map),
                 StringPkEquivalenceOptions::default()
@@ -1732,22 +1944,108 @@ mod tests {
             Err(SyncError::SchemaMismatch(_))
         ));
 
-        // Exact qualified `(source_db, orders, code)` with NO PAD C.UTF-8 passes.
-        let mut exact_map = BTreeMap::new();
-        exact_map.insert(
+        // 4. Attempting to bypass string PK check by pointing config primary_key to an existing
+        //    non-string column (`id`) while actual DB PK is `code` MUST fail!
+        let mut bypass_cfg = tbl_cfg.clone();
+        bypass_cfg.primary_key = vec!["id".into()];
+        assert!(matches!(
+            validate_configured_table_string_pks(
+                pg_peer,
+                &bypass_cfg,
+                &meta,
+                Some(&pg_sealed_map),
+                StringPkEquivalenceOptions::default()
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        // 5. Exact qualified Postgres->Postgres `(source_db, orders, code)` with NO PAD C.UTF-8 passes.
+        assert!(
+            validate_configured_table_string_pks(
+                pg_peer,
+                &tbl_cfg,
+                &meta,
+                Some(&pg_sealed_map),
+                StringPkEquivalenceOptions::default()
+            )
+            .is_ok()
+        );
+
+        // 6. Real MySQL 5.5 InnoDB `utf8mb4_bin` (PAD SPACE) MUST reject against PG `C.UTF-8`,
+        //    whereas MySQL 5.5 `VARBINARY(64)` passes against PG `C.UTF-8`.
+        let mut mysql_bin_str_map = BTreeMap::new();
+        mysql_bin_str_map.insert(
             ("source_db".into(), "orders".into()),
-            TableSchema {
-                schema_name: "source_db".into(),
-                table_name: "orders".into(),
-                ..wrong_schema_map.values().next().unwrap().clone()
-            },
+            VerifiedSourceTableSchema::for_test(
+                DbDriver::Mysql55,
+                TableSchema {
+                    schema_name: "source_db".into(),
+                    table_name: "orders".into(),
+                    storage_engine: Some("InnoDB".into()),
+                    columns: vec![ColumnSchema {
+                        name: "code".into(),
+                        data_type: "varchar".into(),
+                        nullable: false,
+                        unsigned: false,
+                        max_length: Some(64),
+                        precision: None,
+                        scale: None,
+                        character_set: Some("utf8mb4".into()),
+                        collation: Some("utf8mb4_bin".into()),
+                        default_expression: None,
+                    }],
+                    primary_key: vec!["code".into()],
+                    unique_constraints: vec![],
+                    foreign_keys: vec![],
+                },
+            ),
+        );
+        assert!(matches!(
+            validate_configured_table_string_pks(
+                mysql_peer,
+                &tbl_cfg,
+                &meta,
+                Some(&mysql_bin_str_map),
+                StringPkEquivalenceOptions {
+                    allow_compatible_no_pad_aliases: true,
+                }
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        let mut mysql_varbinary_map = BTreeMap::new();
+        mysql_varbinary_map.insert(
+            ("source_db".into(), "orders".into()),
+            VerifiedSourceTableSchema::for_test(
+                DbDriver::Mysql55,
+                TableSchema {
+                    schema_name: "source_db".into(),
+                    table_name: "orders".into(),
+                    storage_engine: Some("InnoDB".into()),
+                    columns: vec![ColumnSchema {
+                        name: "code".into(),
+                        data_type: "varbinary".into(),
+                        nullable: false,
+                        unsigned: false,
+                        max_length: Some(64),
+                        precision: None,
+                        scale: None,
+                        character_set: None,
+                        collation: None,
+                        default_expression: None,
+                    }],
+                    primary_key: vec!["code".into()],
+                    unique_constraints: vec![],
+                    foreign_keys: vec![],
+                },
+            ),
         );
         assert!(
             validate_configured_table_string_pks(
-                peer,
-                tbl_cfg,
+                mysql_peer,
+                &tbl_cfg,
                 &meta,
-                Some(&exact_map),
+                Some(&mysql_varbinary_map),
                 StringPkEquivalenceOptions::default()
             )
             .is_ok()
