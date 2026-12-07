@@ -2900,8 +2900,8 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 "a configured table missing from the upgrade must fail closed, got {config_omitted:?}"
             );
 
-            // M5: an installer that cannot see registered triggers (no TRIGGER privilege on
-            // items_b) must fail closed instead of skipping them.
+            // M5: the inventory is only complete if the installer provably sees every trigger on
+            // the server. Accounts that might miss triggers in some schema fail closed.
             let low = format!("lp{:010x}", db.timestamp & 0x00_ffff_ffff);
             db.admin
                 .query_drop(format!("CREATE USER '{low}'@'%' IDENTIFIED BY '{password}'"))
@@ -2913,32 +2913,37 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                         db.quoted
                     ))
                     .await?;
-                db.admin
-                    .query_drop(format!("GRANT TRIGGER ON {}.items TO '{low}'@'%'", db.quoted))
-                    .await?;
-                let mut low_conn = Conn::new(
-                    OptsBuilder::default()
-                        .ip_or_hostname(&db.local.mysql_host)
-                        .tcp_port(db.local.mysql_port)
-                        .prefer_socket(false)
-                        .db_name(Some(&db.schema))
-                        .user(Some(&low))
-                        .pass(Some(&password)),
-                )
-                .await?;
-                let hidden = bi_mgr
-                    .upgrade_pipeline_one_way_to_bidirectional(
-                        &mut low_conn,
-                        &targets,
-                        &plan,
-                        &configured,
-                    )
-                    .await;
-                let _ = low_conn.disconnect().await;
-                ensure!(
-                    matches!(&hidden, Err(TriggerError::Sync(SyncError::SchemaMismatch(message))) if message.contains("not visible")),
-                    "registered triggers hidden from the installer must fail closed, got {hidden:?}"
-                );
+                let low_opts = OptsBuilder::default()
+                    .ip_or_hostname(&db.local.mysql_host)
+                    .tcp_port(db.local.mysql_port)
+                    .prefer_socket(false)
+                    .db_name(Some(&db.schema))
+                    .user(Some(&low))
+                    .pass(Some(&password));
+                for (grant, expected) in [
+                    // Table-level TRIGGER only: items_b's registered triggers would be hidden.
+                    (format!("GRANT TRIGGER ON {}.items TO '{low}'@'%'", db.quoted), "TRIGGER ON *.*"),
+                    // Schema-wide TRIGGER without SHOW DATABASES cannot rule out other schemas.
+                    (format!("GRANT TRIGGER ON {}.* TO '{low}'@'%'", db.quoted), "TRIGGER ON *.*"),
+                    // SHOW DATABASES reveals other schemas whose triggers stay hidden.
+                    (format!("GRANT SHOW DATABASES ON *.* TO '{low}'@'%'"), "cannot see triggers in"),
+                ] {
+                    db.admin.query_drop(grant).await?;
+                    let mut low_conn = Conn::new(low_opts.clone()).await?;
+                    let hidden = bi_mgr
+                        .upgrade_pipeline_one_way_to_bidirectional(
+                            &mut low_conn,
+                            &targets,
+                            &plan,
+                            &configured,
+                        )
+                        .await;
+                    let _ = low_conn.disconnect().await;
+                    ensure!(
+                        matches!(&hidden, Err(TriggerError::Sync(SyncError::AuthenticationError(message))) if message.contains(expected)),
+                        "an installer with incomplete trigger visibility must fail closed ({expected}), got {hidden:?}"
+                    );
+                }
                 Ok(())
             }
             .await;
@@ -2948,6 +2953,48 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .await
                 .context("drop low-privilege installer");
             finish_fixture(low_result, low_cleanup)?;
+
+            // M5: an unregistered legacy `bifrost_` trigger in ANY other schema that writes this
+            // pipeline's Outbox is found by the server-wide scan.
+            let stray_schema = format!("{}_x", db.schema);
+            let stray_quoted = MySql55Dialect.quote_identifier(&stray_schema)?;
+            db.admin
+                .query_drop(format!("CREATE DATABASE {stray_quoted}"))
+                .await?;
+            let stray_result: Result<()> = async {
+                db.admin
+                    .query_drop(format!(
+                        "CREATE TABLE {stray_quoted}.`stray_items` (id BIGINT NOT NULL PRIMARY KEY) ENGINE=InnoDB"
+                    ))
+                    .await?;
+                db.admin
+                    .query_drop(format!(
+                        "CREATE TRIGGER {stray_quoted}.`bifrost_stray_items_legacy_i` AFTER INSERT ON {stray_quoted}.`stray_items` \
+                         FOR EACH ROW INSERT INTO {}.`sync_outbox` (`table_name`, `op_type`) VALUES ('stray_items', 'I')",
+                        db.quoted
+                    ))
+                    .await?;
+                let stray = bi_mgr
+                    .upgrade_pipeline_one_way_to_bidirectional(
+                        &mut install,
+                        &targets,
+                        &plan,
+                        &configured,
+                    )
+                    .await;
+                ensure!(
+                    matches!(&stray, Err(TriggerError::Sync(SyncError::SchemaMismatch(message))) if message.contains("bifrost_stray_items_legacy_i")),
+                    "a hidden legacy trigger in another schema must be detected, got {stray:?}"
+                );
+                Ok(())
+            }
+            .await;
+            let stray_cleanup = db
+                .admin
+                .query_drop(format!("DROP DATABASE {stray_quoted}"))
+                .await
+                .context("drop stray trigger schema");
+            finish_fixture(stray_result, stray_cleanup)?;
             let no_switch: Option<u64> = install
                 .query_first("SELECT source_generation FROM sync_outbox_meta WHERE id = 1")
                 .await?;

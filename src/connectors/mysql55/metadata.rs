@@ -923,7 +923,7 @@ pub(crate) fn require_grants(
     Ok(())
 }
 
-fn grants_privilege(grant: &str, schema: &str, table: &str, privilege: &str) -> bool {
+pub(crate) fn grants_privilege(grant: &str, schema: &str, table: &str, privilege: &str) -> bool {
     let Some(grant) = grant.strip_prefix("GRANT ") else {
         return false;
     };

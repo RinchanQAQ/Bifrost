@@ -1596,6 +1596,7 @@ impl TriggerManager {
         configured: &ConfiguredCaptureTables,
         schemas: &BTreeSet<String>,
     ) -> TriggerResult<CaptureInventory> {
+        require_complete_trigger_visibility(conn).await?;
         let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
         let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
             .query(format!(
@@ -1652,34 +1653,41 @@ impl TriggerManager {
                 live,
             });
         }
+        // Every schema on the server is scanned. Visibility was proven complete above, so a
+        // trigger missing here really does not exist. Outside this pipeline's own schemas, a
+        // `bifrost_` trigger belongs to this inventory when it writes this pipeline's Outbox;
+        // other installations on a shared server keep their own Outbox.
         let mut unregistered = Vec::new();
-        for schema in &scan_schemas {
-            let live_triggers: Vec<TriggerInfo> = conn
-                .exec_map(
-                    format!(
-                        "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
-                         WHERE BINARY TRIGGER_SCHEMA = BINARY ? ORDER BY TRIGGER_NAME"
-                    ),
-                    (schema,),
-                    trigger_from_row,
-                )
-                .await
-                .map_err(|e| database("scan live Bifrost triggers for capture inventory", e))?;
-            for trigger in live_triggers {
-                if !trigger.name.starts_with(TRIGGER_NAME_PREFIX) {
-                    continue;
-                }
-                let key = (trigger.schema_name.clone(), trigger.name.clone());
-                if foreign.contains(&key)
-                    || registered
-                        .iter()
-                        .any(|r| r.trigger_schema == key.0 && r.trigger_name == key.1)
-                {
-                    continue;
-                }
-                tables.insert((trigger.table_schema.clone(), trigger.table_name.clone()));
-                unregistered.push(trigger);
+        let live_triggers: Vec<TriggerInfo> = conn
+            .exec_map(
+                format!(
+                    "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
+                     ORDER BY TRIGGER_SCHEMA, TRIGGER_NAME"
+                ),
+                (),
+                trigger_from_row,
+            )
+            .await
+            .map_err(|e| database("scan all live Bifrost triggers for capture inventory", e))?;
+        for trigger in live_triggers {
+            if !trigger.name.starts_with(TRIGGER_NAME_PREFIX) {
+                continue;
             }
+            let key = (trigger.schema_name.clone(), trigger.name.clone());
+            if foreign.contains(&key)
+                || registered
+                    .iter()
+                    .any(|r| r.trigger_schema == key.0 && r.trigger_name == key.1)
+            {
+                continue;
+            }
+            if !scan_schemas.contains(&trigger.schema_name)
+                && !writes_outbox(&trigger.definition, &self.outbox_schema)
+            {
+                continue;
+            }
+            tables.insert((trigger.table_schema.clone(), trigger.table_name.clone()));
+            unregistered.push(trigger);
         }
         let upgrade_state_exists: Option<u8> = conn
             .exec_first(
@@ -2985,6 +2993,71 @@ fn registration_belongs_to_pipeline(scope: &EventScope, registered: &[u8]) -> bo
     })
 }
 
+/// MySQL shows a trigger in `INFORMATION_SCHEMA.TRIGGERS` only to accounts with TRIGGER on its
+/// table. The inventory is complete only if the account provably sees every trigger on the
+/// server: TRIGGER on `*.*`, or SHOW DATABASES on `*.*` plus schema-wide TRIGGER on every
+/// listed schema. Anything less fails closed and names the missing privileges.
+async fn require_complete_trigger_visibility(conn: &mut Conn) -> TriggerResult<()> {
+    let grants: Vec<String> = conn
+        .query("SHOW GRANTS")
+        .await
+        .map_err(|e| database("read installer grants for trigger visibility", e))?;
+    let schemas: Vec<String> = conn
+        .query("SHOW DATABASES")
+        .await
+        .map_err(|e| database("list schemas for trigger visibility", e))?;
+    check_trigger_visibility(&grants, &schemas).map_err(Into::into)
+}
+
+fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult<()> {
+    use super::metadata::grants_privilege;
+    // Names no real table, so only global or schema-wide grants can match.
+    const ANY_TABLE: &str = "#bifrost any table#";
+    const NO_SCHEMA: &str = "#bifrost no schema#";
+    let global = |privilege: &str| {
+        grants
+            .iter()
+            .any(|grant| grants_privilege(grant, NO_SCHEMA, ANY_TABLE, privilege))
+    };
+    if global("TRIGGER") {
+        return Ok(());
+    }
+    if !global("SHOW DATABASES") {
+        return Err(SyncError::AuthenticationError(
+            "the capture installer must see every trigger on the server: grant TRIGGER ON *.* (or SHOW DATABASES ON *.* plus TRIGGER on every schema)".into(),
+        ));
+    }
+    let hidden: Vec<&String> = schemas
+        .iter()
+        .filter(|schema| {
+            !matches!(
+                schema.as_str(),
+                "information_schema" | "performance_schema" | "mysql"
+            )
+        })
+        .filter(|schema| {
+            !grants
+                .iter()
+                .any(|grant| grants_privilege(grant, schema, ANY_TABLE, "TRIGGER"))
+        })
+        .collect();
+    if !hidden.is_empty() {
+        return Err(SyncError::AuthenticationError(format!(
+            "the capture installer cannot see triggers in {hidden:?}: grant TRIGGER ON *.* or TRIGGER on each of these schemas"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a trigger body writes `outbox_schema`.`sync_outbox` (identifier quoting ignored).
+fn writes_outbox(definition: &str, outbox_schema: &str) -> bool {
+    let compact: String = definition
+        .chars()
+        .filter(|c| *c != '`' && !c.is_whitespace())
+        .collect();
+    compact.contains(&format!("{outbox_schema}.{OUTBOX_TABLE}"))
+}
+
 /// Identity recorded in a registry fingerprint (see [`fingerprint_bytes_with_tag`]).
 struct RegistrationIdentity {
     tag: u8,
@@ -4171,6 +4244,69 @@ mod tests {
         assert!(matches_owned_registration(&scope, &actual, Some(&pending)));
         assert!(matches_registration(&scope, &actual, Some(&active)));
         assert!(matches_owned_registration(&scope, &actual, Some(&active)));
+    }
+
+    #[test]
+    fn trigger_visibility_requires_global_or_every_schema_trigger_grant() {
+        let schemas: Vec<String> = ["information_schema", "mysql", "app", "other"]
+            .map(str::to_owned)
+            .to_vec();
+        let grants = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        check_trigger_visibility(
+            &grants(&["GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'"]),
+            &schemas,
+        )
+        .unwrap();
+        check_trigger_visibility(&grants(&["GRANT TRIGGER ON *.* TO 'i'@'%'"]), &schemas).unwrap();
+        check_trigger_visibility(
+            &grants(&[
+                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
+                "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
+                "GRANT ALL PRIVILEGES ON `other`.* TO 'i'@'%'",
+            ]),
+            &schemas,
+        )
+        .unwrap();
+        for lines in [
+            // Schema-wide TRIGGER without SHOW DATABASES cannot prove there is no other schema.
+            &[
+                "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
+                "GRANT TRIGGER ON `other`.* TO 'i'@'%'",
+            ][..],
+            // A schema without TRIGGER hides its triggers.
+            &[
+                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
+                "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
+            ][..],
+            // Table-level TRIGGER is not schema-wide visibility.
+            &[
+                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
+                "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
+                "GRANT TRIGGER ON `other`.`t` TO 'i'@'%'",
+            ][..],
+        ] {
+            assert!(matches!(
+                check_trigger_visibility(&grants(lines), &schemas),
+                Err(SyncError::AuthenticationError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn outbox_writes_are_detected_regardless_of_quoting() {
+        assert!(writes_outbox(
+            "BEGIN INSERT INTO `app`.`sync_outbox` (a) VALUES (1); END",
+            "app"
+        ));
+        assert!(writes_outbox(
+            "INSERT INTO app . sync_outbox VALUES (1)",
+            "app"
+        ));
+        assert!(!writes_outbox(
+            "INSERT INTO `other`.`sync_outbox` VALUES (1)",
+            "app"
+        ));
+        assert!(!writes_outbox("INSERT INTO sync_outbox VALUES (1)", "app"));
     }
 
     #[test]
