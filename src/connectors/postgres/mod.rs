@@ -1,5 +1,6 @@
 //! PostgreSQL 18.7 connector foundation (`SPEC.md` Section 8, `PLAN.md` Milestone 3.1–3.2).
 
+pub mod acker;
 pub mod applier;
 pub mod cleanup;
 pub mod dialect;

@@ -9,12 +9,14 @@ use bifrost::config::{
 };
 use bifrost::connectors::mysql55::MySql55Connector;
 use bifrost::connectors::postgres::PostgresConnector;
+use bifrost::connectors::postgres::acker::PgAcker;
 use bifrost::connectors::postgres::lease::PgLease;
 use bifrost::connectors::postgres::outbox::{PgCaptureTable, PgMappedColumn, PgSourceScope};
 use bifrost::connectors::postgres::reader::PgReader;
 use bifrost::connectors::postgres::trigger::{PgTriggerManager, PgTriggerStatus};
+use bifrost::core::errors::SyncError;
 use bifrost::core::metadata::MappingFingerprint;
-use bifrost::core::models::{OpType, PkComponent, PkPayload, SyncValue};
+use bifrost::core::models::{EventIdentity, OpType, PkComponent, PkPayload, SyncValue};
 use bifrost::core::row_payload::{
     RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
 };
@@ -229,6 +231,14 @@ impl Fixture {
                     PRIMARY KEY (pipeline_id, source_node_id)
                 ) ENGINE=InnoDB", self.database
             )).await?;
+            conn.query_drop(format!(
+                "CREATE TABLE {}.sync_applied_events (
+                    pipeline_id VARBINARY(128) NOT NULL, source_node_id VARBINARY(128) NOT NULL,
+                    source_generation BIGINT UNSIGNED NOT NULL, event_id BIGINT UNSIGNED NOT NULL,
+                    ack_ready TINYINT UNSIGNED NOT NULL,
+                    PRIMARY KEY (pipeline_id, source_node_id, source_generation, event_id)
+                ) ENGINE=InnoDB", self.database
+            )).await?;
             conn.exec_drop(format!("INSERT INTO {}.sync_pipeline_state VALUES (?, 'pg', 'my', 7, 0, '', 0)", self.database),
                 (&self.database,)).await?;
             Ok::<_, anyhow::Error>(())
@@ -282,6 +292,25 @@ impl Fixture {
         Ok(())
     }
 
+    async fn committed_mysql_event(&self, id: u64, ready: bool) -> Result<()> {
+        let root = self.local.mysql_root_pool();
+        let mut connection = root.get_conn().await?;
+        let inserted = connection
+            .exec_drop(
+                format!(
+                    "INSERT INTO {}.sync_applied_events VALUES (?, 'pg', 7, ?, ?)
+                    ON DUPLICATE KEY UPDATE ack_ready = VALUES(ack_ready)",
+                    self.database,
+                ),
+                (&self.database, id, ready),
+            )
+            .await;
+        drop(connection);
+        root.disconnect().await?;
+        inserted?;
+        Ok(())
+    }
+
     fn triggers(&self) -> Result<PgTriggerManager> {
         Ok(PgTriggerManager::new(
             self.source.clone(),
@@ -314,6 +343,106 @@ impl Fixture {
             8,
         ))
     }
+}
+
+#[tokio::test]
+async fn acker_requires_exact_target_completion_and_locked_active_epoch() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let table = f.simple_table("item").await?;
+        f.triggers()?.install(&table).await?;
+        let target = f.mysql().await?;
+        let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
+        let reader = PgReader::new(&lease, vec![table])?;
+        let db = f.source.connect_dedicated().await?;
+        db.batch_execute("INSERT INTO public.item (id) VALUES (1), (2), (3), (4)")
+            .await?;
+        let events = reader.poll_pending(&mut lease, 4).await?;
+        let ids = events
+            .iter()
+            .map(|event| event.identity())
+            .collect::<Vec<_>>();
+        let source_status = format!(
+            "SELECT status, attempts, acked_at IS NOT NULL FROM {}.sync_outbox ORDER BY id",
+            f.schema
+        );
+        let pipeline_failure = SyncError::ConflictPending("fixture pending repair".into());
+        let mut acker = PgAcker::new(&mut lease);
+        ensure!(acker.ack_events(&ids[..1]).await.is_err());
+        f.committed_mysql_event(1, false).await?;
+        ensure!(acker.ack_events(&ids[..1]).await.is_err());
+        f.committed_mysql_event(1, true).await?;
+        ensure!(acker.ack_events(&ids[..2]).await.is_err());
+        ensure!(db.query(&source_status, &[]).await?[0].get::<_, i16>(0) == 0);
+        ensure!(acker.ack_events(&[ids[0], ids[0]]).await.is_err());
+        ensure!(
+            acker
+                .ack_events(&[EventIdentity {
+                    source_generation: 8,
+                    event_id: 1
+                }])
+                .await
+                .is_err()
+        );
+        acker.ack_events(&ids[..1]).await?;
+        acker.ack_events(&ids[..1]).await?;
+        ensure!(acker.pause(ids[0], &pipeline_failure).await.is_err());
+        acker
+            .schedule_retry(
+                ids[1],
+                std::time::Duration::from_secs(60),
+                &pipeline_failure,
+            )
+            .await?;
+        acker.pause(ids[2], &pipeline_failure).await?;
+        f.committed_mysql_event(3, true).await?;
+        ensure!(acker.ack_events(&ids[2..3]).await.is_err());
+        acker.resume(ids[2]).await?;
+        acker.dead_letter(ids[3], &pipeline_failure).await?;
+        ensure!(acker.resume(ids[3]).await.is_err());
+        let states = db.query(&source_status, &[]).await?;
+        let observed = states.iter().map(|row| {
+            (
+                row.get::<_, i16>(0),
+                row.get::<_, i32>(1),
+                row.get::<_, bool>(2),
+            )
+        });
+        ensure!(observed.eq([(1, 0, true), (0, 1, false), (0, 0, false), (2, 1, false)]));
+        let last: String = db
+            .query_one(
+                &format!(
+                    "SELECT high_water_mark::text FROM {}.sync_outbox_meta",
+                    f.schema
+                ),
+                &[],
+            )
+            .await?
+            .get(0);
+        ensure!(last == "1");
+        let dead: String = db
+            .query_one(
+                &format!("SELECT event_id::text FROM {}.sync_dead_letter", f.schema),
+                &[],
+            )
+            .await?
+            .get(0);
+        ensure!(dead == "4");
+        db.batch_execute(&format!(
+            "UPDATE {}.sync_outbox SET origin_node_id = 'my' WHERE id = 3",
+            f.schema
+        ))
+        .await?;
+        ensure!(acker.ack_events(&ids[2..3]).await.is_err());
+        let mut mysql = target.get_conn().await?;
+        mysql
+            .query_drop("UPDATE sync_pipeline_state SET lease_epoch = lease_epoch + 1")
+            .await?;
+        ensure!(acker.pause(ids[2], &pipeline_failure).await.is_err());
+        Ok(())
+    }
+    .await;
+    f.finish(outcome).await
 }
 
 fn mapping(
