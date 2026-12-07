@@ -279,6 +279,18 @@ enum ExpectedCheck {
 }
 
 impl ExpectedCheck {
+    fn column(&self) -> &'static str {
+        match self {
+            Self::PositiveU64(c)
+            | Self::NonNegativeU64(c)
+            | Self::OptionalPositiveU64(c)
+            | Self::GreaterZero(c)
+            | Self::GreaterEqualZero(c) => c,
+            Self::SingletonId => "id",
+            Self::OpType => "op_type",
+        }
+    }
+
     fn canonical_pg18_def(&self) -> String {
         match self {
             Self::PositiveU64(c) => {
@@ -844,40 +856,57 @@ pub(crate) async fn verify_system_tables_on_client(
         }
 
         // 3. Verify CHECK constraints: all checks must be convalidated=true AND conenforced=true,
-        // and each required check must exactly match its canonical PG 18 pg_get_constraintdef().
+        // and each required check must match BOTH its checked column name (via conkey -> pg_attribute
+        // attnum) AND its canonical PG 18 pg_get_constraintdef() with quotes preserved (so quoted
+        // spoof columns like `"event_id"` or `"""event_id"""` can never masquerade as `event_id`).
         let check_rows = run_pg(
             deadline,
             "verify PostgreSQL system table CHECK constraints",
             client.query(
-                "SELECT con.conname, con.convalidated, con.conenforced, pg_get_constraintdef(con.oid, true)
+                "SELECT
+                    con.conname,
+                    con.convalidated,
+                    con.conenforced,
+                    pg_get_constraintdef(con.oid, true),
+                    COALESCE(ARRAY(
+                        SELECT a.attname
+                        FROM UNNEST(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                        JOIN pg_attribute a
+                          ON a.attrelid = con.conrelid
+                         AND a.attnum = k.attnum
+                         AND NOT a.attisdropped
+                        ORDER BY k.ord
+                    ), ARRAY[]::text[]) AS checked_cols
                  FROM pg_constraint con
                  WHERE con.conrelid = $1 AND con.contype = 'c'",
                 &[&oid],
             ),
         )
         .await?;
-        let mut normalized_checks: Vec<String> = Vec::with_capacity(check_rows.len());
+        let mut verified_checks: Vec<(String, Vec<String>)> = Vec::with_capacity(check_rows.len());
         for row in check_rows {
             let conname: String = row.get(0);
             let convalidated: bool = row.get(1);
             let conenforced: bool = row.get(2);
             let def: String = row.get(3);
+            let checked_cols: Vec<String> = row.get(4);
             if !convalidated || !conenforced {
                 return Err(SyncError::SchemaMismatch(format!(
                     "system table {schema}.{} CHECK constraint {conname:?} is not valid/enforced (convalidated={convalidated}, conenforced={conenforced}): {def}",
                     spec.name
                 )));
             }
-            normalized_checks.push(normalize_pg_check_def(&def));
+            verified_checks.push((normalize_pg_check_def(&def), checked_cols));
         }
         for required in spec.required_checks {
             let expected_def = normalize_pg_check_def(&required.canonical_pg18_def());
-            if !normalized_checks
-                .iter()
-                .any(|actual| actual == &expected_def)
-            {
+            let expected_col = required.column();
+            if !verified_checks.iter().any(|(actual_def, actual_cols)| {
+                actual_def == &expected_def
+                    && actual_cols.iter().map(String::as_str).collect::<Vec<_>>() == [expected_col]
+            }) {
                 return Err(SyncError::SchemaMismatch(format!(
-                    "system table {schema}.{} lacks exact enforced CHECK constraint {expected_def:?}; observed {normalized_checks:?}",
+                    "system table {schema}.{} lacks exact enforced CHECK constraint {expected_def:?} on column {expected_col:?}; observed {verified_checks:?}",
                     spec.name
                 )));
             }
@@ -926,8 +955,56 @@ pub(crate) async fn verify_system_tables_on_client(
 }
 
 fn normalize_pg_check_def(raw: &str) -> String {
-    let unquoted = raw.replace('"', "");
-    unquoted.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Preserve quotes and quoted identifiers/literals verbatim; only collapse whitespace runs
+    // outside single- and double-quoted tokens so quoted spoof identifiers cannot match unquoted ones.
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut pending_space = false;
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            out.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push(chars.next().expect("peeked quote"));
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            out.push(ch);
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    out.push(chars.next().expect("peeked quote"));
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if ch == '\'' {
+            in_single = true;
+        } else if ch == '"' {
+            in_double = true;
+        }
+        out.push(ch);
+    }
+
+    out
 }
 
 pub(crate) fn parse_u64_numeric(text: &str, field: &str) -> SyncResult<u64> {
@@ -972,12 +1049,37 @@ mod tests {
     }
 
     #[test]
-    fn canonical_check_matching_rejects_weaker_predicates() {
+    fn canonical_check_matching_rejects_weaker_and_quoted_spoof_predicates() {
         let expected =
             normalize_pg_check_def(&ExpectedCheck::PositiveU64("event_id").canonical_pg18_def());
         assert_eq!(
             normalize_pg_check_def(
+                "CHECK (\n  event_id > 0::numeric  AND event_id <= '18446744073709551615'::numeric )"
+            ),
+            "CHECK ( event_id > 0::numeric AND event_id <= '18446744073709551615'::numeric )"
+        );
+        assert_eq!(
+            normalize_pg_check_def(
+                "CHECK (event_id > 0::numeric   AND event_id <= '18446744073709551615'::numeric)"
+            ),
+            expected
+        );
+        // Quoted spoofed identifiers MUST remain distinct (never strip double quotes).
+        assert_ne!(
+            normalize_pg_check_def(
                 "CHECK (\"event_id\" > 0::numeric AND \"event_id\" <= '18446744073709551615'::numeric)"
+            ),
+            expected
+        );
+        assert_ne!(
+            normalize_pg_check_def(
+                "CHECK (\"\"\"event_id\"\"\" > 0::numeric AND \"\"\"event_id\"\"\" <= '18446744073709551615'::numeric)"
+            ),
+            expected
+        );
+        assert_ne!(
+            normalize_pg_check_def(
+                "CHECK (\"event_id \" > 0::numeric AND \"event_id \" <= '18446744073709551615'::numeric)"
             ),
             expected
         );

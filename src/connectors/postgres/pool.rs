@@ -120,6 +120,20 @@ impl Drop for PgDedicatedConnection {
     }
 }
 
+/// Classified counts of idle connection recycle failures observed in `pre_recycle` hooks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgRecycleFailureCounts {
+    pub closed: u64,
+    pub timeout: u64,
+    pub backend: u64,
+}
+
+impl PgRecycleFailureCounts {
+    pub fn total(&self) -> u64 {
+        self.closed + self.timeout + self.backend
+    }
+}
+
 /// Manages PostgreSQL pooled connections, health verification, and single-flight reconnection.
 #[derive(Clone)]
 pub struct PgPoolManager {
@@ -133,6 +147,9 @@ pub struct PgPoolManager {
     pool_epoch: Arc<AtomicU64>,
     reconnect_count: Arc<AtomicU64>,
     evicted_count: Arc<AtomicU64>,
+    recycle_closed_failures: Arc<AtomicU64>,
+    recycle_timeout_failures: Arc<AtomicU64>,
+    recycle_backend_failures: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
 }
 
@@ -207,8 +224,19 @@ impl PgPoolManager {
             pool_epoch: Arc::new(AtomicU64::new(0)),
             reconnect_count: Arc::new(AtomicU64::new(0)),
             evicted_count: Arc::new(AtomicU64::new(0)),
+            recycle_closed_failures: Arc::new(AtomicU64::new(0)),
+            recycle_timeout_failures: Arc::new(AtomicU64::new(0)),
+            recycle_backend_failures: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn recycle_failure_counts(&self) -> PgRecycleFailureCounts {
+        PgRecycleFailureCounts {
+            closed: self.recycle_closed_failures.load(Ordering::Acquire),
+            timeout: self.recycle_timeout_failures.load(Ordering::Acquire),
+            backend: self.recycle_backend_failures.load(Ordering::Acquire),
+        }
     }
 
     pub fn node_config(&self) -> &NodeConfig {
@@ -313,10 +341,6 @@ impl PgPoolManager {
                 Err(PoolAcquireError::Saturated(err)) => {
                     // Pool saturation / wait timeout is NOT a broken connection: do not evict or rebuild.
                     return Err(err);
-                }
-                Err(PoolAcquireError::BrokenRecycle(_)) => {
-                    // Recycle timeout/failure indicates a stale broken backend connection evicted by recycle.
-                    self.evicted_count.fetch_add(1, Ordering::AcqRel);
                 }
                 Err(PoolAcquireError::CreateFailure(err)) => {
                     return Err(err);
@@ -480,10 +504,15 @@ impl PgPoolManager {
             self.runtime_pg_config.clone(),
             NoTls,
             ManagerConfig {
-                recycling_method: RecyclingMethod::Verified,
+                recycling_method: RecyclingMethod::Fast,
             },
         );
         let session = self.session.clone();
+        let pre_recycle_timeout = self.session.query_timeout;
+        let evicted_count = self.evicted_count.clone();
+        let recycle_closed_failures = self.recycle_closed_failures.clone();
+        let recycle_timeout_failures = self.recycle_timeout_failures.clone();
+        let recycle_backend_failures = self.recycle_backend_failures.clone();
         Pool::builder(manager)
             .config(deadpool_postgres::PoolConfig {
                 max_size: self.session.max_connections,
@@ -503,6 +532,62 @@ impl PgPoolManager {
                         .map_err(|err| {
                             deadpool_postgres::HookError::Message(err.to_string().into())
                         })
+                })
+            }))
+            .pre_recycle(Hook::async_fn(move |client, _metrics| {
+                let evicted_count = evicted_count.clone();
+                let recycle_closed_failures = recycle_closed_failures.clone();
+                let recycle_timeout_failures = recycle_timeout_failures.clone();
+                let recycle_backend_failures = recycle_backend_failures.clone();
+                Box::pin(async move {
+                    // deadpool 0.13.1::Pool::try_recycle swallows Manager::recycle errors and
+                    // TimeoutType::Recycle internally and returns Ok(None), so pool.get() never
+                    // exposes recycle failures to callers. Perform recycle ping/health checks here
+                    // in pre_recycle so every broken/timed-out idle connection is classified and
+                    // counted in evicted_count + recycle_*_failures before deadpool drops it.
+                    if client.is_closed() {
+                        evicted_count.fetch_add(1, Ordering::AcqRel);
+                        recycle_closed_failures.fetch_add(1, Ordering::AcqRel);
+                        tracing::warn!(
+                            target: "bifrost.pg.pool",
+                            "evicting closed idle PostgreSQL connection in pre_recycle"
+                        );
+                        return Err(deadpool_postgres::HookError::Message(
+                            "closed idle PostgreSQL connection".into(),
+                        ));
+                    }
+                    match timeout(pre_recycle_timeout, client.simple_query("")).await {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(pg_err)) => {
+                            let mapped = map_pg_error_for("PostgreSQL pool pre_recycle", &pg_err);
+                            evicted_count.fetch_add(1, Ordering::AcqRel);
+                            if pg_err.is_closed() {
+                                recycle_closed_failures.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                recycle_backend_failures.fetch_add(1, Ordering::AcqRel);
+                            }
+                            tracing::warn!(
+                                target: "bifrost.pg.pool",
+                                error = %mapped,
+                                "evicting unhealthy idle PostgreSQL connection in pre_recycle"
+                            );
+                            Err(deadpool_postgres::HookError::Message(
+                                mapped.to_string().into(),
+                            ))
+                        }
+                        Err(_) => {
+                            evicted_count.fetch_add(1, Ordering::AcqRel);
+                            recycle_timeout_failures.fetch_add(1, Ordering::AcqRel);
+                            tracing::warn!(
+                                target: "bifrost.pg.pool",
+                                timeout_ms = pre_recycle_timeout.as_millis() as u64,
+                                "evicting idle PostgreSQL connection after pre_recycle timeout"
+                            );
+                            Err(deadpool_postgres::HookError::Message(
+                                "pre_recycle ping timed out".into(),
+                            ))
+                        }
+                    }
                 })
             }))
             .build()
@@ -592,23 +677,19 @@ fn map_pg_error_for(operation: &str, err: &tokio_postgres::Error) -> SyncError {
 enum PoolAcquireError {
     Saturated(SyncError),
     CreateFailure(SyncError),
-    BrokenRecycle(SyncError),
     Fatal(SyncError),
 }
 
 impl PoolAcquireError {
     fn into_sync_error(self) -> SyncError {
         match self {
-            Self::Saturated(err)
-            | Self::CreateFailure(err)
-            | Self::BrokenRecycle(err)
-            | Self::Fatal(err) => err,
+            Self::Saturated(err) | Self::CreateFailure(err) | Self::Fatal(err) => err,
         }
     }
 }
 
-/// Maps a [`deadpool_postgres::PoolError`] to [`SyncError`], distinguishing pool wait saturation,
-/// connection creation timeouts/failures, and broken recycle evictions.
+/// Maps a [`deadpool_postgres::PoolError`] to [`SyncError`], distinguishing pool wait saturation
+/// from connection creation timeouts/failures.
 pub fn map_pool_error(err: PoolError) -> SyncError {
     classify_pool_error(err).into_sync_error()
 }
@@ -628,7 +709,12 @@ fn classify_pool_error(err: PoolError) -> PoolAcquireError {
             ))
         }
         PoolError::Timeout(TimeoutType::Recycle) => {
-            PoolAcquireError::BrokenRecycle(SyncError::ConnectionError(
+            // Note: deadpool 0.13.1::Pool::try_recycle internally swallows Manager::recycle
+            // errors and TimeoutType::Recycle (returning Ok(None) and discarding the object),
+            // so live recycle failures are tracked/classified inside build_pool()'s pre_recycle
+            // hook and never surface from pool.get(). Keep an explicit ConnectionError mapping
+            // for direct map_pool_error callers without pretending BrokenRecycle is reachable.
+            PoolAcquireError::CreateFailure(SyncError::ConnectionError(
                 "timed out verifying idle PostgreSQL connection during recycle".into(),
             ))
         }
@@ -1046,7 +1132,7 @@ mod tests {
         let recycle = classify_pool_error(PoolError::Timeout(TimeoutType::Recycle));
         assert!(matches!(
             recycle,
-            PoolAcquireError::BrokenRecycle(SyncError::ConnectionError(ref msg))
+            PoolAcquireError::CreateFailure(SyncError::ConnectionError(ref msg))
                 if msg.contains("recycle")
         ));
     }

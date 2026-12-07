@@ -83,6 +83,11 @@ impl PostgresConnector {
         self.pool.health_check().await
     }
 
+    /// Reads the live unforgeable [`PgEndpointIdentity`] from this connector's database.
+    pub async fn inspect_endpoint_identity(&self, node_id: &str) -> SyncResult<PgEndpointIdentity> {
+        self.cleanup().inspect_endpoint_identity(node_id).await
+    }
+
     /// Performs GAP-04 fenced cleanup of `sync_applied_events` for proven source ACK candidates.
     pub async fn purge_applied_events(
         &self,

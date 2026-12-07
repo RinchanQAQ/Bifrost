@@ -87,12 +87,12 @@ impl PgEndpointIdentity {
 }
 
 /// Unforgeable proof of verified, retention-eligible source ACK IDs bound to a locked transaction
-/// fence, advisory lease lock key, and live source endpoint identity.
+/// fence, advisory lease lock key, and live source + target endpoint identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgSourceAckProof {
     acked: AckedEvents,
     source_endpoint: PgEndpointIdentity,
-    target_node_id: String,
+    target_endpoint: PgEndpointIdentity,
     holder_id: String,
     source_fence_seq: i64,
     advisory_lock_key: i64,
@@ -104,7 +104,7 @@ impl PgSourceAckProof {
     pub(crate) fn issue_from_acker_tx(
         acked: AckedEvents,
         source_endpoint: PgEndpointIdentity,
-        target_node_id: String,
+        target_endpoint: PgEndpointIdentity,
         holder_id: String,
         source_fence_seq: i64,
         protected_max_id: Option<i64>,
@@ -112,7 +112,8 @@ impl PgSourceAckProof {
         let ctx = acked.context();
         if ctx.scope.pipeline_id.trim().is_empty()
             || ctx.scope.source_node_id.trim().is_empty()
-            || target_node_id.trim().is_empty()
+            || target_endpoint.node_id().trim().is_empty()
+            || target_endpoint.node_id() == ctx.scope.source_node_id
             || source_endpoint.node_id() != ctx.scope.source_node_id
             || ctx.scope.source_generation == 0
             || ctx.lease_epoch.0 == 0
@@ -120,7 +121,7 @@ impl PgSourceAckProof {
             || source_fence_seq <= 0
         {
             return Err(SyncError::LeaseLost(
-                "source ACK proof requires active generation (> 0), lease epoch, endpoints, holder_id, and fence_seq"
+                "source ACK proof requires active generation (> 0), lease epoch, distinct endpoints, holder_id, and fence_seq"
                     .into(),
             ));
         }
@@ -129,7 +130,7 @@ impl PgSourceAckProof {
         Ok(Self {
             acked,
             source_endpoint,
-            target_node_id,
+            target_endpoint,
             holder_id,
             source_fence_seq,
             advisory_lock_key,
@@ -149,8 +150,12 @@ impl PgSourceAckProof {
         &self.source_endpoint
     }
 
+    pub fn target_endpoint(&self) -> &PgEndpointIdentity {
+        &self.target_endpoint
+    }
+
     pub fn target_node_id(&self) -> &str {
-        &self.target_node_id
+        self.target_endpoint.node_id()
     }
 
     pub fn holder_id(&self) -> &str {
@@ -204,6 +209,10 @@ impl PgPurgeCandidates {
     pub fn source_endpoint(&self) -> &PgEndpointIdentity {
         self.proof.source_endpoint()
     }
+
+    pub fn target_endpoint(&self) -> &PgEndpointIdentity {
+        self.proof.target_endpoint()
+    }
 }
 
 /// Unforgeable receipt proving target-side deduplication cleanup committed under a locked target
@@ -227,11 +236,11 @@ impl PgTargetCleanupReceipt {
         target_fence_seq: i64,
         deleted_applied_rows: u64,
     ) -> SyncResult<Self> {
-        if target_fence_seq <= 0 || target_endpoint.node_id() != source_proof.target_node_id() {
-            return Err(SyncError::LeaseLost(
-                "target cleanup receipt requires active target fence_seq and matching target node identity"
-                    .into(),
-            ));
+        if target_fence_seq <= 0 || &target_endpoint != source_proof.target_endpoint() {
+            return Err(SyncError::LeaseLost(format!(
+                "target cleanup receipt requires active target fence_seq and exact target endpoint identity (expected={:?}, actual={target_endpoint:?})",
+                source_proof.target_endpoint()
+            )));
         }
         Ok(Self {
             cleaned: CleanedEvents::from_committed_cleanup(source_proof.acked()),
@@ -292,13 +301,43 @@ impl PgCoordinatedCleanup {
         Self { pool }
     }
 
+    /// Reads the live unforgeable [`PgEndpointIdentity`] from this connector's database
+    /// (`pg_control_system().system_identifier`, `current_database()`, managed schema, `node_id`).
+    pub async fn inspect_endpoint_identity(&self, node_id: &str) -> SyncResult<PgEndpointIdentity> {
+        if node_id.trim().is_empty() {
+            return Err(SyncError::LeaseLost(
+                "endpoint identity inspection requires non-empty node_id".into(),
+            ));
+        }
+        let schema = self.pool.managed_schema();
+        let deadline = self.pool.query_timeout();
+        let mut client = self.pool.get_client_with_reconnect().await?;
+        let tx = run_pg(
+            deadline,
+            "begin endpoint identity inspection transaction",
+            client.transaction(),
+        )
+        .await?;
+        let ep = read_live_endpoint_identity_in_tx(&tx, deadline, schema, node_id).await?;
+        let configured_db = &self.pool.node_config().database;
+        if ep.database_name() != configured_db {
+            return Err(SyncError::LeaseLost(format!(
+                "live PostgreSQL database {:?} does not match configured connector database {:?}",
+                ep.database_name(),
+                configured_db
+            )));
+        }
+        run_pg(deadline, "commit endpoint identity inspection", tx.commit()).await?;
+        Ok(ep)
+    }
+
     /// Executes target-side exact deduplication cleanup in a fenced PostgreSQL transaction
     /// (`SPEC.md` §8.1.1):
     ///
     /// 1. Verifies `ack_proof` scope, `target_node_id`, `holder_id`, and non-zero `(generation, epoch)`.
     /// 2. Reads live target `PgEndpointIdentity` (`system_identifier`, `current_database()`,
-    ///    managed schema, `target_node_id`) inside the transaction and ensures it matches
-    ///    `sync_pipeline_state` and `ack_proof.target_node_id()`.
+    ///    managed schema, `target_node_id`) inside the transaction and ensures it matches BOTH
+    ///    configured `database`, `sync_pipeline_state`, and the FULL `ack_proof.target_endpoint()`.
     /// 3. Locks `sync_pipeline_state` `FOR UPDATE` and verifies `(source_generation, lease_epoch,
     ///    holder_id, target_node_id)`.
     /// 4. Deletes strictly the proven `event_id` set from `sync_applied_events` without lowering
@@ -341,6 +380,15 @@ impl PgCoordinatedCleanup {
 
         let target_endpoint =
             read_live_endpoint_identity_in_tx(&tx, deadline, schema, target_node_id).await?;
+        let configured_db = &self.pool.node_config().database;
+        if target_endpoint.database_name() != configured_db
+            || &target_endpoint != ack_proof.target_endpoint()
+        {
+            return Err(SyncError::LeaseLost(format!(
+                "target endpoint identity mismatch during cleanup (live={target_endpoint:?}, configured_db={configured_db:?}, expected={:?})",
+                ack_proof.target_endpoint()
+            )));
+        }
         let (target_fence_seq, live_target_node) =
             lock_and_verify_pipeline_fence(&tx, deadline, &state_table, context, holder_id, None)
                 .await?;
@@ -399,16 +447,26 @@ impl PgCoordinatedCleanup {
     }
 
     /// Selects PG source outbox purge candidates strictly on the dedicated lease connection
-    /// (`&mut PgDedicatedConnection`; pooled connections rejected by type and by `pg_locks` check).
+    /// (`&mut PgDedicatedConnection`; pooled connections rejected by type and by `pg_locks`
+    /// `ExclusiveLock` check), binding both source and expected target [`PgEndpointIdentity`].
     pub async fn select_pg_outbox_purge_candidates(
         &self,
         lease_conn: &mut PgDedicatedConnection,
         context: &ApplyContext,
+        expected_target: &PgEndpointIdentity,
         holder_id: &str,
         retention_days: u32,
         limit: usize,
     ) -> SyncResult<PgPurgeCandidates> {
         validate_context_and_holder(context, holder_id)?;
+        if expected_target.node_id().trim().is_empty()
+            || expected_target.node_id() == context.scope.source_node_id
+        {
+            return Err(SyncError::LeaseLost(
+                "source candidate selection requires distinct non-empty target endpoint identity"
+                    .into(),
+            ));
+        }
         if lease_conn.is_closed() {
             return Err(SyncError::ConnectionError(
                 "PostgreSQL lease connection is closed".into(),
@@ -444,6 +502,12 @@ impl PgCoordinatedCleanup {
         let (source_fence_seq, target_node_id) =
             lock_and_verify_pipeline_fence(&tx, deadline, &state_table, context, holder_id, None)
                 .await?;
+        if target_node_id != expected_target.node_id() {
+            return Err(SyncError::LeaseLost(format!(
+                "sync_pipeline_state target_node_id {:?} does not match expected target endpoint {:?}",
+                target_node_id, expected_target
+            )));
+        }
         lock_and_verify_outbox_meta_fence(
             &tx,
             deadline,
@@ -515,7 +579,7 @@ impl PgCoordinatedCleanup {
         let proof = PgSourceAckProof::issue_from_acker_tx(
             acked,
             source_endpoint,
-            target_node_id,
+            expected_target.clone(),
             holder_id.to_owned(),
             source_fence_seq,
             protected_max_id,
@@ -524,14 +588,16 @@ impl PgCoordinatedCleanup {
     }
 
     /// Removes only the exact IDs proven by [`PgTargetCleanupReceipt`] from `sync_outbox`, strictly
-    /// executing on the dedicated lease connection (`&mut PgDedicatedConnection`), proving live
-    /// advisory lock ownership in `pg_locks`, re-verifying live endpoint identity
-    /// (`system_identifier`, `current_database()`, schema, `node_id`) against `receipt`, locking
+    /// executing on the dedicated lease connection (`&mut PgDedicatedConnection`), proving exclusive
+    /// advisory lock ownership (`mode = 'ExclusiveLock'`) in `pg_locks`, re-verifying BOTH live
+    /// source identity and full `expected_target` [`PgEndpointIdentity`] (`system_identifier`,
+    /// `database_name`, `managed_schema`, `node_id`) against `receipt`, locking
     /// `sync_pipeline_state` + `sync_outbox_meta`, and enforcing retention + `id < MAX(id)` sentinel.
     pub async fn purge_pg_outbox_acked(
         &self,
         lease_conn: &mut PgDedicatedConnection,
         context: &ApplyContext,
+        expected_target: &PgEndpointIdentity,
         holder_id: &str,
         receipt: &PgTargetCleanupReceipt,
     ) -> SyncResult<u64> {
@@ -546,6 +612,12 @@ impl PgCoordinatedCleanup {
                 "target cleanup receipt scope or holder does not match PG source cleanup context"
                     .into(),
             ));
+        }
+        if receipt.target_endpoint() != expected_target {
+            return Err(SyncError::LeaseLost(format!(
+                "target endpoint identity mismatch on cleanup receipt (expected={expected_target:?}, receipt_target={:?})",
+                receipt.target_endpoint()
+            )));
         }
 
         let schema = self.pool.managed_schema();
@@ -583,11 +655,14 @@ impl PgCoordinatedCleanup {
             Some(receipt.source_fence_seq()),
         )
         .await?;
-        if live_target_node != receipt.target_endpoint().node_id() {
+        if live_target_node != expected_target.node_id()
+            || receipt.target_endpoint() != expected_target
+        {
             return Err(SyncError::LeaseLost(format!(
-                "receipt target node {:?} does not match sync_pipeline_state target {:?}",
-                receipt.target_endpoint().node_id(),
-                live_target_node
+                "receipt target endpoint {:?} does not match sync_pipeline_state target {:?} / expected {:?}",
+                receipt.target_endpoint(),
+                live_target_node,
+                expected_target
             )));
         }
         lock_and_verify_outbox_meta_fence(
@@ -712,6 +787,7 @@ async fn verify_dedicated_advisory_lease_in_tx(
                 SELECT 1
                 FROM pg_locks
                 WHERE locktype = 'advisory'
+                  AND mode = 'ExclusiveLock'
                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
                   AND pid = pg_backend_pid()
                   AND granted = true
@@ -862,7 +938,7 @@ mod tests {
             PgSourceAckProof::issue_from_acker_tx(
                 acked.clone(),
                 src_ep.clone(),
-                "mysql".into(),
+                dst_ep.clone(),
                 "".into(),
                 1,
                 Some(3)
@@ -873,7 +949,7 @@ mod tests {
             PgSourceAckProof::issue_from_acker_tx(
                 acked.clone(),
                 src_ep.clone(),
-                "mysql".into(),
+                dst_ep.clone(),
                 "holder".into(),
                 0,
                 Some(3)
@@ -892,7 +968,7 @@ mod tests {
             PgSourceAckProof::issue_from_acker_tx(
                 acked.clone(),
                 wrong_src_ep,
-                "mysql".into(),
+                dst_ep.clone(),
                 "holder".into(),
                 1,
                 Some(3)
@@ -912,7 +988,7 @@ mod tests {
             PgSourceAckProof::issue_from_acker_tx(
                 zero_acked,
                 src_ep.clone(),
-                "mysql".into(),
+                dst_ep.clone(),
                 "holder".into(),
                 1,
                 Some(3)
@@ -923,7 +999,7 @@ mod tests {
         let proof = PgSourceAckProof::issue_from_acker_tx(
             acked,
             src_ep.clone(),
-            "mysql".into(),
+            dst_ep.clone(),
             "holder".into(),
             4,
             Some(5),
@@ -931,6 +1007,19 @@ mod tests {
         .unwrap();
         assert!(matches!(
             PgTargetCleanupReceipt::from_committed_target_tx(&proof, dst_ep.clone(), 0, 2),
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // Same node_id ("mysql"), different database -> MUST fail closed!
+        let same_node_diff_db = PgEndpointIdentity::from_live_tx(
+            7714999725800525868,
+            "wrong_target_db".into(),
+            "target_schema".into(),
+            "mysql".into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            PgTargetCleanupReceipt::from_committed_target_tx(&proof, same_node_diff_db, 9, 2),
             Err(SyncError::LeaseLost(_))
         ));
 
