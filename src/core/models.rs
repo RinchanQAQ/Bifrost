@@ -591,7 +591,28 @@ impl BidirectionalApplyContext {
         &self.apply.scope.source_node_id
     }
 
+    /// Validates an event outside any target transaction. A confirmed-absent peer baseline can
+    /// only be proven inside the guarded target transaction that locked and observed the key, so
+    /// such events always fail closed here.
     pub fn validate_event(&self, event: &OutboxEvent) -> SyncResult<()> {
+        self.validate_event_inner(event, None)
+    }
+
+    /// Full validation inside (or for the committed receipt of) one guarded target transaction.
+    /// The authority is mandatory and carries the live fence and transaction identity.
+    pub(crate) fn validate_event_in_guarded_txn(
+        &self,
+        event: &OutboxEvent,
+        authority: &GuardedAbsentAuthority<'_>,
+    ) -> SyncResult<()> {
+        self.validate_event_inner(event, Some(authority))
+    }
+
+    fn validate_event_inner(
+        &self,
+        event: &OutboxEvent,
+        absent: Option<&GuardedAbsentAuthority<'_>>,
+    ) -> SyncResult<()> {
         match event.origin_node_id.as_deref() {
             Some(origin) if origin == self.target_node_id => {
                 return Err(SyncError::LoopGuardViolation(format!(
@@ -728,26 +749,13 @@ impl BidirectionalApplyContext {
                                 "absent peer baseline must carry the absent digest".into(),
                             ));
                         }
-                        let (Some(proof_key), Some(expected_target_gen)) =
-                            (self.absent_proof_key.as_ref(), self.target_generation)
-                        else {
+                        let Some(authority) = absent else {
                             return Err(SyncError::ConflictPending(
-                                "absent peer baseline cannot be verified without target generation and HMAC proof key"
+                                "absent peer baseline can only be verified inside the guarded target transaction that observed it"
                                     .into(),
                             ));
                         };
-                        peer.verify_absent_proof(
-                            proof_key,
-                            &crate::core::conflict::AbsentProofExpectation {
-                                target_node_id: self.target_node_id(),
-                                expected_event_id: event.event_id,
-                                table: &event.table_name,
-                                key: &evidence.key,
-                                expected_target_generation: expected_target_gen,
-                                expected_lease_epoch: self.apply.lease_epoch.0,
-                                expected_fence_seq: None,
-                            },
-                        )?;
+                        self.verify_absent_in_txn(event, &evidence.key, peer, authority)?;
                     } else {
                         if peer.absent_proof.is_some() {
                             return Err(SyncError::PayloadVerificationFailed(
@@ -769,49 +777,56 @@ impl BidirectionalApplyContext {
         Ok(())
     }
 
-    /// Promotes an unknown peer baseline (`peer_image: None`) to confirmed-absent `(0, 0)` after
-    /// verifying on the target database inside a locked transaction that `key` has no existing row.
-    /// Restricted to `pub(crate)` so callers outside the engine cannot supply external observations.
-    pub(crate) fn confirm_absent_peer(
+    fn verify_absent_in_txn(
+        &self,
+        event: &OutboxEvent,
+        key: &PkPayload,
+        peer: &crate::core::conflict::PeerImageEvidence,
+        authority: &GuardedAbsentAuthority<'_>,
+    ) -> SyncResult<()> {
+        let (Some(proof_key), Some(expected_target_gen)) =
+            (self.absent_proof_key.as_ref(), self.target_generation)
+        else {
+            return Err(SyncError::ConflictPending(
+                "absent peer baseline cannot be verified without target generation and HMAC proof key"
+                    .into(),
+            ));
+        };
+        if authority.fence.generation != expected_target_gen
+            || authority.fence.lease_epoch != self.apply.lease_epoch.0
+        {
+            return Err(SyncError::LeaseLost(format!(
+                "guarded target fence {:?} diverges from apply context ({expected_target_gen}, {})",
+                authority.fence, self.apply.lease_epoch.0
+            )));
+        }
+        peer.verify_absent_proof(
+            proof_key,
+            &crate::core::conflict::AbsentProofExpectation {
+                target_node_id: self.target_node_id(),
+                event_id: event.event_id,
+                source_table: &event.table_name,
+                target_table: authority.target_table,
+                key,
+                mapping_fingerprint: authority.mapping_fingerprint,
+                fence: authority.fence,
+                txn: authority.txn,
+            },
+        )
+    }
+
+    /// Records a freshly verified absent proof as the `(0, 0)` peer baseline of `key`. Only the
+    /// guarded target transaction calls this, on its private copy of the event.
+    pub(crate) fn attach_absent_peer(
         &self,
         event: &mut OutboxEvent,
         key: &PkPayload,
         proof: crate::core::conflict::PeerImageEvidence,
     ) -> SyncResult<()> {
-        if proof.row.is_some()
-            || proof.image_digest != crate::core::conflict::PeerImageEvidence::absent_digest()
-        {
-            return Err(SyncError::PayloadVerificationFailed(
-                "confirmed peer absence requires the absent digest and no row image".into(),
-            ));
-        }
-        let (Some(proof_key), Some(expected_target_gen)) =
-            (self.absent_proof_key.as_ref(), self.target_generation)
-        else {
-            return Err(SyncError::ConflictPending(
-                "cannot confirm peer absence without configured target generation and HMAC proof key"
-                    .into(),
-            ));
-        };
-        proof.verify_absent_proof(
-            proof_key,
-            &crate::core::conflict::AbsentProofExpectation {
-                target_node_id: self.target_node_id(),
-                expected_event_id: event.event_id,
-                table: &event.table_name,
-                key,
-                expected_target_generation: expected_target_gen,
-                expected_lease_epoch: self.apply.lease_epoch.0,
-                expected_fence_seq: None,
-            },
-        )?;
-        let causality = event.causality.as_mut().ok_or_else(|| {
-            SyncError::ConflictPending("event lacks causal metadata for absence proof".into())
-        })?;
-        let evidence = causality
-            .keys
-            .iter_mut()
-            .find(|entry| &entry.key == key)
+        let evidence = event
+            .causality
+            .as_mut()
+            .and_then(|causality| causality.keys.iter_mut().find(|entry| &entry.key == key))
             .ok_or_else(|| {
                 SyncError::ConflictPending(
                     "absent peer key is not present in event causal evidence".into(),
@@ -832,58 +847,62 @@ impl BidirectionalApplyContext {
         evidence.peer_image = Some(proof);
         Ok(())
     }
+}
 
-    /// Re-verifies every `(0, 0)` absent proof on `event` against the live `(generation,
-    /// lease_epoch, fence_seq)` read from `sync_pipeline_state FOR UPDATE` inside the apply tx.
-    pub(crate) fn verify_absent_proofs_against_fence(
-        &self,
-        event: &OutboxEvent,
-        live_generation: SourceGeneration,
-        live_lease_epoch: u64,
-        live_fence_seq: u64,
-    ) -> SyncResult<()> {
-        let (Some(proof_key), Some(expected_target_gen)) =
-            (self.absent_proof_key.as_ref(), self.target_generation)
-        else {
-            return Err(SyncError::ConflictPending(
-                "absent peer baseline cannot be verified without target authority".into(),
-            ));
-        };
-        if live_generation != expected_target_gen || live_lease_epoch != self.apply.lease_epoch.0 {
-            return Err(SyncError::LeaseLost(format!(
-                "live target fence ({live_generation}, {live_lease_epoch}) diverges from context ({expected_target_gen}, {})",
-                self.apply.lease_epoch.0
-            )));
-        }
-        if let Some(causality) = event.causality.as_ref() {
-            for evidence in &causality.keys {
-                let Some(peer_ver) = evidence.baseline.get(self.target_node_id()) else {
-                    return Err(SyncError::ConflictPending(
-                        "event lacks peer baseline version for target fence verification".into(),
-                    ));
-                };
-                if peer_ver.generation == 0 {
-                    let Some(peer) = evidence.peer_image.as_ref() else {
-                        return Err(SyncError::ConflictPending(
-                            "event lacks peer image evidence for target fence verification".into(),
-                        ));
-                    };
-                    peer.verify_absent_proof(
-                        proof_key,
-                        &crate::core::conflict::AbsentProofExpectation {
-                            target_node_id: self.target_node_id(),
-                            expected_event_id: event.event_id,
-                            table: &event.table_name,
-                            key: &evidence.key,
-                            expected_target_generation: live_generation,
-                            expected_lease_epoch: live_lease_epoch,
-                            expected_fence_seq: Some(live_fence_seq),
-                        },
-                    )?;
-                }
-            }
-        }
-        Ok(())
+/// Mandatory target binding for verifying confirmed-absent baselines: the mapped target table and
+/// fingerprint, plus the locked fence and identity of the guarded transaction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GuardedAbsentAuthority<'a> {
+    pub(crate) target_table: &'a str,
+    pub(crate) mapping_fingerprint: crate::core::metadata::MappingFingerprint,
+    pub(crate) fence: crate::core::conflict::TargetFence,
+    pub(crate) txn: &'a crate::core::conflict::GuardedTxnIdentity,
+}
+
+/// One event verified and written inside a guarded target transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GuardedVerifiedEvent {
+    pub(crate) event: OutboxEvent,
+    pub(crate) target_table: String,
+    pub(crate) mapping_fingerprint: crate::core::metadata::MappingFingerprint,
+}
+
+/// Proof that a guarded target transaction committed. Produced only by the connector after its
+/// `COMMIT` succeeded, it lists the exact events verified and written in that transaction.
+#[derive(Debug, Clone)]
+pub struct GuardedCommitReceipt {
+    txn: crate::core::conflict::GuardedTxnIdentity,
+    fence: crate::core::conflict::TargetFence,
+    events: Vec<GuardedVerifiedEvent>,
+}
+
+impl GuardedCommitReceipt {
+    pub(crate) fn new(
+        txn: crate::core::conflict::GuardedTxnIdentity,
+        fence: crate::core::conflict::TargetFence,
+        events: Vec<GuardedVerifiedEvent>,
+    ) -> Self {
+        Self { txn, fence, events }
+    }
+
+    pub fn fence(&self) -> crate::core::conflict::TargetFence {
+        self.fence
+    }
+
+    pub fn txn(&self) -> &crate::core::conflict::GuardedTxnIdentity {
+        &self.txn
+    }
+
+    pub fn event_ids(&self) -> Vec<u64> {
+        self.events
+            .iter()
+            .map(|entry| entry.event.event_id)
+            .collect()
+    }
+
+    /// The verified copy of each event, including absent baselines attached inside the txn.
+    pub fn events(&self) -> impl Iterator<Item = &OutboxEvent> {
+        self.events.iter().map(|entry| &entry.event)
     }
 }
 
@@ -899,9 +918,50 @@ pub struct BidirectionalApplyBatch {
 
 impl BidirectionalApplyBatch {
     pub fn validate_context(&self, context: &BidirectionalApplyContext) -> SyncResult<()> {
+        self.validate_with(context, |event| context.validate_event(event))
+    }
+
+    /// Validates a batch whose events were all verified and written inside the committed guarded
+    /// transaction described by `receipt`, in the same order.
+    pub fn validate_guarded_commit(
+        &self,
+        context: &BidirectionalApplyContext,
+        receipt: &GuardedCommitReceipt,
+    ) -> SyncResult<()> {
+        if self.batch.events().len() != receipt.events.len() {
+            return Err(SyncError::ConflictPending(
+                "guarded commit receipt does not cover exactly the batch events".into(),
+            ));
+        }
+        let mut verified = receipt.events.iter();
+        self.validate_with(context, |event| {
+            let entry = verified.next().expect("lengths checked");
+            if &entry.event != event {
+                return Err(SyncError::PayloadVerificationFailed(format!(
+                    "event {} was not verified and written in the committed guarded transaction",
+                    event.event_id
+                )));
+            }
+            context.validate_event_in_guarded_txn(
+                event,
+                &GuardedAbsentAuthority {
+                    target_table: &entry.target_table,
+                    mapping_fingerprint: entry.mapping_fingerprint,
+                    fence: receipt.fence,
+                    txn: &receipt.txn,
+                },
+            )
+        })
+    }
+
+    fn validate_with(
+        &self,
+        context: &BidirectionalApplyContext,
+        mut validate_event: impl FnMut(&OutboxEvent) -> SyncResult<()>,
+    ) -> SyncResult<()> {
         self.batch.validate_fence(context.apply_context())?;
         for event in self.batch.events() {
-            context.validate_event(event)?;
+            validate_event(event)?;
             let preferred = self
                 .policies
                 .get(&event.table_name)
@@ -945,6 +1005,22 @@ impl CommittedEvents {
         stats: ApplyStats,
     ) -> SyncResult<Self> {
         batch.validate_context(context)?;
+        Ok(Self::for_batch(
+            context.apply_context(),
+            &batch.batch,
+            stats,
+        ))
+    }
+
+    /// Construct after a guarded target transaction committed. Events whose peer baseline was
+    /// proven absent are accepted only with the receipt of the transaction that proved it.
+    pub fn from_guarded_commit(
+        context: &BidirectionalApplyContext,
+        batch: &BidirectionalApplyBatch,
+        receipt: &GuardedCommitReceipt,
+        stats: ApplyStats,
+    ) -> SyncResult<Self> {
+        batch.validate_guarded_commit(context, receipt)?;
         Ok(Self::for_batch(
             context.apply_context(),
             &batch.batch,
@@ -1408,149 +1484,244 @@ mod tests {
             Err(SyncError::ConflictPending(_))
         ));
 
-        let valid_obs = crate::core::conflict::GuardedAbsentObservation::new(
-            4,
-            apply.lease_epoch.0,
-            11,
-            "mysql-tx-fence-1",
-            0,
-        )
-        .unwrap();
+        // Absent proofs are bound to the event, source table, derived target table, key, mapping,
+        // live fence, and the identity of the guarded transaction that observed them.
+        use crate::core::conflict::{
+            AbsentProofExpectation, GuardedTxnIdentity, PeerImageEvidence, TargetFence,
+        };
+        let txn = GuardedTxnIdentity::new(41, [0x11; 32]);
+        let other_txn = GuardedTxnIdentity::new(41, [0x22; 32]);
+        let fence = TargetFence {
+            generation: 4,
+            lease_epoch: apply.lease_epoch.0,
+            fence_seq: 11,
+        };
+        let sign = |key: &crate::core::conflict::AuditKey,
+                    event: &OutboxEvent,
+                    target_table: &str,
+                    fence: TargetFence,
+                    txn: &GuardedTxnIdentity,
+                    count: u64| {
+            PeerImageEvidence::confirmed_absent(
+                key,
+                &AbsentProofExpectation {
+                    target_node_id: "mysql",
+                    event_id: event.event_id,
+                    source_table: &event.table_name,
+                    target_table,
+                    key: &unknown_key,
+                    mapping_fingerprint: MappingFingerprint([0; 32]),
+                    fence,
+                    txn,
+                },
+                count,
+            )
+        };
+        let authority = |target_table, fence, txn| GuardedAbsentAuthority {
+            target_table,
+            mapping_fingerprint: MappingFingerprint([0; 32]),
+            fence,
+            txn,
+        };
         assert!(matches!(
-            crate::core::conflict::GuardedAbsentObservation::new(
-                4,
-                apply.lease_epoch.0,
-                11,
-                "mysql-tx-fence-1",
-                1
+            sign(&proof_key, &unknown_peer, "tgt.items", fence, &txn, 1),
+            Err(SyncError::ConflictPending(_))
+        ));
+        assert!(matches!(
+            sign(
+                &proof_key,
+                &unknown_peer,
+                "tgt.items",
+                TargetFence {
+                    fence_seq: 0,
+                    ..fence
+                },
+                &txn,
+                0
+            ),
+            Err(SyncError::LeaseLost(_))
+        ));
+        let mut proven = unknown_peer.clone();
+        context
+            .attach_absent_peer(
+                &mut proven,
+                &unknown_key,
+                sign(&proof_key, &unknown_peer, "tgt.items", fence, &txn, 0).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            context.attach_absent_peer(
+                &mut proven.clone(),
+                &unknown_key,
+                sign(&proof_key, &unknown_peer, "tgt.items", fence, &txn, 0).unwrap(),
             ),
             Err(SyncError::ConflictPending(_))
         ));
-
-        let wrong_table_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
-            &proof_key,
-            "mysql",
-            unknown_peer.event_id,
-            "other_table",
-            &unknown_key,
-            MappingFingerprint([0; 32]),
-            valid_obs.clone(),
-        )
-        .unwrap();
+        // Without the guarded transaction's authority there is no expectation: fail closed.
         assert!(matches!(
-            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, wrong_table_proof),
+            context.validate_event(&proven),
+            Err(SyncError::ConflictPending(_))
+        ));
+        context
+            .validate_event_in_guarded_txn(&proven, &authority("tgt.items", fence, &txn))
+            .unwrap();
+        // Another transaction (same session, different nonce) cannot reuse the proof.
+        assert!(matches!(
+            context
+                .validate_event_in_guarded_txn(&proven, &authority("tgt.items", fence, &other_txn)),
             Err(SyncError::PayloadVerificationFailed(_))
         ));
-
+        // A proof observed on another target table cannot prove this event's target.
+        assert!(matches!(
+            context.validate_event_in_guarded_txn(&proven, &authority("tgt.other", fence, &txn)),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+        let mut other_table_proof = unknown_peer.clone();
+        context
+            .attach_absent_peer(
+                &mut other_table_proof,
+                &unknown_key,
+                sign(&proof_key, &unknown_peer, "tgt.other", fence, &txn, 0).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            context.validate_event_in_guarded_txn(
+                &other_table_proof,
+                &authority("tgt.items", fence, &txn)
+            ),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+        // A proof for the same target under another source table fails its HMAC.
+        let mut other_source = proven.clone();
+        other_source.table_name = "other_items".into();
+        assert!(matches!(
+            context
+                .validate_event_in_guarded_txn(&other_source, &authority("tgt.items", fence, &txn)),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+        // Changed fence sequence, stale generation, or a different mapping are rejected.
+        for changed in [
+            TargetFence {
+                fence_seq: 12,
+                ..fence
+            },
+            TargetFence {
+                generation: 3,
+                ..fence
+            },
+        ] {
+            assert!(matches!(
+                context
+                    .validate_event_in_guarded_txn(&proven, &authority("tgt.items", changed, &txn)),
+                Err(SyncError::LeaseLost(_))
+            ));
+        }
+        assert!(matches!(
+            context.validate_event_in_guarded_txn(
+                &proven,
+                &GuardedAbsentAuthority {
+                    mapping_fingerprint: MappingFingerprint([9; 32]),
+                    ..authority("tgt.items", fence, &txn)
+                }
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        // A proof signed with another pipeline key fails authentication.
         let forged_key =
             crate::core::conflict::AuditKey::for_pipeline(&[0x99_u8; 32], "sync").unwrap();
-        let forged_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
-            &forged_key,
-            "mysql",
-            unknown_peer.event_id,
-            "items",
-            &unknown_key,
-            MappingFingerprint([0; 32]),
-            valid_obs.clone(),
-        )
-        .unwrap();
+        let mut forged = unknown_peer.clone();
+        context
+            .attach_absent_peer(
+                &mut forged,
+                &unknown_key,
+                sign(&forged_key, &unknown_peer, "tgt.items", fence, &txn, 0).unwrap(),
+            )
+            .unwrap();
         assert!(matches!(
-            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, forged_proof),
+            context.validate_event_in_guarded_txn(&forged, &authority("tgt.items", fence, &txn)),
             Err(SyncError::PayloadVerificationFailed(_))
         ));
-
-        let stale_gen_obs = crate::core::conflict::GuardedAbsentObservation::new(
-            3,
-            apply.lease_epoch.0,
-            11,
-            "mysql-tx-fence-1",
-            0,
-        )
-        .unwrap();
-        let stale_gen_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
-            &proof_key,
-            "mysql",
-            unknown_peer.event_id,
-            "items",
-            &unknown_key,
-            MappingFingerprint([0; 32]),
-            stale_gen_obs,
-        )
-        .unwrap();
-        assert!(matches!(
-            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, stale_gen_proof),
-            Err(SyncError::LeaseLost(_))
-        ));
-
-        let stale_epoch_obs = crate::core::conflict::GuardedAbsentObservation::new(
-            4,
-            apply.lease_epoch.0 + 1,
-            11,
-            "mysql-tx-fence-1",
-            0,
-        )
-        .unwrap();
-        let stale_epoch_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
-            &proof_key,
-            "mysql",
-            unknown_peer.event_id,
-            "items",
-            &unknown_key,
-            MappingFingerprint([0; 32]),
-            stale_epoch_obs,
-        )
-        .unwrap();
-        assert!(matches!(
-            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, stale_epoch_proof),
-            Err(SyncError::LeaseLost(_))
-        ));
-
-        let valid_absent_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
-            &proof_key,
-            "mysql",
-            unknown_peer.event_id,
-            "items",
-            &unknown_key,
-            MappingFingerprint([0; 32]),
-            valid_obs,
-        )
-        .unwrap();
         let context_without_key =
             BidirectionalApplyContext::new(apply.clone(), "mysql".into()).unwrap();
         assert!(matches!(
-            context_without_key.confirm_absent_peer(
-                &mut unknown_peer.clone(),
-                &unknown_key,
-                valid_absent_proof.clone()
-            ),
+            context_without_key
+                .validate_event_in_guarded_txn(&proven, &authority("tgt.items", fence, &txn)),
             Err(SyncError::ConflictPending(_))
         ));
-
-        context
-            .confirm_absent_peer(&mut unknown_peer, &unknown_key, valid_absent_proof)
-            .unwrap();
-        assert!(matches!(
-            context_without_key.validate_event(&unknown_peer),
-            Err(SyncError::ConflictPending(_))
-        ));
-        context.validate_event(&unknown_peer).unwrap();
-        context
-            .verify_absent_proofs_against_fence(&unknown_peer, 4, apply.lease_epoch.0, 11)
-            .unwrap();
-        // Same generation & epoch, changed fence_seq -> rejected with LeaseLost.
-        assert!(matches!(
-            context.verify_absent_proofs_against_fence(&unknown_peer, 4, apply.lease_epoch.0, 12),
-            Err(SyncError::LeaseLost(_))
-        ));
-        // Same generation & epoch & fence_seq, replayed onto a different event_id -> rejected.
-        let mut replayed_event = unknown_peer.clone();
+        // Same fence and transaction, replayed onto a different event_id.
+        let mut replayed_event = proven.clone();
         replayed_event.event_id += 1;
         replayed_event.causality.as_mut().unwrap().keys[0].new_version += 1;
         assert!(matches!(
-            context.validate_event(&replayed_event),
+            context.validate_event_in_guarded_txn(
+                &replayed_event,
+                &authority("tgt.items", fence, &txn)
+            ),
             Err(SyncError::PayloadVerificationFailed(_))
         ));
 
+        // ACK receipts for proven-absent events require the committed transaction's receipt.
+        let absent_policy = BTreeMap::from([(
+            "items".to_owned(),
+            ConflictPolicy {
+                detect_type: ConflictDetectType::UseChangedData,
+                resolve_type: ConflictResolveType::NodePriority,
+                node_priority: NodePriority {
+                    preferred_node: "mysql".into(),
+                },
+                max_clock_skew_ms: None,
+            },
+        )]);
+        let absent_batch = BidirectionalApplyBatch {
+            batch: ApplyBatch::new(
+                apply.scope.clone(),
+                vec![proven.clone()],
+                vec![
+                    mapping(7, OpType::Delete, &[1]),
+                    mapping(8, OpType::Insert, &[1]),
+                ],
+            )
+            .unwrap(),
+            policy_version: 1,
+            policies: absent_policy,
+        };
+        assert!(matches!(
+            CommittedEvents::from_committed_bidirectional_batch(
+                &context,
+                &absent_batch,
+                ApplyStats::default()
+            ),
+            Err(SyncError::ConflictPending(_))
+        ));
+        let verified = |event: &OutboxEvent| GuardedVerifiedEvent {
+            event: event.clone(),
+            target_table: "tgt.items".into(),
+            mapping_fingerprint: MappingFingerprint([0; 32]),
+        };
+        let committed = GuardedCommitReceipt::new(txn.clone(), fence, vec![verified(&proven)]);
+        let ack = CommittedEvents::from_guarded_commit(
+            &context,
+            &absent_batch,
+            &committed,
+            ApplyStats::default(),
+        )
+        .unwrap();
+        assert_eq!(ack.event_ids(), &[1]);
+        for receipt in [
+            GuardedCommitReceipt::new(other_txn.clone(), fence, vec![verified(&proven)]),
+            GuardedCommitReceipt::new(txn.clone(), fence, Vec::new()),
+            GuardedCommitReceipt::new(txn.clone(), fence, vec![verified(&replayed_event)]),
+        ] {
+            assert!(
+                CommittedEvents::from_guarded_commit(
+                    &context,
+                    &absent_batch,
+                    &receipt,
+                    ApplyStats::default()
+                )
+                .is_err()
+            );
+        }
         let batch = ApplyBatch::new(
             apply.scope.clone(),
             vec![event],

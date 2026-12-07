@@ -23,9 +23,9 @@ use bifrost::connectors::mysql55::{
     MySql55Connector,
     acker::OutboxStatus,
     apply_guard::{
-        ApplyStatement, GuardFault, execute_guarded_statement,
-        execute_guarded_statement_with_fault, execute_guarded_transaction_with_fault,
-        observe_absent_peer_in_tx, verify_event_absent_fences_in_tx,
+        ApplyStatement, GuardFault, GuardedApplyTxn, GuardedTargetMapping,
+        execute_guarded_statement, execute_guarded_statement_with_fault,
+        execute_guarded_transaction_with_fault,
     },
     dialect::{
         BIDIRECTIONAL_OUTBOX_COLUMNS, CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout,
@@ -257,7 +257,6 @@ async fn exercise_bidirectional_fixture(
         let lease = connector.acquire_lease(schema).await?;
         let source = connector.source_reader(MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout).with_row_layout(nested_layout), context.apply_context().clone(), lease, 1).await?;
         let mut business = connector.get_conn().await?;
-        let mut target = connector.get_conn().await?;
         let target_table_schema = inspector.preflight_table(schema, "peer_items").await?;
         let writer_options = OptsBuilder::default().ip_or_hostname(&local.mysql_host).tcp_port(local.mysql_port)
             .prefer_socket(false).db_name(Some(schema)).user(Some(writer)).pass(Some(password));
@@ -266,13 +265,12 @@ async fn exercise_bidirectional_fixture(
         let outcome = exercise_bidirectional_capture(
             &source,
             &context,
-            (&mut *admin, &mut target, &target_table_schema),
+            (&mut *admin, &connector, &target_table_schema),
             &mut business,
             &writer_pool,
             fingerprint,
         )
         .await;
-        drop(target);
         drop(business);
         drop(install);
         writer_pool.disconnect().await?;
@@ -292,7 +290,7 @@ async fn exercise_bidirectional_fixture(
 async fn exercise_bidirectional_capture(
     source: &bifrost::connectors::mysql55::MySql55SourceReader,
     context: &BidirectionalApplyContext,
-    target_guard: (&mut Conn, &mut Conn, &TableSchema),
+    target_guard: (&mut Conn, &MySql55Connector, &TableSchema),
     business: &mut Conn,
     writer_pool: &Pool,
     fingerprint: MappingFingerprint,
@@ -1110,14 +1108,13 @@ async fn preflight_budget_for(
 async fn validate_reader_output(
     source: &bifrost::connectors::mysql55::MySql55SourceReader,
     context: &BidirectionalApplyContext,
-    target: &mut Conn,
+    target: &MySql55Connector,
     mut admin_for_fence_test: Option<&mut Conn>,
     target_table: &TableSchema,
     event: &OutboxEvent,
 ) -> Result<()> {
     let pipeline_schema = &target_table.schema_name;
     let quoted_target = MySql55Dialect.quote_identifier(&target_table.table_name)?;
-    let mut validated_event = event.clone();
     let target_changes = source.bidirectional_changes(event)?;
     let needs_absence_check = event.causality.as_ref().is_some_and(|causality| {
         causality
@@ -1131,33 +1128,113 @@ async fn validate_reader_output(
         .or(event.old_row_payload.as_ref())
         .context("event row image for fingerprint")?
         .mapping_fingerprint();
+    // The target table and fingerprint are bound once in a verified mapping; every guarded
+    // transaction derives the per-event target from it.
+    let mapping = GuardedTargetMapping::inspect(
+        &target.metadata(),
+        &event.table_name,
+        pipeline_schema,
+        &target_table.table_name,
+        fp,
+    )
+    .await?;
+    let first_pk = |changes: &[EventChangeMapping]| -> Result<i64> {
+        match changes.first().map(|change| &change.change.pk_values[0]) {
+            Some(SyncValue::I64(pk)) => Ok(*pk),
+            other => anyhow::bail!("expected i64 PK in target apply, got {other:?}"),
+        }
+    };
 
-    // When testing mid-flight fence change, first confirm absence inside Tx A, then mutate
-    // `sync_pipeline_state.fence_seq` on an independent connection before apply Tx B checks fence.
-    if needs_absence_check && let Some(ref mut admin) = admin_for_fence_test {
-        let mut stale_ev = event.clone();
-        target.query_drop("START TRANSACTION").await?;
-        observe_absent_peer_in_tx(
-            target,
-            pipeline_schema,
-            pipeline_schema,
-            target_table,
-            context,
-            fp,
-            &mut stale_ev,
-        )
-        .await?;
-        target.query_drop("ROLLBACK").await?;
-
-        // Same generation & lease_epoch, but replayed against another event_id -> rejected!
-        let mut replay_ev = stale_ev.clone();
-        replay_ev.event_id += 1;
-        replay_ev.causality.as_mut().unwrap().keys[0].new_version += 1;
+    if needs_absence_check && let Some(admin) = admin_for_fence_test.as_deref_mut() {
+        // No expectation outside the guarded transaction: an unknown or carried absent baseline
+        // fails closed in core validation.
         ensure!(matches!(
-            context.validate_event(&replay_ev),
-            Err(SyncError::PayloadVerificationFailed(_))
+            context.validate_event(event),
+            Err(SyncError::ConflictPending(_))
         ));
 
+        // Transaction A proves absence; its verified event copy is carried out as plain data.
+        let txn_a = GuardedApplyTxn::begin(
+            target.get_conn().await?,
+            pipeline_schema,
+            context,
+            [mapping.clone()],
+        )
+        .await?;
+        let proofs = txn_a.observe_absent(event).await?;
+        ensure!(!proofs.is_empty());
+        let carried = txn_a.verify(event, proofs).await?.event().clone();
+        // Missing proof: an empty proof set for an event that needs absence is rejected.
+        let empty = txn_a.observe_absent(&carried).await?;
+        ensure!(empty.is_empty());
+        ensure!(matches!(
+            txn_a.verify(event, empty).await,
+            Err(SyncError::ConflictPending(_))
+        ));
+        txn_a.rollback().await?;
+        ensure!(matches!(
+            context.validate_event(&carried),
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        // Transaction B (same fence) must reject transaction A's proof.
+        let txn_b = GuardedApplyTxn::begin(
+            target.get_conn().await?,
+            pipeline_schema,
+            context,
+            [mapping.clone()],
+        )
+        .await?;
+        let none = txn_b.observe_absent(&carried).await?;
+        let other_txn = txn_b.verify(&carried, none).await;
+        ensure!(
+            matches!(other_txn, Err(SyncError::PayloadVerificationFailed(_))),
+            "a proof from another guarded transaction must be rejected, got {other_txn:?}"
+        );
+        // Replaying the carried proof onto another event id is rejected as well.
+        let mut replay = carried.clone();
+        replay.event_id += 1;
+        replay.causality.as_mut().unwrap().keys[0].new_version += 1;
+        let none = txn_b.observe_absent(&replay).await?;
+        ensure!(matches!(
+            txn_b.verify(&replay, none).await,
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+        txn_b.rollback().await?;
+
+        // A proof observed on one target table cannot prove another mapped target table.
+        admin
+            .query_drop(format!(
+                "CREATE TABLE IF NOT EXISTS `{pipeline_schema}`.`peer_items_alt` \
+                 (id BIGINT NOT NULL PRIMARY KEY) ENGINE=InnoDB"
+            ))
+            .await?;
+        let alt_mapping = GuardedTargetMapping::inspect(
+            &target.metadata(),
+            "items_alt",
+            pipeline_schema,
+            "peer_items_alt",
+            fp,
+        )
+        .await?;
+        let txn_c = GuardedApplyTxn::begin(
+            target.get_conn().await?,
+            pipeline_schema,
+            context,
+            [mapping.clone(), alt_mapping],
+        )
+        .await?;
+        let mut other_table = carried.clone();
+        other_table.table_name = "items_alt".into();
+        let none = txn_c.observe_absent(&other_table).await?;
+        let wrong_table = txn_c.verify(&other_table, none).await;
+        ensure!(
+            matches!(wrong_table, Err(SyncError::PayloadVerificationFailed(_))),
+            "a proof from another target table must be rejected, got {wrong_table:?}"
+        );
+        txn_c.rollback().await?;
+
+        // Same generation and epoch with a changed fence_seq invalidates the carried proof.
         admin
             .exec_drop(
                 format!(
@@ -1167,109 +1244,130 @@ async fn validate_reader_output(
                 (&context.apply_context().scope.pipeline_id,),
             )
             .await?;
-
-        target.query_drop("START TRANSACTION").await?;
-        let fence_mismatch =
-            verify_event_absent_fences_in_tx(target, pipeline_schema, context, &stale_ev).await;
-        let _ = target.query_drop("ROLLBACK").await;
+        let txn_d = GuardedApplyTxn::begin(
+            target.get_conn().await?,
+            pipeline_schema,
+            context,
+            [mapping.clone()],
+        )
+        .await?;
+        let none = txn_d.observe_absent(&carried).await?;
+        let fence_mismatch = txn_d.verify(&carried, none).await;
         ensure!(
             matches!(fence_mismatch, Err(SyncError::LeaseLost(_))),
             "apply tx must reject proof from previous fence_seq even in same generation/epoch, got {fence_mismatch:?}"
         );
+        txn_d.rollback().await?;
     }
 
-    // Real guarded target transaction: lock sync_pipeline_state FOR UPDATE, lock target PK FOR UPDATE,
-    // generate internal HMAC absent proof (if unknown), re-verify fence against live DB, apply DML, COMMIT.
-    target.query_drop("START TRANSACTION").await?;
-    let mut validated_guarded: Option<BidirectionalApplyBatch> = None;
-    let tx_res: Result<()> = async {
-        if needs_absence_check {
-            ensure!(
-                matches!(
-                    context.validate_event(event),
-                    Err(SyncError::ConflictPending(_))
-                ),
-                "unknown peer baseline must fail closed before target verification"
-            );
-            observe_absent_peer_in_tx(
-                target,
-                pipeline_schema,
-                pipeline_schema,
-                target_table,
-                context,
-                fp,
-                &mut validated_event,
-            )
+    // Real guarded target transaction: lock the fence row, lock and prove the target PK absent,
+    // verify against this transaction's identity, write the business row, and COMMIT.
+    let txn = GuardedApplyTxn::begin(
+        target.get_conn().await?,
+        pipeline_schema,
+        context,
+        [mapping.clone()],
+    )
+    .await?;
+    let proofs = txn.observe_absent(event).await?;
+    if needs_absence_check && let Some(admin) = admin_for_fence_test {
+        // A concurrent writer on a second real connection cannot insert the proven-absent key
+        // while the guarded transaction holds its primary-key gap lock.
+        let pk = first_pk(&target_changes)?;
+        admin
+            .query_drop("SET SESSION innodb_lock_wait_timeout = 1")
             .await?;
-            context.validate_event(&validated_event)?;
-            verify_event_absent_fences_in_tx(target, pipeline_schema, context, &validated_event)
-                .await?;
-        }
-
-        let batch = ApplyBatch::new(
-            context.apply_context().scope.clone(),
-            vec![validated_event.clone()],
-            target_changes.clone(),
-        )?;
-        let guarded = BidirectionalApplyBatch {
-            batch,
-            policy_version: 1,
-            policies: [(
-                validated_event.table_name.clone(),
-                ConflictPolicy {
-                    detect_type: ConflictDetectType::UseChangedData,
-                    resolve_type: ConflictResolveType::NodePriority,
-                    node_priority: NodePriority {
-                        preferred_node: "mysql".into(),
-                    },
-                    max_clock_skew_ms: None,
+        let concurrent = admin
+            .exec_drop(
+                format!("INSERT INTO `{pipeline_schema}`.{quoted_target} (`id`) VALUES (?)"),
+                (pk,),
+            )
+            .await;
+        ensure!(
+            matches!(&concurrent, Err(mysql_async::Error::Server(error)) if error.code == 1205),
+            "concurrent insert of the locked absent key must wait for the guarded transaction, got {concurrent:?}"
+        );
+    }
+    let verified = txn.verify(event, proofs).await?;
+    let validated_event = verified.event().clone();
+    let batch = ApplyBatch::new(
+        context.apply_context().scope.clone(),
+        vec![validated_event.clone()],
+        target_changes.clone(),
+    )?;
+    let guarded = BidirectionalApplyBatch {
+        batch,
+        policy_version: 1,
+        policies: [(
+            validated_event.table_name.clone(),
+            ConflictPolicy {
+                detect_type: ConflictDetectType::UseChangedData,
+                resolve_type: ConflictResolveType::NodePriority,
+                node_priority: NodePriority {
+                    preferred_node: "mysql".into(),
                 },
-            )]
-            .into(),
-        };
+                max_clock_skew_ms: None,
+            },
+        )]
+        .into(),
+    };
+    ensure!(
+        txn.execute(&verified, "COMMIT", Params::Empty)
+            .await
+            .is_err(),
+        "transaction control must not run inside the guarded transaction"
+    );
+    if !needs_absence_check {
         guarded.validate_context(context)?;
-        validated_guarded = Some(guarded);
-
-        for change in &target_changes {
-            let SyncValue::I64(pk_id) = change.change.pk_values[0] else {
-                anyhow::bail!("expected i64 PK in target apply");
-            };
-            match change.change.op_type {
-                OpType::Delete => {
-                    target
-                        .exec_drop(
-                            format!("DELETE FROM {quoted_target} WHERE `id` = ?"),
-                            (pk_id,),
-                        )
-                        .await?;
-                }
-                OpType::Insert | OpType::Update => {
-                    target
-                        .exec_drop(
-                            format!(
-                                "INSERT INTO {quoted_target} (`id`) VALUES (?) \
-                                 ON DUPLICATE KEY UPDATE `id` = VALUES(`id`)"
-                            ),
-                            (pk_id,),
-                        )
-                        .await?;
-                }
+    }
+    // The rejected statement above was refused before reaching MySQL, so the txn is intact.
+    for change in &target_changes {
+        let pk = first_pk(std::slice::from_ref(change))?;
+        match change.change.op_type {
+            OpType::Delete => {
+                txn.execute(
+                    &verified,
+                    &format!("DELETE FROM {quoted_target} WHERE `id` = ?"),
+                    Params::Positional(vec![pk.into()]),
+                )
+                .await?;
+            }
+            OpType::Insert | OpType::Update => {
+                txn.execute(
+                    &verified,
+                    &format!(
+                        "INSERT INTO {quoted_target} (`id`) VALUES (?) \
+                         ON DUPLICATE KEY UPDATE `id` = VALUES(`id`)"
+                    ),
+                    Params::Positional(vec![pk.into()]),
+                )
+                .await?;
             }
         }
-        Ok(())
     }
-    .await;
-    if let Err(err) = tx_res {
-        let _ = target.query_drop("ROLLBACK").await;
-        return Err(err);
+    drop(verified);
+    let (_conn, committed) = txn.commit().await?;
+    ensure!(committed.event_ids() == [validated_event.event_id]);
+    if needs_absence_check {
+        // Without the committed transaction's receipt there is no authority for the proof.
+        ensure!(matches!(
+            CommittedEvents::from_committed_bidirectional_batch(
+                context,
+                &guarded,
+                ApplyStats {
+                    applied_events: 1,
+                    ..Default::default()
+                },
+            ),
+            Err(SyncError::ConflictPending(_))
+        ));
     }
-    target.query_drop("COMMIT").await?;
-    let guarded = validated_guarded.context("validated guarded batch")?;
 
     // Only construct ACK receipt AFTER target transaction commit succeeded.
-    let receipt = CommittedEvents::from_committed_bidirectional_batch(
+    let receipt = CommittedEvents::from_guarded_commit(
         context,
         &guarded,
+        &committed,
         ApplyStats {
             applied_events: 1,
             ..Default::default()
@@ -2528,9 +2626,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         ensure!(events.len() == 1);
         ensure!(events[0].source_generation == new_scope.source_generation);
         ensure!(events[0].origin_node_id.as_deref() == Some(new_scope.source_node_id.as_str()));
-        let mut target = connector.get_conn().await?;
-        validate_reader_output(&source, &context, &mut target, Some(&mut db.admin), &target_table, &events[0]).await?;
-        drop(target);
+        validate_reader_output(&source, &context, &connector, Some(&mut db.admin), &target_table, &events[0]).await?;
         drop(source);
         drop(business);
         drop(install);

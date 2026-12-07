@@ -61,62 +61,76 @@ pub struct KeyVersionEvidence {
     pub new_version: u64,
 }
 
-/// Proof constructed only after explicitly confirming against the target database that a key does
-/// Internal guarded observation constructed exclusively inside a locked apply-guard transaction
-/// after locking `sync_pipeline_state` and observing zero matching rows for the target key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GuardedAbsentObservation {
-    pub(crate) target_generation: SourceGeneration,
-    pub(crate) lease_epoch: u64,
-    pub(crate) fence_seq: u64,
-    pub(crate) target_fence_token: String,
-    pub(crate) observed_row_count: u64,
+/// Live `(source_generation, lease_epoch, fence_seq)` of the target `sync_pipeline_state` row, read
+/// with `SELECT ... FOR UPDATE` inside a guarded target transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TargetFence {
+    pub generation: SourceGeneration,
+    pub lease_epoch: u64,
+    pub fence_seq: u64,
 }
 
-impl GuardedAbsentObservation {
-    pub(crate) fn new(
-        target_generation: SourceGeneration,
-        lease_epoch: u64,
-        fence_seq: u64,
-        target_fence_token: impl Into<String>,
-        observed_row_count: u64,
-    ) -> SyncResult<Self> {
-        let target_fence_token = target_fence_token.into();
-        if target_generation == 0
-            || lease_epoch == 0
-            || fence_seq == 0
-            || target_fence_token.trim().is_empty()
-            || target_fence_token.len() > 256
-        {
-            return Err(SyncError::LeaseLost(
-                "guarded absent observation requires active target generation, lease epoch, fence sequence, and fence token"
-                    .into(),
-            ));
-        }
-        if observed_row_count != 0 {
-            return Err(SyncError::ConflictPending(format!(
-                "target key is not absent (observed {observed_row_count} matching row(s))"
-            )));
-        }
-        Ok(Self {
-            target_generation,
-            lease_epoch,
-            fence_seq,
-            target_fence_token,
-            observed_row_count,
-        })
+impl TargetFence {
+    fn is_active(&self) -> bool {
+        self.generation != 0 && self.lease_epoch != 0 && self.fence_seq != 0
     }
 }
 
-/// HMAC-authenticated proof generated strictly inside an apply-guard target transaction after
-/// locking `sync_pipeline_state` and the target primary key, confirming zero rows exist.
+/// Identity of exactly one guarded target transaction: the server session that holds its locks
+/// and a 256-bit random nonce drawn when the transaction began. Only the connector's guarded
+/// transaction can construct it, so a proof cannot be bound to a transaction that never existed.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct GuardedTxnIdentity {
+    connection_id: u64,
+    nonce: [u8; 32],
+}
+
+impl GuardedTxnIdentity {
+    pub(crate) fn new(connection_id: u64, nonce: [u8; 32]) -> Self {
+        Self {
+            connection_id,
+            nonce,
+        }
+    }
+
+    pub fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+}
+
+impl std::fmt::Debug for GuardedTxnIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedTxnIdentity")
+            .field("connection_id", &self.connection_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything an absent proof must be bound to. Every field is mandatory: the target table and
+/// mapping come from the event and the verified table mapping, and the fence and transaction
+/// identity come from the live guarded transaction. Crate-private so callers cannot construct
+/// a weaker expectation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AbsentProofExpectation<'a> {
+    pub(crate) target_node_id: &'a str,
+    pub(crate) event_id: u64,
+    pub(crate) source_table: &'a str,
+    /// Qualified `schema.table` of the target table whose primary key was locked.
+    pub(crate) target_table: &'a str,
+    pub(crate) key: &'a PkPayload,
+    pub(crate) mapping_fingerprint: MappingFingerprint,
+    pub(crate) fence: TargetFence,
+    pub(crate) txn: &'a GuardedTxnIdentity,
+}
+
+/// HMAC-authenticated proof that the target primary key had no row when it was locked inside one
+/// guarded target transaction. Fields are private and the only constructor is crate-private.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedAbsentProof {
     event_id: u64,
-    target_generation: SourceGeneration,
-    lease_epoch: u64,
-    fence_seq: u64,
-    target_fence_token: String,
+    target_table: String,
+    fence: TargetFence,
+    txn: GuardedTxnIdentity,
     hmac_tag: [u8; 32],
 }
 
@@ -125,21 +139,54 @@ impl ConfirmedAbsentProof {
         self.event_id
     }
 
-    pub fn target_generation(&self) -> SourceGeneration {
-        self.target_generation
+    pub fn target_table(&self) -> &str {
+        &self.target_table
     }
 
-    pub fn lease_epoch(&self) -> u64 {
-        self.lease_epoch
+    pub fn fence(&self) -> TargetFence {
+        self.fence
     }
 
-    pub fn fence_seq(&self) -> u64 {
-        self.fence_seq
+    pub fn txn(&self) -> &GuardedTxnIdentity {
+        &self.txn
     }
+}
 
-    pub fn target_fence_token(&self) -> &str {
-        &self.target_fence_token
-    }
+const ABSENT_PROOF_DOMAIN: &[u8] = b"bifrost/absent-proof/v4";
+
+fn absent_proof_tag(
+    proof_key: &AuditKey,
+    expected: &AbsentProofExpectation<'_>,
+    sign: Option<&[u8; 32]>,
+) -> SyncResult<Option<[u8; 32]>> {
+    let encoded_pk = expected.key.encode()?;
+    let event_bytes = expected.event_id.to_be_bytes();
+    let gen_bytes = expected.fence.generation.to_be_bytes();
+    let epoch_bytes = expected.fence.lease_epoch.to_be_bytes();
+    let fence_bytes = expected.fence.fence_seq.to_be_bytes();
+    let conn_bytes = expected.txn.connection_id.to_be_bytes();
+    let zero_count = 0_u64.to_be_bytes();
+    let parts: [&[u8]; 13] = [
+        proof_key.pipeline().as_bytes(),
+        expected.target_node_id.as_bytes(),
+        &event_bytes,
+        expected.source_table.as_bytes(),
+        expected.target_table.as_bytes(),
+        encoded_pk.as_slice(),
+        &expected.mapping_fingerprint.0,
+        &gen_bytes,
+        &epoch_bytes,
+        &fence_bytes,
+        &conn_bytes,
+        &expected.txn.nonce,
+        &zero_count,
+    ];
+    Ok(match sign {
+        None => Some(proof_key.sign(ABSENT_PROOF_DOMAIN, &parts)),
+        Some(tag) => proof_key
+            .verify_signature(ABSENT_PROOF_DOMAIN, &parts, tag)
+            .then_some(*tag),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,62 +206,45 @@ impl PeerImageEvidence {
         Sha256::digest(b"bifrost/absent/v1").into()
     }
 
-    /// Construct HMAC-authenticated confirmed-absent peer baseline evidence strictly from an
-    /// internal locked-transaction [`GuardedAbsentObservation`].
+    /// Signs a confirmed-absent peer baseline. Called only by the guarded target transaction
+    /// right after `SELECT COUNT(*) ... FOR UPDATE` on the derived target key returned
+    /// `observed_row_count` inside that same transaction.
     pub(crate) fn confirmed_absent(
         proof_key: &AuditKey,
-        target_node_id: &str,
-        event_id: u64,
-        table: &str,
-        key: &PkPayload,
-        mapping_fingerprint: MappingFingerprint,
-        observation: GuardedAbsentObservation,
+        expected: &AbsentProofExpectation<'_>,
+        observed_row_count: u64,
     ) -> SyncResult<Self> {
-        let validated = GuardedAbsentObservation::new(
-            observation.target_generation,
-            observation.lease_epoch,
-            observation.fence_seq,
-            observation.target_fence_token,
-            observation.observed_row_count,
-        )?;
-        let encoded_pk = key.encode()?;
-        let event_bytes = event_id.to_be_bytes();
-        let gen_bytes = validated.target_generation.to_be_bytes();
-        let epoch_bytes = validated.lease_epoch.to_be_bytes();
-        let fence_bytes = validated.fence_seq.to_be_bytes();
-        let count_bytes = validated.observed_row_count.to_be_bytes();
-        let hmac_tag = proof_key.sign(
-            b"bifrost/absent-proof/v3",
-            &[
-                proof_key.pipeline().as_bytes(),
-                target_node_id.as_bytes(),
-                &event_bytes,
-                table.as_bytes(),
-                encoded_pk.as_slice(),
-                &mapping_fingerprint.0,
-                &gen_bytes,
-                &epoch_bytes,
-                &fence_bytes,
-                validated.target_fence_token.as_bytes(),
-                &count_bytes,
-            ],
-        );
+        if !expected.fence.is_active() {
+            return Err(SyncError::LeaseLost(
+                "absent proof requires an active target generation, lease epoch, and fence sequence"
+                    .into(),
+            ));
+        }
+        if observed_row_count != 0 {
+            return Err(SyncError::ConflictPending(format!(
+                "target key is not absent (observed {observed_row_count} matching row(s))"
+            )));
+        }
+        let hmac_tag =
+            absent_proof_tag(proof_key, expected, None)?.expect("signing always yields a tag");
         Ok(Self {
-            mapping_fingerprint,
+            mapping_fingerprint: expected.mapping_fingerprint,
             image_digest: Self::absent_digest(),
             row: None,
             absent_proof: Some(ConfirmedAbsentProof {
-                event_id,
-                target_generation: validated.target_generation,
-                lease_epoch: validated.lease_epoch,
-                fence_seq: validated.fence_seq,
-                target_fence_token: validated.target_fence_token,
+                event_id: expected.event_id,
+                target_table: expected.target_table.to_owned(),
+                fence: expected.fence,
+                txn: expected.txn.clone(),
                 hmac_tag,
             }),
         })
     }
 
-    pub fn verify_absent_proof(
+    /// Verifies the proof against a complete expectation. The HMAC is recomputed from the
+    /// expectation rather than from the proof's own fields, so a proof for another event,
+    /// table, key, mapping, fence, or transaction is rejected.
+    pub(crate) fn verify_absent_proof(
         &self,
         proof_key: &AuditKey,
         expected: &AbsentProofExpectation<'_>,
@@ -224,83 +254,46 @@ impl PeerImageEvidence {
                 "absent peer baseline lacks target-verified absence proof".into(),
             ));
         };
-        if expected.expected_target_generation == 0
-            || expected.expected_lease_epoch == 0
-            || proof.target_generation != expected.expected_target_generation
-            || proof.lease_epoch != expected.expected_lease_epoch
-        {
-            return Err(SyncError::LeaseLost(format!(
-                "confirmed peer absence proof belongs to stale target generation {} or epoch {} (expected gen={}, epoch={})",
-                proof.target_generation,
-                proof.lease_epoch,
-                expected.expected_target_generation,
-                expected.expected_lease_epoch
-            )));
-        }
-        if let Some(live_fence_seq) = expected.expected_fence_seq
-            && proof.fence_seq != live_fence_seq
-        {
-            return Err(SyncError::LeaseLost(format!(
-                "confirmed peer absence proof fence_seq {} does not match live transaction fence_seq {}",
-                proof.fence_seq, live_fence_seq
-            )));
-        }
-        if proof.event_id != expected.expected_event_id {
-            return Err(SyncError::PayloadVerificationFailed(format!(
-                "confirmed peer absence proof is bound to event_id {}, cannot replay for event_id {}",
-                proof.event_id, expected.expected_event_id
-            )));
-        }
-        if proof.fence_seq == 0
-            || proof.target_fence_token.trim().is_empty()
-            || proof.target_fence_token.len() > 256
-        {
+        if self.row.is_some() || self.image_digest != Self::absent_digest() {
             return Err(SyncError::PayloadVerificationFailed(
-                "confirmed peer absence proof lacks a valid guard fence token".into(),
+                "absent proof must carry the absent digest and no row image".into(),
             ));
         }
-        let encoded_pk = expected.key.encode()?;
-        let event_bytes = proof.event_id.to_be_bytes();
-        let gen_bytes = proof.target_generation.to_be_bytes();
-        let epoch_bytes = proof.lease_epoch.to_be_bytes();
-        let fence_bytes = proof.fence_seq.to_be_bytes();
-        let zero_count = 0_u64.to_be_bytes();
-        let valid = proof_key.verify_signature(
-            b"bifrost/absent-proof/v3",
-            &[
-                proof_key.pipeline().as_bytes(),
-                expected.target_node_id.as_bytes(),
-                &event_bytes,
-                expected.table.as_bytes(),
-                encoded_pk.as_slice(),
-                &self.mapping_fingerprint.0,
-                &gen_bytes,
-                &epoch_bytes,
-                &fence_bytes,
-                proof.target_fence_token.as_bytes(),
-                &zero_count,
-            ],
-            &proof.hmac_tag,
-        );
-        if !valid {
+        if !expected.fence.is_active() || proof.fence != expected.fence {
+            return Err(SyncError::LeaseLost(format!(
+                "absent proof belongs to target fence {:?}, live guarded transaction holds {:?}",
+                proof.fence, expected.fence
+            )));
+        }
+        if proof.event_id != expected.event_id {
+            return Err(SyncError::PayloadVerificationFailed(format!(
+                "absent proof is bound to event_id {}, cannot replay for event_id {}",
+                proof.event_id, expected.event_id
+            )));
+        }
+        if proof.target_table != expected.target_table {
+            return Err(SyncError::PayloadVerificationFailed(format!(
+                "absent proof observed target table {:?}, event maps to {:?}",
+                proof.target_table, expected.target_table
+            )));
+        }
+        if &proof.txn != expected.txn {
+            return Err(SyncError::PayloadVerificationFailed(
+                "absent proof was observed in a different guarded target transaction".into(),
+            ));
+        }
+        if self.mapping_fingerprint != expected.mapping_fingerprint {
+            return Err(SyncError::SchemaMismatch(
+                "absent proof uses a different mapping fingerprint".into(),
+            ));
+        }
+        if absent_proof_tag(proof_key, expected, Some(&proof.hmac_tag))?.is_none() {
             return Err(SyncError::PayloadVerificationFailed(
                 "confirmed peer absence proof failed HMAC authentication".into(),
             ));
         }
         Ok(())
     }
-}
-
-/// Expected authority and transaction fence tuple verified against a [`ConfirmedAbsentProof`].
-#[derive(Debug, Clone, Copy)]
-pub struct AbsentProofExpectation<'a> {
-    pub target_node_id: &'a str,
-    pub expected_event_id: u64,
-    pub table: &'a str,
-    pub key: &'a PkPayload,
-    pub expected_target_generation: SourceGeneration,
-    pub expected_lease_epoch: u64,
-    pub expected_fence_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

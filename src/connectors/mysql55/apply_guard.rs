@@ -1,17 +1,29 @@
-//! Session context for a single fenced MySQL write. The caller owns the transaction.
+//! Loop-guarded MySQL target writes and the fenced target transaction that binds absent-peer
+//! proofs to the transaction that observed them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 
 use mysql_async::{Conn, Params, Row, Value, prelude::Queryable};
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
 
-use crate::core::conflict::{GuardedAbsentObservation, PeerImageEvidence};
+use crate::core::conflict::{
+    AbsentProofExpectation, AuditKey, GuardedTxnIdentity, PeerImageEvidence, TargetFence,
+};
 use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::metadata::{MappingFingerprint, TableSchema};
-use crate::core::models::{BidirectionalApplyContext, OpType, OutboxEvent, PkPayload, RowVersion};
+use crate::core::models::{
+    BidirectionalApplyContext, GuardedAbsentAuthority, GuardedCommitReceipt, GuardedVerifiedEvent,
+    OpType, OutboxEvent, PkPayload, RowVersion,
+};
 use crate::core::row_payload::RowPayloadLimits;
 use crate::core::traits::DdlDialect;
 
 use super::{
     dialect::{MySql55Dialect, PIPELINE_STATE_TABLE},
+    metadata::MySql55MetadataInspector,
     mysql_error,
     reader::row_key_predicate,
 };
@@ -64,70 +76,66 @@ pub async fn execute_guarded_statement_with_fault(
     params: Params,
     fault: Option<GuardFault>,
 ) -> SyncResult<(Conn, SyncResult<u64>)> {
+    match guarded_statement_on(&mut conn, statement, sql, params, fault).await {
+        Ok(write) => Ok((conn, write)),
+        Err(error) => {
+            let _ = conn.disconnect().await;
+            Err(error)
+        }
+    }
+}
+
+/// Sets, uses, restores, and verifies the loop guard on `conn`. The outer error means the guard
+/// state is uncertain and the connection must be discarded; the inner result is the DML outcome.
+async fn guarded_statement_on(
+    conn: &mut Conn,
+    statement: &ApplyStatement<'_>,
+    sql: &str,
+    params: Params,
+    fault: Option<GuardFault>,
+) -> SyncResult<SyncResult<u64>> {
     let context = statement.parameters()?;
     if fault == Some(GuardFault::FailReadBefore) {
-        let _ = conn.disconnect().await;
         return Err(SyncError::LoopGuardViolation(
             "injected failure reading MySQL statement guard".into(),
         ));
     }
-    let previous = match read_context(&mut conn).await {
-        Ok(previous) => previous,
-        Err(error) => {
-            let _ = conn.disconnect().await;
-            return Err(error);
-        }
-    };
+    let previous = read_context(conn).await?;
     if has_active_applying(&previous) {
-        let _ = conn.disconnect().await;
         return Err(SyncError::LoopGuardViolation(
             "MySQL connection entered guarded statement with active @bifrost_applying state".into(),
         ));
     }
     if fault == Some(GuardFault::FailSetContext) {
-        let _ = conn.disconnect().await;
         return Err(SyncError::LoopGuardViolation(
             "injected failure setting MySQL statement guard".into(),
         ));
     }
-    if let Err(error) = conn
-        .exec_drop(SET_CONTEXT, Params::Positional(context))
+    conn.exec_drop(SET_CONTEXT, Params::Positional(context))
         .await
-    {
-        let _ = conn.disconnect().await;
-        return Err(mysql_error("set MySQL statement guard", error));
-    }
+        .map_err(|error| mysql_error("set MySQL statement guard", error))?;
     let write = conn.exec_drop(sql, params).await;
     let affected_rows = conn.affected_rows();
     if fault == Some(GuardFault::FailRestoreReset) {
-        let _ = conn.disconnect().await;
         return Err(SyncError::LoopGuardViolation(
             "injected failure restoring MySQL statement guard".into(),
         ));
     }
-    if let Err(error) = conn
-        .exec_drop(SET_CONTEXT, Params::Positional(previous.clone()))
+    conn.exec_drop(SET_CONTEXT, Params::Positional(previous.clone()))
         .await
-    {
-        let _ = conn.disconnect().await;
-        return Err(mysql_error("restore MySQL statement guard", error));
-    }
-    let verified = match read_context(&mut conn).await {
+        .map_err(|error| mysql_error("restore MySQL statement guard", error))?;
+    let verified = match read_context(conn).await {
         Ok(current) if fault != Some(GuardFault::CorruptRestoreVerify) => current == previous,
         _ => false,
     };
     if !verified {
-        let _ = conn.disconnect().await;
         return Err(SyncError::LoopGuardViolation(
             "MySQL could not verify the restored statement guard".into(),
         ));
     }
-    Ok((
-        conn,
-        write
-            .map(|()| affected_rows)
-            .map_err(|error| mysql_error("execute guarded MySQL write", error)),
-    ))
+    Ok(write
+        .map(|()| affected_rows)
+        .map_err(|error| mysql_error("execute guarded MySQL write", error)))
 }
 
 /// Runs a single guarded statement inside its own transaction and evicts the connection on any
@@ -297,13 +305,13 @@ impl ApplyStatement<'_> {
     }
 }
 
-/// Locks `sync_pipeline_state` for `pipeline_id` (`SELECT ... FOR UPDATE`), verifies its live
-/// `(source_generation, lease_epoch)` against `context`, and returns `(source_generation, lease_epoch, fence_seq)`.
+/// Locks `sync_pipeline_state` for the context pipeline (`SELECT ... FOR UPDATE`) and verifies its
+/// live `(source_generation, lease_epoch)` against `context`.
 async fn lock_and_read_pipeline_fence(
     conn: &mut Conn,
     pipeline_schema: &str,
     context: &BidirectionalApplyContext,
-) -> SyncResult<(u64, u64, u64)> {
+) -> SyncResult<TargetFence> {
     let Some(expected_gen) = context.target_generation() else {
         return Err(SyncError::ConflictPending(
             "target apply context lacks configured target generation for fence verification".into(),
@@ -321,107 +329,663 @@ async fn lock_and_read_pipeline_fence(
         )
         .await
         .map_err(|e| mysql_error("lock MySQL pipeline fence state", e))?;
-    let Some((live_gen, live_epoch, fence_seq)) = row else {
+    let Some((generation, lease_epoch, fence_seq)) = row else {
         return Err(SyncError::LeaseLost(format!(
             "missing sync_pipeline_state fence row for pipeline {:?}",
             context.apply_context().scope.pipeline_id
         )));
     };
-    if live_gen != expected_gen || live_epoch != expected_epoch || fence_seq == 0 {
+    if generation != expected_gen || lease_epoch != expected_epoch || fence_seq == 0 {
         return Err(SyncError::LeaseLost(format!(
-            "target pipeline fence mismatch: live=({live_gen}, {live_epoch}, {fence_seq}), expected=({expected_gen}, {expected_epoch})"
+            "target pipeline fence mismatch: live=({generation}, {lease_epoch}, {fence_seq}), expected=({expected_gen}, {expected_epoch})"
         )));
     }
-    Ok((live_gen, live_epoch, fence_seq))
+    Ok(TargetFence {
+        generation,
+        lease_epoch,
+        fence_seq,
+    })
 }
 
-/// Locks both `sync_pipeline_state` and the target primary key row/gap inside the caller's open
-/// transaction (`START TRANSACTION`), proves zero matching rows exist on `target_table`, and
-/// attaches an internal HMAC-signed `ConfirmedAbsentProof` bound to `event.event_id`,
-/// `(live_gen, live_epoch, live_fence_seq)`, and target PK.
-pub async fn observe_absent_peer_in_tx(
-    conn: &mut Conn,
-    pipeline_schema: &str,
-    target_schema: &str,
-    target_table: &TableSchema,
-    context: &BidirectionalApplyContext,
-    mapping_fingerprint: MappingFingerprint,
-    event: &mut OutboxEvent,
-) -> SyncResult<()> {
-    let Some(proof_key) = context.absent_proof_key() else {
-        return Err(SyncError::ConflictPending(
-            "cannot observe target peer absence without configured HMAC proof key".into(),
-        ));
-    };
-    let (live_gen, live_epoch, fence_seq) =
-        lock_and_read_pipeline_fence(conn, pipeline_schema, context).await?;
-    let tx_conn_id: u64 = conn
-        .query_first("SELECT CONNECTION_ID()")
-        .await
-        .map_err(|e| mysql_error("read target guard connection id", e))?
-        .ok_or_else(|| {
-            SyncError::LoopGuardViolation("missing target guard connection id".into())
-        })?;
-    let fence_token =
-        format!("mysql-tx:{tx_conn_id}:gen:{live_gen}:ep:{live_epoch}:seq:{fence_seq}");
+/// Verified mapping from one source table to an InnoDB target table, read from the live target
+/// database. The guarded transaction derives every target table, primary key, and mapping
+/// fingerprint from these mappings and the event; callers never pass them per call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedTargetMapping {
+    source_table: String,
+    target: TableSchema,
+    qualified_target: String,
+    fingerprint: MappingFingerprint,
+}
 
-    let keys_to_confirm: Vec<PkPayload> = event
-        .causality
-        .as_ref()
-        .map(|causality| {
-            causality
-                .keys
-                .iter()
-                .filter(|entry| {
-                    entry.peer_image.is_none()
-                        || !entry.baseline.contains_key(context.target_node_id())
-                })
-                .map(|entry| entry.key.clone())
-                .collect()
+impl GuardedTargetMapping {
+    /// Inspects `target_schema.target_table` on the live target and binds it to `source_table`
+    /// and the shared mapping fingerprint.
+    pub async fn inspect(
+        inspector: &MySql55MetadataInspector,
+        source_table: &str,
+        target_schema: &str,
+        target_table: &str,
+        fingerprint: MappingFingerprint,
+    ) -> SyncResult<Self> {
+        MySql55Dialect.quote_identifier(source_table)?;
+        let target = inspector
+            .preflight_table(target_schema, target_table)
+            .await?;
+        if !target
+            .storage_engine
+            .as_deref()
+            .is_some_and(|engine| engine.eq_ignore_ascii_case("InnoDB"))
+            || target.primary_key.is_empty()
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "guarded target `{target_schema}`.`{target_table}` must be an InnoDB table with a primary key"
+            )));
+        }
+        Ok(Self {
+            source_table: source_table.to_owned(),
+            qualified_target: format!("{}.{}", target.schema_name, target.table_name),
+            target,
+            fingerprint,
         })
-        .unwrap_or_default();
+    }
 
-    for key in keys_to_confirm {
-        let (qualified_target, predicate, params) =
-            row_key_predicate(target_schema, target_table, &key)?;
-        let count: Option<u64> = conn
-            .exec_first(
-                format!("SELECT COUNT(*) FROM {qualified_target} WHERE {predicate} FOR UPDATE"),
-                Params::Positional(params),
-            )
+    pub fn source_table(&self) -> &str {
+        &self.source_table
+    }
+
+    pub fn target(&self) -> &TableSchema {
+        &self.target
+    }
+
+    pub fn fingerprint(&self) -> MappingFingerprint {
+        self.fingerprint
+    }
+}
+
+/// Absent proofs observed for one event inside one guarded transaction. Not constructible,
+/// cloneable, or storable outside the borrow of the transaction that produced it.
+pub struct AbsentProofs<'t> {
+    event_id: u64,
+    source_table: String,
+    txn: GuardedTxnIdentity,
+    proofs: Vec<(PkPayload, PeerImageEvidence)>,
+    _txn: PhantomData<&'t GuardedApplyTxn>,
+}
+
+impl AbsentProofs<'_> {
+    pub fn len(&self) -> usize {
+        self.proofs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.proofs.is_empty()
+    }
+}
+
+impl std::fmt::Debug for AbsentProofs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbsentProofs")
+            .field("event_id", &self.event_id)
+            .field("source_table", &self.source_table)
+            .field("keys", &self.proofs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An event whose causal evidence, including every absent proof, was verified inside the
+/// borrowing guarded transaction against its live fence and identity.
+pub struct GuardedEvent<'t> {
+    event: OutboxEvent,
+    txn: GuardedTxnIdentity,
+    _txn: PhantomData<&'t GuardedApplyTxn>,
+}
+
+impl GuardedEvent<'_> {
+    pub fn event(&self) -> &OutboxEvent {
+        &self.event
+    }
+}
+
+impl std::fmt::Debug for GuardedEvent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedEvent")
+            .field("event_id", &self.event.event_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One fenced target InnoDB transaction (SPEC §3.8.1, §7.5, §7.6). It owns the connection, holds
+/// the `sync_pipeline_state` row lock from `begin` until `commit`/`rollback`, and is the only
+/// way to observe absence, verify, and write: every step runs on the same session inside the
+/// same REPEATABLE READ transaction, so the primary-key gap locks taken while observing absence
+/// still protect the key when the business row is written.
+///
+/// Any database error, uncertain guard state, or drop without commit discards the connection,
+/// which rolls the transaction back on the server.
+pub struct GuardedApplyTxn {
+    conn: Mutex<Option<Conn>>,
+    context: BidirectionalApplyContext,
+    proof_key: AuditKey,
+    pipeline_schema: String,
+    mappings: BTreeMap<String, GuardedTargetMapping>,
+    fence: TargetFence,
+    identity: GuardedTxnIdentity,
+    verified: std::sync::Mutex<Vec<GuardedVerifiedEvent>>,
+}
+
+impl std::fmt::Debug for GuardedApplyTxn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedApplyTxn")
+            .field("pipeline_schema", &self.pipeline_schema)
+            .field("fence", &self.fence)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GuardedApplyTxn {
+    /// Starts a REPEATABLE READ transaction on `conn`, locks the pipeline fence row, and draws
+    /// the transaction nonce. The connection is discarded on failure.
+    pub async fn begin(
+        mut conn: Conn,
+        pipeline_schema: &str,
+        context: &BidirectionalApplyContext,
+        mappings: impl IntoIterator<Item = GuardedTargetMapping>,
+    ) -> SyncResult<Self> {
+        match Self::begin_on(&mut conn, pipeline_schema, context, mappings).await {
+            Ok((proof_key, mappings, fence, identity)) => Ok(Self {
+                conn: Mutex::new(Some(conn)),
+                context: context.clone(),
+                proof_key,
+                pipeline_schema: pipeline_schema.to_owned(),
+                mappings,
+                fence,
+                identity,
+                verified: std::sync::Mutex::new(Vec::new()),
+            }),
+            Err(error) => {
+                let _ = conn.disconnect().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn begin_on(
+        conn: &mut Conn,
+        pipeline_schema: &str,
+        context: &BidirectionalApplyContext,
+        mappings: impl IntoIterator<Item = GuardedTargetMapping>,
+    ) -> SyncResult<(
+        AuditKey,
+        BTreeMap<String, GuardedTargetMapping>,
+        TargetFence,
+        GuardedTxnIdentity,
+    )> {
+        let (Some(proof_key), Some(_)) = (context.absent_proof_key(), context.target_generation())
+        else {
+            return Err(SyncError::ConflictPending(
+                "guarded target transaction requires target generation and HMAC proof key".into(),
+            ));
+        };
+        MySql55Dialect.quote_identifier(pipeline_schema)?;
+        let mut by_source = BTreeMap::new();
+        for mapping in mappings {
+            if by_source
+                .insert(mapping.source_table.clone(), mapping)
+                .is_some()
+            {
+                return Err(SyncError::ConfigurationError(
+                    "guarded target transaction has duplicate source table mappings".into(),
+                ));
+            }
+        }
+        if by_source.is_empty() {
+            return Err(SyncError::ConfigurationError(
+                "guarded target transaction requires at least one verified table mapping".into(),
+            ));
+        }
+        let previous = read_context(conn).await?;
+        if has_active_applying(&previous) {
+            return Err(SyncError::LoopGuardViolation(
+                "guarded target transaction started on a connection with active @bifrost_applying"
+                    .into(),
+            ));
+        }
+        let (connection_id, unsafe_gaps): (u64, u64) = conn
+            .query_first("SELECT CONNECTION_ID(), @@GLOBAL.innodb_locks_unsafe_for_binlog")
             .await
-            .map_err(|e| mysql_error("lock and check target primary key absence", e))?;
-        let observed = count.ok_or_else(|| {
-            SyncError::SchemaMismatch("target primary key absence query returned no count".into())
+            .map_err(|e| mysql_error("read guarded transaction session", e))?
+            .ok_or_else(|| {
+                SyncError::LoopGuardViolation("missing guarded transaction session".into())
+            })?;
+        if unsafe_gaps != 0 {
+            return Err(SyncError::ConfigurationError(
+                "innodb_locks_unsafe_for_binlog disables the gap locks that keep observed absence stable"
+                    .into(),
+            ));
+        }
+        conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(|e| mysql_error("select guarded transaction isolation", e))?;
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(|e| mysql_error("start guarded target transaction", e))?;
+        let fence = lock_and_read_pipeline_fence(conn, pipeline_schema, context).await?;
+        let mut nonce = [0_u8; 32];
+        SystemRandom::new().fill(&mut nonce).map_err(|_| {
+            SyncError::LoopGuardViolation("could not draw guarded transaction nonce".into())
         })?;
-        let obs =
-            GuardedAbsentObservation::new(live_gen, live_epoch, fence_seq, &fence_token, observed)?;
-        let proof = PeerImageEvidence::confirmed_absent(
-            proof_key,
-            context.target_node_id(),
-            event.event_id,
-            &event.table_name,
-            &key,
-            mapping_fingerprint,
-            obs,
+        Ok((
+            proof_key.clone(),
+            by_source,
+            fence,
+            GuardedTxnIdentity::new(connection_id, nonce),
+        ))
+    }
+
+    pub fn fence(&self) -> TargetFence {
+        self.fence
+    }
+
+    pub fn identity(&self) -> &GuardedTxnIdentity {
+        &self.identity
+    }
+
+    /// Locks each event key whose peer baseline is unknown on its derived target table
+    /// (`SELECT COUNT(*) ... FOR UPDATE`) and signs an absent proof bound to this transaction.
+    /// A present row fails with `ConflictPending` and leaves the transaction usable.
+    pub async fn observe_absent(&self, event: &OutboxEvent) -> SyncResult<AbsentProofs<'_>> {
+        let mapping = self.mapping_for(event)?;
+        let keys = self.keys_needing_absence(event)?;
+        let mut proofs = Vec::with_capacity(keys.len());
+        let mut guard = self.conn.lock().await;
+        for key in keys {
+            let (qualified, predicate, params) =
+                row_key_predicate(&mapping.target.schema_name, &mapping.target, &key)?;
+            let conn = live_conn(&mut guard)?;
+            let count: Option<u64> = match conn
+                .exec_first(
+                    format!("SELECT COUNT(*) FROM {qualified} WHERE {predicate} FOR UPDATE"),
+                    Params::Positional(params),
+                )
+                .await
+            {
+                Ok(count) => count,
+                Err(error) => {
+                    discard(&mut guard).await;
+                    return Err(mysql_error(
+                        "lock and check target primary key absence",
+                        error,
+                    ));
+                }
+            };
+            let observed = count.ok_or_else(|| {
+                SyncError::SchemaMismatch(
+                    "target primary key absence query returned no count".into(),
+                )
+            })?;
+            let proof = PeerImageEvidence::confirmed_absent(
+                &self.proof_key,
+                &AbsentProofExpectation {
+                    target_node_id: self.context.target_node_id(),
+                    event_id: event.event_id,
+                    source_table: &event.table_name,
+                    target_table: &mapping.qualified_target,
+                    key: &key,
+                    mapping_fingerprint: mapping.fingerprint,
+                    fence: self.fence,
+                    txn: &self.identity,
+                },
+                observed,
+            )?;
+            proofs.push((key, proof));
+        }
+        Ok(AbsentProofs {
+            event_id: event.event_id,
+            source_table: event.table_name.clone(),
+            txn: self.identity.clone(),
+            proofs,
+            _txn: PhantomData,
+        })
+    }
+
+    /// Re-locks the fence row, checks the session, attaches `proofs`, and validates the complete
+    /// event with this transaction as the mandatory absent-proof authority. Missing, extra,
+    /// foreign, or replayed proofs fail closed.
+    pub async fn verify(
+        &self,
+        event: &OutboxEvent,
+        proofs: AbsentProofs<'_>,
+    ) -> SyncResult<GuardedEvent<'_>> {
+        if proofs.txn != self.identity {
+            return Err(SyncError::PayloadVerificationFailed(
+                "absent proofs were observed in a different guarded target transaction".into(),
+            ));
+        }
+        if proofs.event_id != event.event_id || proofs.source_table != event.table_name {
+            return Err(SyncError::PayloadVerificationFailed(
+                "absent proofs belong to another event".into(),
+            ));
+        }
+        let mapping = self.mapping_for(event)?;
+        let needed: BTreeSet<Vec<u8>> = self
+            .keys_needing_absence(event)?
+            .iter()
+            .map(PkPayload::encode)
+            .collect::<Result<_, _>>()?;
+        let supplied: BTreeSet<Vec<u8>> = proofs
+            .proofs
+            .iter()
+            .map(|(key, _)| key.encode())
+            .collect::<Result<_, _>>()?;
+        if supplied.len() != proofs.proofs.len() || supplied != needed {
+            return Err(SyncError::ConflictPending(
+                "every unknown peer baseline requires exactly one absent proof from this transaction"
+                    .into(),
+            ));
+        }
+        self.recheck_fence().await?;
+        let mut completed = event.clone();
+        for (key, proof) in proofs.proofs {
+            self.context
+                .attach_absent_peer(&mut completed, &key, proof)?;
+        }
+        self.context.validate_event_in_guarded_txn(
+            &completed,
+            &GuardedAbsentAuthority {
+                target_table: &mapping.qualified_target,
+                mapping_fingerprint: mapping.fingerprint,
+                fence: self.fence,
+                txn: &self.identity,
+            },
         )?;
-        context.confirm_absent_peer(event, &key, proof)?;
+        Ok(GuardedEvent {
+            event: completed,
+            txn: self.identity.clone(),
+            _txn: PhantomData,
+        })
+    }
+
+    /// Executes one business INSERT, UPDATE, or DELETE for `event` under the loop guard. The
+    /// guarded table, keys, and peer image are derived from the verified event and its mapping.
+    /// Any failure discards the transaction.
+    pub async fn execute(
+        &self,
+        event: &GuardedEvent<'_>,
+        sql: &str,
+        params: Params,
+    ) -> SyncResult<u64> {
+        self.execute_with_fault(event, sql, params, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn execute_with_fault(
+        &self,
+        event: &GuardedEvent<'_>,
+        sql: &str,
+        params: Params,
+        fault: Option<GuardFault>,
+    ) -> SyncResult<u64> {
+        if event.txn != self.identity {
+            return Err(SyncError::PayloadVerificationFailed(
+                "event was verified in a different guarded target transaction".into(),
+            ));
+        }
+        require_single_business_dml(sql)?;
+        let verified = &event.event;
+        let mapping = self.mapping_for(verified)?;
+        let (written_key, peer_image) = match verified.op_type {
+            OpType::Delete => (
+                verified.old_pk.as_ref(),
+                PeerImageEvidence {
+                    mapping_fingerprint: mapping.fingerprint,
+                    image_digest: PeerImageEvidence::tombstone_digest(),
+                    row: None,
+                    absent_proof: None,
+                },
+            ),
+            OpType::Insert | OpType::Update => {
+                let row = verified.new_row_payload.clone().ok_or_else(|| {
+                    SyncError::PayloadVerificationFailed("guarded write lacks its new row".into())
+                })?;
+                let image_digest = match row.wire_bytes() {
+                    Some(wire) => Sha256::digest(wire).into(),
+                    None => row.digest(RowPayloadLimits::UNBOUNDED)?,
+                };
+                (
+                    verified.new_pk.as_ref(),
+                    PeerImageEvidence {
+                        mapping_fingerprint: mapping.fingerprint,
+                        image_digest,
+                        row: Some(row),
+                        absent_proof: None,
+                    },
+                )
+            }
+        };
+        let written_key = written_key.ok_or_else(|| {
+            SyncError::ConflictPending("guarded write lacks its primary key".into())
+        })?;
+        let version = verified
+            .causality
+            .as_ref()
+            .and_then(|causality| causality.keys.iter().find(|e| &e.key == written_key))
+            .map(|evidence| evidence.new_version)
+            .ok_or_else(|| {
+                SyncError::ConflictPending("guarded write lacks causal evidence for its key".into())
+            })?;
+        let statement = ApplyStatement {
+            schema: &mapping.target.schema_name,
+            table: &mapping.target.table_name,
+            op: verified.op_type,
+            old_key: verified.old_pk.as_ref(),
+            new_key: verified.new_pk.as_ref(),
+            origin: self.context.origin_node_id(),
+            peer_version: RowVersion {
+                generation: verified.source_generation,
+                version,
+            },
+            peer_image: &peer_image,
+        };
+        let mut guard = self.conn.lock().await;
+        let conn = live_conn(&mut guard)?;
+        let outcome = guarded_statement_on(conn, &statement, sql, params, fault).await;
+        let affected = match outcome {
+            Ok(Ok(affected)) => affected,
+            Ok(Err(error)) | Err(error) => {
+                discard(&mut guard).await;
+                return Err(error);
+            }
+        };
+        drop(guard);
+        let mut recorded = self
+            .verified
+            .lock()
+            .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))?;
+        if !recorded.iter().any(|entry| entry.event == *verified) {
+            recorded.push(GuardedVerifiedEvent {
+                event: verified.clone(),
+                target_table: mapping.qualified_target.clone(),
+                mapping_fingerprint: mapping.fingerprint,
+            });
+        }
+        Ok(affected)
+    }
+
+    /// Commits and returns the connection plus the receipt naming every event written here. A
+    /// failed or uncertain commit discards the connection and returns an error (no ACK).
+    pub async fn commit(self) -> SyncResult<(Conn, GuardedCommitReceipt)> {
+        self.commit_with_fault(None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn commit_with_fault(
+        mut self,
+        fault: Option<GuardFault>,
+    ) -> SyncResult<(Conn, GuardedCommitReceipt)> {
+        let mut conn = self.conn.get_mut().take().ok_or_else(discarded_error)?;
+        let events = std::mem::take(
+            &mut *self
+                .verified
+                .lock()
+                .map_err(|_| SyncError::LoopGuardViolation("guarded txn state poisoned".into()))?,
+        );
+        if let Err(error) = conn.query_drop("COMMIT").await {
+            let _ = conn.disconnect().await;
+            return Err(SyncError::TransactionError {
+                kind: TransactionKind::Other,
+                message: format!("guarded target COMMIT outcome is uncertain: {error}"),
+            });
+        }
+        if fault == Some(GuardFault::UncertainCommit) {
+            let _ = conn.disconnect().await;
+            return Err(SyncError::TransactionError {
+                kind: TransactionKind::Other,
+                message: "injected uncertain guarded target COMMIT; connection evicted".into(),
+            });
+        }
+        Ok((
+            conn,
+            GuardedCommitReceipt::new(self.identity.clone(), self.fence, events),
+        ))
+    }
+
+    /// Rolls back and returns the connection; a failed rollback discards it.
+    pub async fn rollback(mut self) -> SyncResult<Conn> {
+        let mut conn = self.conn.get_mut().take().ok_or_else(discarded_error)?;
+        if let Err(error) = conn.query_drop("ROLLBACK").await {
+            let _ = conn.disconnect().await;
+            return Err(mysql_error("roll back guarded target transaction", error));
+        }
+        Ok(conn)
+    }
+
+    fn mapping_for(&self, event: &OutboxEvent) -> SyncResult<&GuardedTargetMapping> {
+        let mapping = self.mappings.get(&event.table_name).ok_or_else(|| {
+            SyncError::SchemaMismatch(format!(
+                "source table `{}` has no verified guarded target mapping",
+                event.table_name
+            ))
+        })?;
+        let image = event
+            .new_row_payload
+            .as_ref()
+            .or(event.old_row_payload.as_ref())
+            .ok_or_else(|| {
+                SyncError::PayloadVerificationFailed("guarded event lacks a row image".into())
+            })?;
+        if image.mapping_fingerprint() != mapping.fingerprint {
+            return Err(SyncError::SchemaMismatch(
+                "event row image does not match the verified target mapping fingerprint".into(),
+            ));
+        }
+        Ok(mapping)
+    }
+
+    fn keys_needing_absence(&self, event: &OutboxEvent) -> SyncResult<Vec<PkPayload>> {
+        let causality = event
+            .causality
+            .as_ref()
+            .ok_or_else(|| SyncError::ConflictPending("event lacks causal evidence".into()))?;
+        let target = self.context.target_node_id();
+        let mut keys = Vec::new();
+        for entry in &causality.keys {
+            match (
+                entry.peer_image.is_none(),
+                entry.baseline.contains_key(target),
+            ) {
+                (true, false) => keys.push(entry.key.clone()),
+                (false, true) => {}
+                _ => {
+                    return Err(SyncError::ConflictPending(
+                        "peer baseline and peer image evidence are inconsistent".into(),
+                    ));
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    async fn recheck_fence(&self) -> SyncResult<()> {
+        let mut guard = self.conn.lock().await;
+        let conn = live_conn(&mut guard)?;
+        let checked: SyncResult<()> = async {
+            let session: Option<u64> = conn
+                .query_first("SELECT CONNECTION_ID()")
+                .await
+                .map_err(|e| mysql_error("re-read guarded transaction session", e))?;
+            if session != Some(self.identity.connection_id()) {
+                return Err(SyncError::LoopGuardViolation(
+                    "guarded target transaction session changed".into(),
+                ));
+            }
+            let live =
+                lock_and_read_pipeline_fence(conn, &self.pipeline_schema, &self.context).await?;
+            if live != self.fence {
+                return Err(SyncError::LeaseLost(format!(
+                    "target fence changed inside guarded transaction: {live:?} != {:?}",
+                    self.fence
+                )));
+            }
+            Ok(())
+        }
+        .await;
+        if checked.is_err() {
+            discard(&mut guard).await;
+        }
+        checked
+    }
+}
+
+impl Drop for GuardedApplyTxn {
+    fn drop(&mut self) {
+        // An abandoned transaction must not return to a pool with its locks and loop guard.
+        if let Some(conn) = self.conn.get_mut().take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = conn.disconnect().await;
+            });
+        }
+    }
+}
+
+fn discarded_error() -> SyncError {
+    SyncError::TransactionError {
+        kind: TransactionKind::Other,
+        message: "guarded target transaction connection was discarded after a failure".into(),
+    }
+}
+
+fn live_conn(guard: &mut Option<Conn>) -> SyncResult<&mut Conn> {
+    guard.as_mut().ok_or_else(discarded_error)
+}
+
+async fn discard(guard: &mut Option<Conn>) {
+    if let Some(conn) = guard.take() {
+        let _ = conn.disconnect().await;
+    }
+}
+
+/// Business writes inside the guarded transaction are a single prepared INSERT, UPDATE, or
+/// DELETE, so caller SQL cannot end the transaction (COMMIT, DDL) or release its locks.
+fn require_single_business_dml(sql: &str) -> SyncResult<()> {
+    let keyword: String = sql
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect();
+    if !matches!(
+        keyword.to_ascii_uppercase().as_str(),
+        "INSERT" | "UPDATE" | "DELETE"
+    ) || sql.contains(';')
+    {
+        return Err(SyncError::UnsupportedOperation(
+            "guarded target transaction only executes a single INSERT, UPDATE, or DELETE".into(),
+        ));
     }
     Ok(())
-}
-
-/// Re-reads and locks `sync_pipeline_state` inside the active target apply transaction and checks
-/// every `(0, 0)` absent proof on `event` against the live DB `(source_generation, lease_epoch,
-/// fence_seq)` and `event.event_id`.
-pub async fn verify_event_absent_fences_in_tx(
-    conn: &mut Conn,
-    pipeline_schema: &str,
-    context: &BidirectionalApplyContext,
-    event: &OutboxEvent,
-) -> SyncResult<()> {
-    let (live_gen, live_epoch, fence_seq) =
-        lock_and_read_pipeline_fence(conn, pipeline_schema, context).await?;
-    context.verify_absent_proofs_against_fence(event, live_gen, live_epoch, fence_seq)
 }
 
 fn has_active_applying(previous: &[Value]) -> bool {
