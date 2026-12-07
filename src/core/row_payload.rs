@@ -71,17 +71,26 @@ pub struct RowPayloadLimits {
     pub max_row_bytes: usize,
 }
 
+impl RowPayloadLimits {
+    /// Verification limits for an image whose size was already bounded on the wire.
+    pub const UNBOUNDED: Self = Self {
+        max_columns: u16::MAX,
+        max_column_bytes: u32::MAX as usize,
+        max_row_bytes: u32::MAX as usize,
+    };
+}
+
 /// Row image v1: version, big-endian u16 count, 32-byte mapping fingerprint, and columns
 /// in mapping order. Each column has a type tag, representation tag (0=NULL, 1=inline,
 /// 2=external), and a big-endian u32 encoded body length. External bodies contain a
 /// big-endian u64 logical byte length followed by the 32-byte SHA-256 digest.
 #[derive(Debug, Clone)]
 pub struct RowPayload {
-    pub mapping_fingerprint: MappingFingerprint,
-    pub columns: Vec<RowColumn>,
+    mapping_fingerprint: MappingFingerprint,
+    columns: Vec<RowColumn>,
     /// Exact bytes this image was decoded from, when it came from the wire. Keeping the
     /// original bytes lets capture and apply pass a peer image through without re-encoding
-    /// it. Manually constructed images leave this unset and are encoded on demand.
+    /// it. Manually constructed or mutated images leave this unset and are encoded on demand.
     wire: Option<Vec<u8>>,
 }
 
@@ -104,16 +113,43 @@ impl RowPayload {
         }
     }
 
-    /// Bytes this image was decoded from, if any. Do not re-encode an image that carries them.
+    pub fn mapping_fingerprint(&self) -> MappingFingerprint {
+        self.mapping_fingerprint
+    }
+
+    pub fn columns(&self) -> &[RowColumn] {
+        &self.columns
+    }
+
+    /// Mutable access to columns invalidates any retained wire provenance so stale capture
+    /// bytes can never diverge from the current column values.
+    pub fn columns_mut(&mut self) -> &mut [RowColumn] {
+        self.wire = None;
+        &mut self.columns
+    }
+
+    /// Bytes this image was decoded from, if any. Only populated by `RowPayload::decode` and
+    /// automatically cleared on mutation.
     pub fn wire_bytes(&self) -> Option<&[u8]> {
         self.wire.as_deref()
     }
 
-    /// Attach the exact wire bytes an image was read from. The caller must ensure they decode
-    /// to this same image under the mapping limits.
-    pub fn with_wire(mut self, wire: impl Into<Vec<u8>>) -> Self {
-        self.wire = Some(wire.into());
-        self
+    /// Drop wire provenance, forcing the next digest/encode to derive from the current columns.
+    pub fn detached(self) -> Self {
+        Self {
+            mapping_fingerprint: self.mapping_fingerprint,
+            columns: self.columns,
+            wire: None,
+        }
+    }
+
+    /// Canonical SHA-256 of the image bytes. Reuses captured wire bytes when present so an
+    /// unmodified decoded image is never re-encoded.
+    pub fn digest(&self, limits: RowPayloadLimits) -> SyncResult<[u8; 32]> {
+        match &self.wire {
+            Some(wire) => Ok(Sha256::digest(wire).into()),
+            None => Ok(Sha256::digest(self.encode(limits)?).into()),
+        }
     }
 
     pub fn encode(&self, limits: RowPayloadLimits) -> SyncResult<Vec<u8>> {
@@ -564,11 +600,11 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            row.columns[0].value,
+            row.columns()[0].value,
             RowColumnValue::Inline(i64::MIN.to_string().into_bytes())
         );
-        assert_eq!(row.columns[8].value, RowColumnValue::Null);
-        assert_eq!(row.columns[9].value, RowColumnValue::Null);
+        assert_eq!(row.columns()[8].value, RowColumnValue::Null);
+        assert_eq!(row.columns()[9].value, RowColumnValue::Null);
         // The decoded image carries the exact capture bytes, and encoding is identical to them.
         assert_eq!(row.wire_bytes(), Some(bytes.as_slice()));
         assert_eq!(row.encode(limits).unwrap(), bytes);
@@ -576,5 +612,9 @@ mod tests {
             row,
             RowPayload::decode(&bytes, &MappingFingerprint([0x42; 32]), limits).unwrap()
         );
+        let mut mutated = row.clone();
+        mutated.columns_mut()[8].value = RowColumnValue::Inline(b"edited".to_vec());
+        assert_eq!(mutated.wire_bytes(), None);
+        assert_ne!(mutated.digest(limits).unwrap(), row.digest(limits).unwrap());
     }
 }

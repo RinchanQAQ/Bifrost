@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use ring::hmac;
+use ring::{hkdf, hmac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use super::errors::{SyncError, SyncResult};
 
 use super::metadata::MappingFingerprint;
 use super::models::{OpType, PkPayload, SourceGeneration};
@@ -197,9 +199,13 @@ pub struct ConflictAuditKey {
     pub candidates: BTreeMap<String, RowVersion>,
 }
 
-/// Installations provision a private, stable key separately from their audit database.
-/// Both directions use the same key so retries retain deterministic audit identifiers.
-pub struct AuditKey(hmac::Key);
+/// Installations provision a private, stable master secret separately from their audit database.
+/// Each pipeline derives its own isolated HMAC subkey via HKDF-SHA256 so neither direction nor any
+/// unrelated pipeline shares raw HMAC key material while retries remain deterministic.
+pub struct AuditKey {
+    pipeline: String,
+    key: hmac::Key,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditKeyId([u8; 32]);
@@ -210,25 +216,59 @@ impl AuditKeyId {
     }
 }
 
+struct DerivedHmacLen;
+
+impl hkdf::KeyType for DerivedHmacLen {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
 impl AuditKey {
-    /// Use the same independently provisioned secret for both directions and recovery retries.
-    pub fn new(secret: &[u8; 32]) -> Self {
-        Self(hmac::Key::new(hmac::HMAC_SHA256, secret))
+    /// Derive a per-pipeline isolated HMAC-SHA256 key from the master secret.
+    pub fn for_pipeline(secret: &[u8; 32], pipeline: impl Into<String>) -> SyncResult<Self> {
+        let pipeline = pipeline.into();
+        if pipeline.is_empty() {
+            return Err(SyncError::ConfigurationError(
+                "audit key derivation requires a non-empty pipeline id".into(),
+            ));
+        }
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"bifrost/audit-key-derivation/v1");
+        let prk = salt.extract(secret);
+        let pipeline_len = (pipeline.len() as u64).to_be_bytes();
+        let info = [&pipeline_len[..], pipeline.as_bytes()];
+        let okm = prk
+            .expand(&info, DerivedHmacLen)
+            .map_err(|_| SyncError::ConfigurationError("HKDF audit key expansion failed".into()))?;
+        let mut derived = [0_u8; 32];
+        okm.fill(&mut derived)
+            .map_err(|_| SyncError::ConfigurationError("HKDF audit key fill failed".into()))?;
+        Ok(Self {
+            pipeline,
+            key: hmac::Key::new(hmac::HMAC_SHA256, &derived),
+        })
     }
 
-    pub fn redact(&self, pipeline: &str, table: &str, canonical_key: &[u8]) -> AuditKeyId {
+    pub fn pipeline(&self) -> &str {
+        &self.pipeline
+    }
+
+    pub fn redact(&self, table: &str, canonical_key: &[u8]) -> AuditKeyId {
         AuditKeyId(self.sign(
             b"bifrost/conflict-key/v1",
-            &[pipeline.as_bytes(), table.as_bytes(), canonical_key],
+            &[self.pipeline.as_bytes(), table.as_bytes(), canonical_key],
         ))
     }
 
     pub fn resolution_id(&self, canonical_decision: &[u8]) -> [u8; 32] {
-        self.sign(b"bifrost/conflict-resolution/v1", &[canonical_decision])
+        self.sign(
+            b"bifrost/conflict-resolution/v1",
+            &[self.pipeline.as_bytes(), canonical_decision],
+        )
     }
 
     fn sign(&self, domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-        let mut ctx = hmac::Context::with_key(&self.0);
+        let mut ctx = hmac::Context::with_key(&self.key);
         ctx.update(domain);
         for part in parts {
             ctx.update(&(part.len() as u64).to_be_bytes());
@@ -255,15 +295,24 @@ mod tests {
 
     #[test]
     fn audit_pseudonyms_are_stable_and_scoped_to_secret_pipeline_and_table() {
-        let key = AuditKey::new(&[1; 32]);
-        let other_key = AuditKey::new(&[2; 32]);
+        let orders_key = AuditKey::for_pipeline(&[1; 32], "orders").expect("orders audit key");
+        let payments_key =
+            AuditKey::for_pipeline(&[1; 32], "payments").expect("payments audit key");
+        let other_secret_key =
+            AuditKey::for_pipeline(&[2; 32], "orders").expect("other secret audit key");
+        assert!(AuditKey::for_pipeline(&[1; 32], "").is_err());
+
         let pk = 123_u64.to_be_bytes();
-        let id = key.redact("orders", "receipts", &pk);
-        assert_eq!(id, key.redact("orders", "receipts", &pk));
-        assert_ne!(id, other_key.redact("orders", "receipts", &pk));
-        assert_ne!(id, key.redact("payments", "receipts", &pk));
-        assert_ne!(id, key.redact("orders", "refunds", &pk));
-        assert_ne!(*id.as_bytes(), key.resolution_id(&pk));
+        let id = orders_key.redact("receipts", &pk);
+        assert_eq!(id, orders_key.redact("receipts", &pk));
+        assert_ne!(id, other_secret_key.redact("receipts", &pk));
+        assert_ne!(id, payments_key.redact("receipts", &pk));
+        assert_ne!(id, orders_key.redact("refunds", &pk));
+        assert_ne!(*id.as_bytes(), orders_key.resolution_id(&pk));
+        assert_ne!(
+            orders_key.resolution_id(&pk),
+            payments_key.resolution_id(&pk)
+        );
     }
 
     #[test]

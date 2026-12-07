@@ -16,7 +16,7 @@ pub const OUTBOX_TABLE: &str = "sync_outbox";
 pub const OUTBOX_META_TABLE: &str = "sync_outbox_meta";
 pub const TRIGGER_REGISTRY_TABLE: &str = "sync_trigger_registry";
 pub const CAPTURE_VERSIONS_TABLE: &str = "sync_capture_versions";
-pub(crate) const BIDIRECTIONAL_OUTBOX_COLUMNS: &[(&str, &str)] = &[
+pub const BIDIRECTIONAL_OUTBOX_COLUMNS: &[(&str, &str)] = &[
     ("origin_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
     ("peer_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
     ("capture_generation", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),

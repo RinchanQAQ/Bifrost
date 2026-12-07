@@ -130,14 +130,86 @@ impl MySql55MetadataInspector {
             .await?;
         config.check_shared_pk_collision_risk(&table.table_name, &mysql_key, peer_key)?;
         let limits = self.inspect_mysql_packet_limits().await?;
+        let shared = limits
+            .source_max_allowed_packet
+            .min(limits.target_max_allowed_packet);
         let images = budget
             .encoded_row_bytes
             .saturating_mul(super::reader::POLL_IMAGE_COUNT)
             .saturating_add(super::reader::POLL_PACKET_OVERHEAD);
-        if images > limits.source_max_allowed_packet {
+        if images > shared {
             return Err(SyncError::PayloadLimitExceeded("MySQL local and peer image pairs plus the protocol envelope exceed max_allowed_packet; configure external digests or a larger packet budget".into()));
         }
         config.payload.check_mysql_packet_budget(limits, budget)
+    }
+
+    /// Inspects paired read and write MySQL session packet limits and bounds the shared budget
+    /// by `min(read, write, fresh_server_session)` so asymmetric session limits fail closed.
+    pub async fn inspect_paired_packet_limits(
+        &self,
+        write_connector: &MySql55Connector,
+    ) -> SyncResult<MysqlPacketLimits> {
+        let mut read = self.connector.get_conn().await?;
+        let (read_session, read_global): (u64, u64) = run(
+            self.connector.query_timeout(),
+            "read MySQL source packet limits",
+            read.query_first("SELECT @@SESSION.max_allowed_packet, @@GLOBAL.max_allowed_packet"),
+        )
+        .await?
+        .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL capture packet limits".into()))?;
+        drop(read);
+
+        let mut write = write_connector.get_conn().await?;
+        let (write_session, write_global): (u64, u64) = run(
+            write_connector.query_timeout(),
+            "read MySQL write packet limits",
+            write.query_first("SELECT @@SESSION.max_allowed_packet, @@GLOBAL.max_allowed_packet"),
+        )
+        .await?
+        .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL write packet limits".into()))?;
+        drop(write);
+
+        let target = write_connector.direct_server_info().await?;
+        let shared = read_session
+            .min(read_global)
+            .min(write_session)
+            .min(write_global)
+            .min(target.max_allowed_packet);
+        Ok(MysqlPacketLimits {
+            source_max_allowed_packet: shared,
+            target_max_allowed_packet: shared,
+        })
+    }
+
+    /// Computes paired packet limits directly from an active read session and write session,
+    /// bounding both sides by `min(read_session, read_global, write_session, write_global)`.
+    pub async fn inspect_session_packet_limits(
+        read: &mut Conn,
+        write: &mut Conn,
+        timeout: Duration,
+    ) -> SyncResult<MysqlPacketLimits> {
+        let (read_session, read_global): (u64, u64) = run(
+            timeout,
+            "read MySQL active read session packet limits",
+            read.query_first("SELECT @@SESSION.max_allowed_packet, @@GLOBAL.max_allowed_packet"),
+        )
+        .await?
+        .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL read packet limits".into()))?;
+        let (write_session, write_global): (u64, u64) = run(
+            timeout,
+            "read MySQL active write session packet limits",
+            write.query_first("SELECT @@SESSION.max_allowed_packet, @@GLOBAL.max_allowed_packet"),
+        )
+        .await?
+        .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL write packet limits".into()))?;
+        let shared = read_session
+            .min(read_global)
+            .min(write_session)
+            .min(write_global);
+        Ok(MysqlPacketLimits {
+            source_max_allowed_packet: shared,
+            target_max_allowed_packet: shared,
+        })
     }
 }
 
@@ -232,11 +304,14 @@ impl SchemaInspector for MySql55MetadataInspector {
         .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL capture packet limits".into()))?;
         drop(source);
         // Open a fresh connection so a pool's older per-session value cannot hide a lower
-        // server limit for new target and business sessions.
+        // server limit for new target and business sessions, and bound both by min(read, write).
         let target = self.connector.direct_server_info().await?;
+        let shared = source_session
+            .min(new_session)
+            .min(target.max_allowed_packet);
         Ok(MysqlPacketLimits {
-            source_max_allowed_packet: source_session.min(new_session),
-            target_max_allowed_packet: target.max_allowed_packet,
+            source_max_allowed_packet: shared,
+            target_max_allowed_packet: shared,
         })
     }
 }

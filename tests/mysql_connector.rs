@@ -13,13 +13,19 @@ use bifrost::config::{
 use bifrost::connectors::mysql55::{
     MySql55Connector,
     acker::OutboxStatus,
-    apply_guard::{ApplyStatement, execute_guarded_statement},
+    apply_guard::{
+        ApplyStatement, GuardFault, execute_guarded_statement,
+        execute_guarded_statement_with_fault, execute_guarded_transaction_with_fault,
+    },
     dialect::{
-        CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout, OUTBOX_META_TABLE, OUTBOX_TABLE,
-        TRIGGER_REGISTRY_TABLE,
+        BIDIRECTIONAL_OUTBOX_COLUMNS, CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout,
+        OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE,
     },
     reader::{MySql55Reader, MySql55ReaderConfig},
-    trigger::{BidirectionalCapture, CaptureMode, TriggerError, TriggerManager},
+    trigger::{
+        BidirectionalCapture, CaptureMode, CaptureUpgradePlan, LegacyOutboxPolicy, TriggerError,
+        TriggerLifecycleFault, TriggerManager,
+    },
 };
 use bifrost::core::conflict::{
     ConflictDetectType, ConflictPolicy, ConflictResolveType, NodePriority, PeerImageEvidence,
@@ -52,6 +58,16 @@ async fn mysql55_connector() -> Result<()> {
 #[tokio::test]
 async fn mysql55_bidirectional_connector() -> Result<()> {
     mysql_fixture(true).await
+}
+
+#[tokio::test]
+async fn mysql55_capture_lifecycle_crash_recovery() -> Result<()> {
+    exercise_capture_lifecycle_crash_recovery().await
+}
+
+#[tokio::test]
+async fn mysql55_packet_budget_and_large_payloads() -> Result<()> {
+    exercise_packet_budget_and_large_payloads().await
 }
 
 async fn mysql_fixture(bidirectional: bool) -> Result<()> {
@@ -220,7 +236,15 @@ async fn exercise_bidirectional_fixture(
             .prefer_socket(false).db_name(Some(schema)).user(Some(writer)).pass(Some(password));
         verify_paired_packet_budget(&source, &context, &mut business).await?;
         let writer_pool = Pool::new(writer_options.pool_opts(PoolOpts::new().with_constraints(PoolConstraints::new(1, 1).unwrap())));
-        let outcome = exercise_bidirectional_capture(&source, &context, &mut business, &writer_pool, fingerprint).await;
+        let outcome = exercise_bidirectional_capture(
+            &source,
+            &context,
+            admin,
+            &mut business,
+            &writer_pool,
+            fingerprint,
+        )
+        .await;
         drop(business);
         drop(install);
         writer_pool.disconnect().await?;
@@ -240,6 +264,7 @@ async fn exercise_bidirectional_fixture(
 async fn exercise_bidirectional_capture(
     source: &bifrost::connectors::mysql55::MySql55SourceReader,
     context: &BidirectionalApplyContext,
+    admin: &mut Conn,
     business: &mut Conn,
     writer_pool: &Pool,
     fingerprint: MappingFingerprint,
@@ -264,6 +289,20 @@ async fn exercise_bidirectional_capture(
             && event.origin_node_id.as_deref() == Some("mysql")
             && event.old_row_payload.is_none()
     );
+    // First local INSERT has no peer history: the Reader must supply explicit absent peer
+    // evidence so the real event passes the core apply contract directly.
+    let insert_evidence = &event.causality.as_ref().context("insert causality")?.keys[0];
+    ensure!(
+        insert_evidence.baseline.get("pg")
+            == Some(&RowVersion {
+                generation: 0,
+                version: 0,
+            })
+            && insert_evidence.peer_image.as_ref().is_some_and(|peer| {
+                peer.row.is_none() && peer.image_digest == PeerImageEvidence::tombstone_digest()
+            })
+    );
+    validate_reader_output(source, context, event).await?;
     let sha256 = Sha256::digest(&bytes).into();
     let expected = RowPayload::new(
         fingerprint,
@@ -356,9 +395,66 @@ async fn exercise_bidirectional_capture(
         max_row_bytes: 140,
     };
     let mut peer_row = expected.clone();
-    peer_row.columns[2].value = RowColumnValue::Inline(Vec::new());
+    peer_row.columns_mut()[2].value = RowColumnValue::Inline(Vec::new());
     let peer_bytes = peer_row.encode(limits)?;
     let peer_image = confirmed_peer_image(peer_row.clone(), &peer_bytes);
+    let bad_wire_image = PeerImageEvidence {
+        mapping_fingerprint: fingerprint,
+        image_digest: [0x5a; 32],
+        row: Some(
+            RowPayload::decode(&peer_bytes, &fingerprint, limits)
+                .context("decode peer row with wire provenance")?,
+        ),
+    };
+    let bad_guard = ApplyStatement {
+        schema: &context.apply_context().scope.pipeline_id,
+        table: "items",
+        op: OpType::Update,
+        old_key: event.new_pk.as_ref(),
+        new_key: event.new_pk.as_ref(),
+        origin: "pg",
+        peer_version: RowVersion {
+            generation: 13,
+            version: 21,
+        },
+        peer_image: &bad_wire_image,
+    };
+    ensure!(matches!(
+        execute_guarded_statement(
+            applying,
+            &bad_guard,
+            "UPDATE items SET note = '' WHERE id = 1 AND note IS NULL",
+            Params::Empty,
+        )
+        .await,
+        Err(SyncError::PayloadVerificationFailed(_))
+    ));
+    let bad_detached_image = PeerImageEvidence {
+        row: bad_wire_image.row.clone().map(RowPayload::detached),
+        ..bad_wire_image
+    };
+    let bad_detached_guard = ApplyStatement {
+        peer_image: &bad_detached_image,
+        ..bad_guard
+    };
+    let mut applying = writer_pool.get_conn().await?;
+    applying
+        .query_drop("SET @bifrost_applying = 0, @bifrost_origin_node = 'pg'")
+        .await?;
+    ensure!(matches!(
+        execute_guarded_statement(
+            applying,
+            &bad_detached_guard,
+            "UPDATE items SET note = '' WHERE id = 1 AND note IS NULL",
+            Params::Empty,
+        )
+        .await,
+        Err(SyncError::PayloadVerificationFailed(_))
+    ));
+    let mut applying = writer_pool.get_conn().await?;
+    applying
+        .query_drop("SET @bifrost_applying = 0, @bifrost_origin_node = 'pg'")
+        .await?;
     let guard = ApplyStatement {
         schema: &context.apply_context().scope.pipeline_id,
         table: "items",
@@ -406,6 +502,27 @@ async fn exercise_bidirectional_capture(
         evidence.baseline["pg"] == guard.peer_version
             && evidence.peer_image.as_ref() == Some(&peer_image)
     );
+    validate_reader_output(source, context, &captured).await?;
+    let mut tampered_digest = captured.clone();
+    tampered_digest.causality.as_mut().unwrap().keys[0]
+        .peer_image
+        .as_mut()
+        .unwrap()
+        .image_digest = [0x99; 32];
+    ensure!(matches!(
+        context.validate_event(&tampered_digest),
+        Err(SyncError::PayloadVerificationFailed(_))
+    ));
+    let mut tampered_absent = event.clone();
+    tampered_absent.causality.as_mut().unwrap().keys[0]
+        .baseline
+        .get_mut("pg")
+        .unwrap()
+        .version = 1;
+    ensure!(matches!(
+        context.validate_event(&tampered_absent),
+        Err(SyncError::ConflictPending(_))
+    ));
     let (old_peer, new_peer, old_peer_row, new_peer_row): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = business
         .exec_first(
             "SELECT old_peer_baseline, new_peer_baseline, old_peer_row_payload, new_peer_row_payload FROM sync_outbox WHERE id = ?",
@@ -459,7 +576,7 @@ async fn exercise_bidirectional_capture(
         .await?;
     ensure!(pending == Some(0));
 
-    peer_row.columns[1].value = RowColumnValue::Inline(b"peer-next".to_vec());
+    peer_row.columns_mut()[1].value = RowColumnValue::Inline(b"peer-next".to_vec());
     let refreshed_bytes = peer_row.encode(limits)?;
     let refreshed_image = confirmed_peer_image(peer_row, &refreshed_bytes);
     let refreshed_guard = ApplyStatement {
@@ -487,12 +604,23 @@ async fn exercise_bidirectional_capture(
         replay == captured,
         "rereading the Outbox must not rebuild the peer proof"
     );
+    let mut stale = captured.clone();
+    stale.source_generation = GENERATION + 1;
+    ensure!(matches!(
+        context.validate_event(&stale),
+        Err(SyncError::LeaseLost(_))
+    ));
+    ensure!(matches!(
+        source.bidirectional_changes(&stale),
+        Err(SyncError::ConfigurationError(_))
+    ));
 
     business
         .query_drop("UPDATE items SET id = 2 WHERE id = 1")
         .await?;
     let events = source.poll_bidirectional(context, 10).await?;
     let moved = events.last().context("capture primary-key move")?;
+    validate_reader_output(source, context, moved).await?;
     ensure!(
         moved.affected_keys()?.count() == 2
             && moved
@@ -508,7 +636,7 @@ async fn exercise_bidirectional_capture(
             .new_row_payload
             .as_ref()
             .context("new UPDATE image")?
-            .columns[2]
+            .columns()[2]
             .value
             == RowColumnValue::Inline(vec![])
     );
@@ -535,7 +663,54 @@ async fn exercise_bidirectional_capture(
             .is_err()
     );
 
-    let mut applying = applying;
+    let applying = applying;
+    // Verify a guarded peer DELETE on an existing row creates a tombstone baseline, and a
+    // subsequent local INSERT on that key passes core apply with that peer tombstone evidence.
+    business
+        .query_drop("INSERT INTO items (id, label, note, body) VALUES (4, 'to-delete', NULL, NULL)")
+        .await?;
+    let tombstone_key = PkPayload::new(vec![PkComponent::I64(4)]);
+    let tombstone_evidence = PeerImageEvidence {
+        mapping_fingerprint: fingerprint,
+        image_digest: PeerImageEvidence::tombstone_digest(),
+        row: None,
+    };
+    let delete_guard = ApplyStatement {
+        schema: &context.apply_context().scope.pipeline_id,
+        table: "items",
+        op: OpType::Delete,
+        old_key: Some(&tombstone_key),
+        new_key: None,
+        origin: "pg",
+        peer_version: RowVersion {
+            generation: 13,
+            version: 23,
+        },
+        peer_image: &tombstone_evidence,
+    };
+    let (mut applying, deleted_rows) = execute_guarded_statement(
+        applying,
+        &delete_guard,
+        "DELETE FROM items WHERE id = 4",
+        Params::Empty,
+    )
+    .await?;
+    ensure!(deleted_rows? == 1);
+    business
+        .query_drop("INSERT INTO items (id, label, note, body) VALUES (4, 'reborn', NULL, NULL)")
+        .await?;
+    let reborn_events = source.poll_bidirectional(context, 10).await?;
+    let reborn = reborn_events
+        .iter()
+        .rfind(|ev| ev.new_pk.as_ref() == Some(&tombstone_key))
+        .context("capture re-INSERT after peer tombstone")?;
+    let reborn_ev = &reborn.causality.as_ref().context("reborn causality")?.keys[0];
+    ensure!(
+        reborn_ev.baseline.get("pg") == Some(&delete_guard.peer_version)
+            && reborn_ev.peer_image.as_ref() == Some(&tombstone_evidence)
+    );
+    validate_reader_output(source, context, reborn).await?;
+
     applying.query_drop("SET @bifrost_applying = 0").await?;
     let origin: Option<String> = applying.query_first("SELECT @bifrost_origin_node").await?;
     ensure!(origin.as_deref() == Some("pg"));
@@ -558,15 +733,84 @@ async fn exercise_bidirectional_capture(
             .new_row_payload
             .as_ref()
             .context("inline INSERT image")?
-            .columns[3]
+            .columns()[3]
             .value
             == RowColumnValue::Inline(vec![0, 255])
     );
+    let mut clean_row = replica
+        .new_row_payload
+        .clone()
+        .context("replica row for clean scoped proof")?;
+    clean_row.columns_mut()[2].value = RowColumnValue::Inline(b"clean".to_vec());
+    let clean_bytes = clean_row.encode(limits)?;
+    let clean_image = confirmed_peer_image(clean_row, &clean_bytes);
+    let clean_guard = ApplyStatement {
+        old_key: Some(&key),
+        new_key: Some(&key),
+        peer_image: &clean_image,
+        ..guard
+    };
+    let (applying, stale) = execute_guarded_statement(
+        applying,
+        &clean_guard,
+        "UPDATE items SET note = 'clean' WHERE id = 3 AND note = 'stale'",
+        Params::Empty,
+    )
+    .await?;
+    ensure!(stale? == 0);
+
+    // Direct replay DML with a scope mismatch (wrong PK, wrong op, wrong table, or
+    // @bifrost_applying = 1 without scope) must fail closed and NEVER be logged as local!
+    let pending_before_mismatch = source.poll_bidirectional(context, 50).await?.len();
+    let (applying, wrong_pk) = execute_guarded_statement(
+        applying,
+        &clean_guard,
+        "UPDATE items SET note = 'wrong-pk' WHERE id = 4",
+        Params::Empty,
+    )
+    .await?;
+    ensure!(wrong_pk.is_err());
+    let (mut applying, wrong_op) = execute_guarded_statement(
+        applying,
+        &clean_guard,
+        "INSERT INTO items (id, note) VALUES (5, 'wrong-op')",
+        Params::Empty,
+    )
+    .await?;
+    ensure!(wrong_op.is_err());
+    applying
+        .query_drop("SET @bifrost_applying = 1, @bifrost_origin_node = 'pg'")
+        .await?;
+    ensure!(
+        applying
+            .query_drop("INSERT INTO items (id, note) VALUES (5, 'unscoped-suppress')")
+            .await
+            .is_err()
+    );
+    applying
+        .exec_drop(
+            "SET @bifrost_applying = 1, @bifrost_origin_node = 'pg', @bifrost_apply_table = ?, @bifrost_apply_op = 'I', @bifrost_apply_old_pk = NULL, @bifrost_apply_new_pk = ?",
+            (format!("{}.nested_items", context.apply_context().scope.pipeline_id), PkPayload::new(vec![PkComponent::I64(3)]).encode()?),
+        )
+        .await?;
+    ensure!(
+        applying
+            .query_drop("UPDATE items SET note = 'wrong-table' WHERE id = 3")
+            .await
+            .is_err()
+    );
+    applying
+        .query_drop("SET @bifrost_applying = 0, @bifrost_origin_node = 'pg', @bifrost_apply_table = NULL, @bifrost_apply_op = NULL, @bifrost_apply_old_pk = NULL, @bifrost_apply_new_pk = NULL")
+        .await?;
+
+    // Unregistered cross-table side effect (items BEFORE UPDATE trigger inserting into
+    // nested_items) must fail closed on scope mismatch and roll back both tables cleanly.
     let mut nested_row = replica
         .new_row_payload
         .clone()
         .context("replica row for nested proof")?;
-    nested_row.columns[2].value = RowColumnValue::Inline(b"nested".to_vec());
+    nested_row.columns_mut()[2].value = RowColumnValue::Inline(b"nested".to_vec());
+    ensure!(nested_row.wire_bytes().is_none());
     let nested_bytes = nested_row.encode(limits)?;
     let nested_image = confirmed_peer_image(nested_row, &nested_bytes);
     let nested_guard = ApplyStatement {
@@ -575,66 +819,40 @@ async fn exercise_bidirectional_capture(
         peer_image: &nested_image,
         ..guard
     };
-    let (mut applying, stale) = execute_guarded_statement(
-        applying,
-        &nested_guard,
-        "UPDATE items SET note = 'nested' WHERE id = 3 AND note = 'stale'",
-        Params::Empty,
-    )
-    .await?;
-    ensure!(stale? == 0);
     applying.query_drop("START TRANSACTION").await?;
-    let (mut applying, changed) = execute_guarded_statement(
+    let (mut applying, nested_err) = execute_guarded_statement(
         applying,
         &nested_guard,
         "UPDATE items SET note = 'nested' WHERE id = 3",
         Params::Empty,
     )
     .await?;
-    ensure!(changed? == 1);
+    ensure!(nested_err.is_err());
     applying.query_drop("ROLLBACK").await?;
-    ensure!(
-        !source
-            .poll_bidirectional(context, 10)
-            .await?
-            .iter()
-            .any(|event| event.table_name == "nested_items")
-    );
-    let (applying, changed) = execute_guarded_statement(
+    let nested_rows: Option<u64> = business
+        .query_first("SELECT COUNT(*) FROM nested_items")
+        .await?;
+    ensure!(nested_rows == Some(0));
+
+    // Clean scoped apply succeeds without firing the cross-table trigger or emitting events.
+    let (mut conn, changed) = execute_guarded_statement(
         applying,
-        &nested_guard,
-        "UPDATE items SET note = 'nested' WHERE id = 3",
+        &clean_guard,
+        "UPDATE items SET note = 'clean' WHERE id = 3",
         Params::Empty,
     )
     .await?;
     ensure!(changed? == 1);
-    let (mut conn, failed) = execute_guarded_statement(
-        applying,
-        &nested_guard,
-        "UPDATE items SET note = 'nested' WHERE id = 3",
-        Params::Empty,
-    )
-    .await?;
-    ensure!(failed.is_err()); // Duplicate nested key rolls back the outer write.
     let restored: Option<(u8, String, Option<String>)> = conn
         .query_first("SELECT @bifrost_applying, @bifrost_origin_node, @bifrost_apply_table")
         .await?;
     ensure!(restored == Some((0, "pg".into(), None)));
-    let nested = source.poll_bidirectional(context, 10).await?;
+    let after_events = source.poll_bidirectional(context, 50).await?;
+    ensure!(after_events.len() == pending_before_mismatch);
     ensure!(
-        nested
+        !after_events
             .iter()
-            .filter(|event| event.table_name == "nested_items"
-                && event.origin_node_id.as_deref() == Some("mysql"))
-            .count()
-            == 1
-    );
-    ensure!(
-        nested
-            .iter()
-            .filter(|event| event.table_name == "items" && event.new_pk.as_ref() == Some(&key))
-            .count()
-            == 1
+            .any(|event| event.table_name == "nested_items")
     );
     let physical_id: Option<u32> = conn.query_first("SELECT CONNECTION_ID()").await?;
     drop(conn);
@@ -648,6 +866,118 @@ async fn exercise_bidirectional_capture(
     assert_clean_guard(&mut reconnected).await?;
     let reconnected_id: Option<u32> = reconnected.query_first("SELECT CONNECTION_ID()").await?;
     ensure!(reconnected_id.is_some() && reconnected_id != physical_id);
+    drop(reconnected);
+
+    // Group 3 (MAJOR-4): fault-injection on apply_guard (pre-read failure, set failure,
+    // restore/reset failure, verification mismatch, uncertain commit, and rollback with
+    // reset failure) must evict the connection from the pool so dirty session markers
+    // can never leak to subsequent callers.
+    for fault in [
+        GuardFault::FailReadBefore,
+        GuardFault::FailSetContext,
+        GuardFault::FailRestoreReset,
+        GuardFault::CorruptRestoreVerify,
+        GuardFault::UncertainCommit,
+    ] {
+        let mut conn = writer_pool.get_conn().await?;
+        assert_clean_guard(&mut conn).await?;
+        let faulty_id: u32 = conn
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("faulty connection id")?;
+        let outcome = execute_guarded_transaction_with_fault(
+            conn,
+            &clean_guard,
+            "UPDATE items SET note = 'fault-inject' WHERE id = 3",
+            Params::Empty,
+            Some(fault),
+        )
+        .await;
+        ensure!(outcome.is_err(), "fault {fault:?} must fail closed");
+        let mut replacement = writer_pool.get_conn().await?;
+        let replacement_id: u32 = replacement
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("replacement connection id")?;
+        ensure!(
+            replacement_id != faulty_id,
+            "fault {fault:?} must evict connection {faulty_id} instead of returning it to the pool"
+        );
+        assert_clean_guard(&mut replacement).await?;
+    }
+    // Also verify DML failure + reset failure (rollback path) evicts the connection, while a
+    // clean DML failure + clean rollback preserves clean pool hygiene.
+    {
+        let mut conn = writer_pool.get_conn().await?;
+        let rollback_id: u32 = conn
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("rollback connection id")?;
+        let (mut conn, dml_err) = execute_guarded_transaction_with_fault(
+            conn,
+            &clean_guard,
+            "UPDATE items SET id = NULL WHERE id = 3",
+            Params::Empty,
+            None,
+        )
+        .await?;
+        ensure!(dml_err.is_err());
+        assert_clean_guard(&mut conn).await?;
+        drop(conn);
+
+        let mut dirty_conn = writer_pool.get_conn().await?;
+        let dirty_id: u32 = dirty_conn
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("dirty connection id")?;
+        ensure!(dirty_id == rollback_id);
+        let outcome = execute_guarded_statement_with_fault(
+            dirty_conn,
+            &clean_guard,
+            "UPDATE items SET id = NULL WHERE id = 3",
+            Params::Empty,
+            Some(GuardFault::FailRestoreReset),
+        )
+        .await;
+        ensure!(outcome.is_err());
+        let mut fresh = writer_pool.get_conn().await?;
+        let fresh_id: u32 = fresh
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("fresh connection id")?;
+        ensure!(fresh_id != dirty_id);
+        assert_clean_guard(&mut fresh).await?;
+    }
+    // Verify real KILL CONNECTION during guarded commit evicts the connection cleanly.
+    {
+        let mut conn = writer_pool.get_conn().await?;
+        let victim_id: u32 = conn
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("victim connection id")?;
+        conn.query_drop("START TRANSACTION").await?;
+        let (mut conn, changed) = execute_guarded_statement(
+            conn,
+            &clean_guard,
+            "UPDATE items SET note = 'kill-commit' WHERE id = 3",
+            Params::Empty,
+        )
+        .await?;
+        ensure!(changed? == 1);
+        admin
+            .query_drop(format!("KILL CONNECTION {victim_id}"))
+            .await?;
+        let commit_res = conn.query_drop("COMMIT").await;
+        ensure!(commit_res.is_err());
+        let _ = conn.disconnect().await;
+        let mut fresh = writer_pool.get_conn().await?;
+        let fresh_id: u32 = fresh
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("post-kill connection id")?;
+        ensure!(fresh_id != victim_id);
+        assert_clean_guard(&mut fresh).await?;
+    }
     business
         .exec_drop(
             "UPDATE sync_outbox SET capture_generation = ? WHERE id = ?",
@@ -672,10 +1002,54 @@ async fn assert_clean_guard(conn: &mut Conn) -> Result<()> {
 
 fn confirmed_peer_image(row: RowPayload, encoded: &[u8]) -> PeerImageEvidence {
     PeerImageEvidence {
-        mapping_fingerprint: row.mapping_fingerprint,
+        mapping_fingerprint: row.mapping_fingerprint(),
         image_digest: Sha256::digest(encoded).into(),
         row: Some(row),
     }
+}
+
+/// Runs a real Reader bidirectional event directly through the core apply contract:
+/// converts its captured row images into [`EventChangeMapping`] entries, builds [`ApplyBatch`]
+/// and [`BidirectionalApplyBatch`], validates context/causality/digests, and issues a
+/// [`CommittedEvents`] receipt.
+async fn validate_reader_output(
+    source: &bifrost::connectors::mysql55::MySql55SourceReader,
+    context: &BidirectionalApplyContext,
+    event: &OutboxEvent,
+) -> Result<()> {
+    let changes = source.bidirectional_changes(event)?;
+    let batch = ApplyBatch::new(
+        context.apply_context().scope.clone(),
+        vec![event.clone()],
+        changes,
+    )?;
+    let guarded = BidirectionalApplyBatch {
+        batch,
+        policy_version: 1,
+        policies: [(
+            event.table_name.clone(),
+            ConflictPolicy {
+                detect_type: ConflictDetectType::UseChangedData,
+                resolve_type: ConflictResolveType::NodePriority,
+                node_priority: NodePriority {
+                    preferred_node: "mysql".into(),
+                },
+                max_clock_skew_ms: None,
+            },
+        )]
+        .into(),
+    };
+    guarded.validate_context(context)?;
+    let receipt = CommittedEvents::from_committed_bidirectional_batch(
+        context,
+        &guarded,
+        ApplyStats {
+            applied_events: 1,
+            ..Default::default()
+        },
+    )?;
+    ensure!(receipt.event_ids() == [event.event_id]);
+    Ok(())
 }
 
 async fn exercise_capture_migration(
@@ -1426,4 +1800,815 @@ async fn verify_wire_tags(writer: &mut Conn, reader: &MySql55Reader) -> Result<(
             .is_some_and(|next| next > event.event_id)
     );
     Ok(())
+}
+
+async fn open_mysql_admin(local: &PocDbConfig) -> Result<Conn> {
+    ensure!(
+        matches!(local.mysql_host.as_str(), "127.0.0.1" | "localhost" | "::1"),
+        "acceptance requires a loopback MySQL server"
+    );
+    Conn::new(
+        OptsBuilder::default()
+            .ip_or_hostname(local.mysql_host.clone())
+            .tcp_port(local.mysql_port)
+            .prefer_socket(false)
+            .user(Some("root"))
+            .pass(Some(local.mysql_root_password.clone())),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect to the local MySQL admin account"))
+}
+
+struct IsolatedMysqlDb {
+    admin: Conn,
+    local: PocDbConfig,
+    schema: String,
+    quoted: String,
+    timestamp: u128,
+}
+
+impl IsolatedMysqlDb {
+    async fn new(label: &str) -> Result<Self> {
+        let local = PocDbConfig::from_env();
+        let mut admin = open_mysql_admin(&local).await?;
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let schema = format!("bifrost_m25_{label}_{:x}{timestamp:x}", std::process::id());
+        let quoted = MySql55Dialect.quote_identifier(&schema)?;
+        admin
+            .query_drop(format!("CREATE DATABASE {quoted} CHARACTER SET utf8mb4"))
+            .await?;
+        Ok(Self {
+            admin,
+            local,
+            schema,
+            quoted,
+            timestamp,
+        })
+    }
+
+    async fn finish(mut self, result: Result<()>, drop_users_list: &[&str]) -> Result<()> {
+        let user_cleanup = drop_test_users(&mut self.admin, drop_users_list).await;
+        let db_cleanup = self
+            .admin
+            .query_drop(format!("DROP DATABASE IF EXISTS {}", self.quoted))
+            .await
+            .context("drop isolated MySQL test schema");
+        let _ = self.admin.disconnect().await;
+        finish_fixture(finish_fixture(result, user_cleanup), db_cleanup)
+    }
+}
+
+async fn setup_one_way_upgrade_fixture(
+    admin: &mut Conn,
+    local: &PocDbConfig,
+    schema: &str,
+    quoted_schema: &str,
+    writer_user: &str,
+    writer_password: &str,
+    generation: u64,
+) -> Result<(MySql55Connector, Conn, TableSchema, BidirectionalCapture)> {
+    let runtime_user = format!("ru_{writer_user}");
+    let runtime_pass = writer_password.to_owned();
+    let account = format!("'{runtime_user}'@'%'");
+    admin
+        .query_drop(format!(
+            "CREATE USER {account} IDENTIFIED BY '{runtime_pass}'"
+        ))
+        .await?;
+    admin
+        .query_drop(format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON {quoted_schema}.* TO {account}"
+        ))
+        .await?;
+    let writer_account = format!("'{writer_user}'@'%'");
+    admin
+        .query_drop(format!(
+            "CREATE USER {writer_account} IDENTIFIED BY '{writer_password}'"
+        ))
+        .await?;
+
+    let config = node_config(local, schema, runtime_user, runtime_pass);
+    let connector = MySql55Connector::new(config)?;
+    connector.connect().await?;
+    let mut install = connector.installation_conn().await?;
+    for ddl in MySql55Dialect.create_system_tables_sql(schema)? {
+        install.query_drop(ddl).await?;
+    }
+    install
+        .exec_drop(
+            "UPDATE sync_outbox_meta SET source_generation = ? WHERE id = 1",
+            (generation,),
+        )
+        .await?;
+    install
+        .query_drop(
+            "CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB",
+        )
+        .await?;
+    install
+        .query_drop(
+            "CREATE TRIGGER fixture_preserve BEFORE INSERT ON items FOR EACH ROW SET NEW.id = NEW.id",
+        )
+        .await?;
+    admin
+        .query_drop(format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON {quoted_schema}.items TO {writer_account}"
+        ))
+        .await?;
+
+    let table = connector
+        .metadata()
+        .preflight_table(schema, "items")
+        .await?;
+    let payload = PayloadConfig::default();
+    let layout = MySql55RowLayout::new(
+        &table,
+        &["id", "label"],
+        MappingFingerprint([0xc4; 32]),
+        payload,
+    )?;
+    let capture = BidirectionalCapture {
+        layout,
+        peer_node_id: "pg".into(),
+        apply_username: writer_user.to_owned(),
+    };
+    Ok((connector, install, table, capture))
+}
+
+async fn drop_test_users(admin: &mut Conn, users: &[&str]) -> Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
+    for user in users {
+        let sql = format!("DROP USER '{user}'@'%'");
+        if let Err(err) = admin.query_drop(sql).await
+            && first_err.is_none()
+        {
+            first_err = Some(err.into());
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
+    // 1. Test pending-intent trigger registration + install_with_fault convergence on retry.
+    {
+        let mut db = IsolatedMysqlDb::new("install_fault").await?;
+        let writer = format!("wi{:010x}", db.timestamp & 0x00_ffff_ffff);
+        let runtime = format!("ru_{writer}");
+        let password = "LifecyclePass_123".to_owned();
+        let res = async {
+            let (connector, mut install, table, capture) = setup_one_way_upgrade_fixture(
+                &mut db.admin,
+                &db.local,
+                &db.schema,
+                &db.quoted,
+                &writer,
+                &password,
+                1,
+            )
+            .await?;
+            let add_cols: Vec<String> = BIDIRECTIONAL_OUTBOX_COLUMNS
+                .iter()
+                .map(|(name, col)| format!("ADD COLUMN `{name}` {col}"))
+                .collect();
+            install
+                .query_drop(format!("ALTER TABLE sync_outbox {}", add_cols.join(", ")))
+                .await?;
+            for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&db.schema)? {
+                install.query_drop(ddl).await?;
+            }
+            let manager = TriggerManager::new(&db.schema)?.with_bidirectional_capture(capture);
+            let scope = EventScope {
+                pipeline_id: format!("{}_install", db.schema),
+                source_node_id: "mysql".into(),
+                source_generation: 1,
+            };
+
+            let before_err = manager
+                .install_with_fault(
+                    &mut install,
+                    &table,
+                    &scope,
+                    Some(TriggerLifecycleFault::BeforeTriggerCreate(OpType::Update)),
+                )
+                .await;
+            ensure!(before_err.is_err());
+            ensure!(manager.verify(&mut install, &table, &scope).await.is_err());
+
+            let after_err = manager
+                .install_with_fault(
+                    &mut install,
+                    &table,
+                    &scope,
+                    Some(TriggerLifecycleFault::AfterTriggerCreateBeforeRegister(
+                        OpType::Update,
+                    )),
+                )
+                .await;
+            ensure!(after_err.is_err());
+            let pending_tags: Vec<Option<Vec<u8>>> = install
+                .query(format!(
+                    "SELECT SUBSTRING(fingerprint, 1, 1) FROM {TRIGGER_REGISTRY_TABLE} ORDER BY trigger_name"
+                ))
+                .await?;
+            ensure!(pending_tags.iter().any(|tag| tag.as_deref() == Some(&[2u8])));
+            ensure!(
+                manager.verify(&mut install, &table, &scope).await.is_err(),
+                "verify must reject unpromoted pending trigger registrations"
+            );
+
+            let installed = manager.install(&mut install, &table, &scope).await?;
+            ensure!(installed.len() == 3);
+            manager.verify(&mut install, &table, &scope).await?;
+            let active_tags: Vec<Option<Vec<u8>>> = install
+                .query(format!(
+                    "SELECT SUBSTRING(fingerprint, 1, 1) FROM {TRIGGER_REGISTRY_TABLE} ORDER BY trigger_name"
+                ))
+                .await?;
+            ensure!(
+                active_tags.len() == 3
+                    && active_tags
+                        .iter()
+                        .all(|tag| tag.as_deref() == Some(&[1u8]))
+            );
+            drop(install);
+            connector.close().await?;
+            Ok(())
+        }
+        .await;
+        db.finish(res, &[&writer, &runtime]).await?;
+    }
+
+    // 2. Test reentrant upgrade_one_way_to_bidirectional with RequireDrained policy.
+    {
+        let mut db = IsolatedMysqlDb::new("upg_drained").await?;
+        let writer = format!("wd{:010x}", db.timestamp & 0x00_ffff_ffff);
+        let runtime = format!("ru_{writer}");
+        let password = "LifecyclePass_123".to_owned();
+        let res = async {
+            let (connector, mut install, table, capture) = setup_one_way_upgrade_fixture(
+                &mut db.admin,
+                &db.local,
+                &db.schema,
+                &db.quoted,
+                &writer,
+                &password,
+                1,
+            )
+            .await?;
+            let legacy_mgr = TriggerManager::new(&db.schema)?;
+            let bi_mgr = TriggerManager::new(&db.schema)?.with_bidirectional_capture(capture);
+            let old_scope = EventScope {
+                pipeline_id: format!("{}_pipe", db.schema),
+                source_node_id: "mysql".into(),
+                source_generation: 1,
+            };
+            let plan = CaptureUpgradePlan {
+                old_scope: old_scope.clone(),
+                new_scope: old_scope.clone(),
+                outbox_policy: LegacyOutboxPolicy::RequireDrained,
+            };
+            let old_triggers = legacy_mgr.install(&mut install, &table, &old_scope).await?;
+            ensure!(old_triggers.len() == 3);
+
+            install
+                .query_drop("INSERT INTO items (id, label) VALUES (99, 'pending')")
+                .await?;
+            let blocked = bi_mgr
+                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                .await;
+            ensure!(matches!(
+                blocked,
+                Err(TriggerError::Sync(SyncError::ConflictPending(_)))
+            ));
+            legacy_mgr.verify(&mut install, &table, &old_scope).await?;
+
+            install
+                .query_drop("UPDATE sync_outbox SET status = 1")
+                .await?;
+            for fault in [
+                TriggerLifecycleFault::AfterOwnershipVerified,
+                TriggerLifecycleFault::AfterOldTriggerDropped(OpType::Insert),
+                TriggerLifecycleFault::AfterDdlMigrated,
+                TriggerLifecycleFault::BeforeTriggerCreate(OpType::Update),
+                TriggerLifecycleFault::AfterTriggerCreateBeforeRegister(OpType::Update),
+                TriggerLifecycleFault::BeforeVerify,
+            ] {
+                let err = bi_mgr
+                    .upgrade_one_way_to_bidirectional_with_fault(
+                        &mut install,
+                        &table,
+                        &plan,
+                        Some(fault),
+                    )
+                    .await;
+                ensure!(err.is_err(), "expected fault {fault:?} to abort mid-upgrade");
+            }
+
+            let installed = bi_mgr
+                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                .await?;
+            ensure!(installed.len() == 3);
+            ensure!(
+                bi_mgr
+                    .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                    .await?
+                    == installed
+            );
+            bi_mgr.verify(&mut install, &table, &plan.new_scope).await?;
+            let business_trigger: Option<u8> = install
+                .query_first("SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'fixture_preserve'")
+                .await?;
+            ensure!(business_trigger == Some(1));
+            let acked_history: Option<u64> = install
+                .query_first("SELECT COUNT(*) FROM sync_outbox WHERE status = 1")
+                .await?;
+            ensure!(acked_history == Some(1));
+
+            install
+                .query_drop("INSERT INTO items (id, label) VALUES (100, 'bi-ready')")
+                .await?;
+            let origin: Option<String> = install
+                .query_first("SELECT origin_node_id FROM sync_outbox WHERE status = 0 ORDER BY id DESC LIMIT 1")
+                .await?;
+            ensure!(origin.as_deref() == Some("mysql"));
+            drop(install);
+            connector.close().await?;
+            Ok(())
+        }
+        .await;
+        db.finish(res, &[&writer, &runtime]).await?;
+    }
+
+    // 3. Test reentrant upgrade_one_way_to_bidirectional with IsolateLegacyGeneration (gen 1 -> gen 2).
+    let mut db = IsolatedMysqlDb::new("upg_isolate").await?;
+    let writer = format!("wl{:010x}", db.timestamp & 0x00_ffff_ffff);
+    let runtime = format!("ru_{writer}");
+    let password = "LifecyclePass_123".to_owned();
+    let res = async {
+        let (connector, mut install, table, capture) = setup_one_way_upgrade_fixture(
+            &mut db.admin,
+            &db.local,
+            &db.schema,
+            &db.quoted,
+            &writer,
+            &password,
+            1,
+        )
+        .await?;
+        let legacy_mgr = TriggerManager::new(&db.schema)?;
+        let bi_mgr = TriggerManager::new(&db.schema)?.with_bidirectional_capture(capture.clone());
+        let old_scope = EventScope {
+            pipeline_id: format!("{}_pipe", db.schema),
+            source_node_id: "mysql".into(),
+            source_generation: 1,
+        };
+        let new_scope = EventScope {
+            pipeline_id: old_scope.pipeline_id.clone(),
+            source_node_id: old_scope.source_node_id.clone(),
+            source_generation: 2,
+        };
+        let plan = CaptureUpgradePlan {
+            old_scope: old_scope.clone(),
+            new_scope: new_scope.clone(),
+            outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
+        };
+        legacy_mgr.install(&mut install, &table, &old_scope).await?;
+        install
+            .query_drop("INSERT INTO items (id, label) VALUES (501, 'acked'), (502, 'pending')")
+            .await?;
+        install
+            .query_drop("UPDATE sync_outbox SET status = 1 WHERE id = (SELECT min_id FROM (SELECT MIN(id) AS min_id FROM sync_outbox) AS t)")
+            .await?;
+
+        for fault in [
+            TriggerLifecycleFault::AfterOwnershipVerified,
+            TriggerLifecycleFault::AfterOldTriggerDropped(OpType::Update),
+            TriggerLifecycleFault::AfterLegacyIsolated,
+            TriggerLifecycleFault::AfterDdlMigrated,
+            TriggerLifecycleFault::BeforeTriggerCreate(OpType::Delete),
+            TriggerLifecycleFault::AfterTriggerCreateBeforeRegister(OpType::Delete),
+            TriggerLifecycleFault::BeforeVerify,
+        ] {
+            let err = bi_mgr
+                .upgrade_one_way_to_bidirectional_with_fault(
+                    &mut install,
+                    &table,
+                    &plan,
+                    Some(fault),
+                )
+                .await;
+            ensure!(err.is_err(), "expected fault {fault:?} to abort mid-upgrade");
+        }
+
+        let installed = bi_mgr
+            .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+            .await?;
+        ensure!(installed.len() == 3);
+        ensure!(
+            bi_mgr
+                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                .await?
+                == installed
+        );
+        bi_mgr.verify(&mut install, &table, &new_scope).await?;
+
+        let meta_gen: Option<u64> = install
+            .query_first("SELECT source_generation FROM sync_outbox_meta WHERE id = 1")
+            .await?;
+        ensure!(meta_gen == Some(2));
+        let archived: Option<(String, String, u8)> = install
+            .query_first("SELECT table_name, op_type, status FROM sync_outbox_legacy_gen_1")
+            .await?;
+        ensure!(archived == Some(("items".into(), "I".into(), 0)));
+        let pending_after_isolate: Option<u64> = install
+            .query_first("SELECT COUNT(*) FROM sync_outbox WHERE status <> 1")
+            .await?;
+        ensure!(pending_after_isolate == Some(0));
+        ensure!(
+            connector
+                .metadata()
+                .inspect_table(&db.schema, CAPTURE_VERSIONS_TABLE)
+                .await?
+                .storage_engine
+                .as_deref()
+                == Some("InnoDB")
+        );
+        let outbox_meta_cols = connector
+            .metadata()
+            .inspect_table(&db.schema, OUTBOX_TABLE)
+            .await?;
+        for (col, _) in BIDIRECTIONAL_OUTBOX_COLUMNS {
+            ensure!(
+                outbox_meta_cols.columns.iter().any(|c| c.name == *col),
+                "missing upgraded outbox column {col}"
+            );
+        }
+        let business_trigger: Option<u8> = install
+            .query_first("SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'fixture_preserve'")
+            .await?;
+        ensure!(business_trigger == Some(1));
+
+        let mut business = connector.get_conn().await?;
+        business
+            .query_drop("INSERT INTO items (id, label) VALUES (503, 'gen2-bi')")
+            .await?;
+        let context = BidirectionalApplyContext::new(
+            ApplyContext {
+                scope: new_scope.clone(),
+                lease_epoch: LeaseEpoch(1),
+            },
+            "pg".into(),
+        )?;
+        let lease = connector.acquire_lease(&new_scope.pipeline_id).await?;
+        let source = connector
+            .source_reader(
+                MySql55ReaderConfig::new(&db.schema, 2).with_row_layout(capture.layout),
+                context.apply_context().clone(),
+                lease,
+                1,
+            )
+            .await?;
+        let events = source.poll_bidirectional(&context, 10).await?;
+        ensure!(events.len() == 1);
+        ensure!(events[0].source_generation == new_scope.source_generation);
+        ensure!(events[0].origin_node_id.as_deref() == Some(new_scope.source_node_id.as_str()));
+        validate_reader_output(&source, &context, &events[0]).await?;
+        drop(source);
+        drop(business);
+        drop(install);
+        connector.close().await?;
+        Ok(())
+    }
+    .await;
+    db.finish(res, &[&writer, &runtime]).await
+}
+
+async fn with_global_packet_lock<F, Fut>(
+    admin: &mut Conn,
+    temporary_packet: u64,
+    f: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let acquired: Option<u64> = admin
+        .query_first("SELECT GET_LOCK('bifrost_test_global_packet_lock', 30)")
+        .await?;
+    ensure!(
+        acquired == Some(1),
+        "failed to acquire MySQL global packet test lock"
+    );
+    let orig_packet: u64 = admin
+        .query_first("SELECT @@GLOBAL.max_allowed_packet")
+        .await?
+        .context("original GLOBAL max_allowed_packet")?;
+    let set_res = admin
+        .query_drop(format!(
+            "SET GLOBAL max_allowed_packet = {temporary_packet}"
+        ))
+        .await;
+    let body_res = match set_res {
+        Ok(()) => f().await,
+        Err(err) => Err(err.into()),
+    };
+    let restore_res = admin
+        .query_drop(format!("SET GLOBAL max_allowed_packet = {orig_packet}"))
+        .await
+        .context("restore GLOBAL max_allowed_packet");
+    let unlock_res = admin
+        .query_drop("SELECT RELEASE_LOCK('bifrost_test_global_packet_lock')")
+        .await
+        .context("release MySQL global packet test lock");
+    finish_fixture(finish_fixture(body_res, restore_res), unlock_res)
+}
+
+async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
+    let mut db = IsolatedMysqlDb::new("pkt_large").await?;
+    let writer = format!("wp{:010x}", db.timestamp & 0x00_ffff_ffff);
+    let reader_user = format!("rp{:010x}", db.timestamp & 0x00_ffff_ffff);
+    let password = "PacketPass_123".to_owned();
+
+    for user in [&writer, &reader_user] {
+        let account = format!("'{user}'@'%'");
+        db.admin
+            .query_drop(format!("CREATE USER {account} IDENTIFIED BY '{password}'"))
+            .await?;
+        db.admin
+            .query_drop(format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON {}.* TO {account}",
+                db.quoted
+            ))
+            .await?;
+    }
+
+    let mut lock_conn = open_mysql_admin(&db.local).await?;
+    let res = with_global_packet_lock(&mut lock_conn, 8 * 1024 * 1024, || async {
+        // Phase A: Hold an active `low_conn` opened at 1 MiB, then bump GLOBAL to 8 MiB and open `high_connector`.
+        db.admin
+            .query_drop("SET GLOBAL max_allowed_packet = 1048576")
+            .await?;
+        let low_cfg = node_config(&db.local, &db.schema, reader_user.clone(), password.clone());
+        let low_connector = MySql55Connector::new(low_cfg)?;
+        low_connector.connect().await?;
+        let mut low_conn = low_connector.get_conn().await?;
+        let low_p: Option<u64> = low_conn
+            .query_first("SELECT @@SESSION.max_allowed_packet")
+            .await?;
+        ensure!(low_p == Some(1_048_576));
+
+        db.admin
+            .query_drop("SET GLOBAL max_allowed_packet = 8388608")
+            .await?;
+        let high_cfg = node_config(&db.local, &db.schema, writer.clone(), password.clone());
+        let high_connector = MySql55Connector::new(high_cfg)?;
+        high_connector.connect().await?;
+        let mut high_conn = high_connector.get_conn().await?;
+        let high_p: Option<u64> = high_conn
+            .query_first("SELECT @@SESSION.max_allowed_packet")
+            .await?;
+        ensure!(high_p == Some(8_388_608));
+
+        // Asymmetric active sessions: read (1 MiB) vs write (8 MiB), and read (8 MiB) vs write (1 MiB),
+        // must both bound budget by min(read, write) = 1 MiB.
+        let session_rw = bifrost::connectors::mysql55::metadata::MySql55MetadataInspector::inspect_session_packet_limits(
+            &mut low_conn,
+            &mut high_conn,
+            low_connector.query_timeout(),
+        )
+        .await?;
+        ensure!(session_rw.source_max_allowed_packet == 1_048_576);
+        ensure!(session_rw.target_max_allowed_packet == 1_048_576);
+
+        let session_wr = bifrost::connectors::mysql55::metadata::MySql55MetadataInspector::inspect_session_packet_limits(
+            &mut high_conn,
+            &mut low_conn,
+            high_connector.query_timeout(),
+        )
+        .await?;
+        ensure!(session_wr.source_max_allowed_packet == 1_048_576);
+        ensure!(session_wr.target_max_allowed_packet == 1_048_576);
+
+        drop(low_conn);
+        drop(high_conn);
+
+        // Paired connectors across GLOBAL lowering must also take min(read, write, global) = 1 MiB.
+        db.admin
+            .query_drop("SET GLOBAL max_allowed_packet = 1048576")
+            .await?;
+        let limits_rw = low_connector
+            .metadata()
+            .inspect_paired_packet_limits(&high_connector)
+            .await?;
+        ensure!(limits_rw.source_max_allowed_packet == 1_048_576);
+        ensure!(limits_rw.target_max_allowed_packet == 1_048_576);
+
+        let limits_wr = high_connector
+            .metadata()
+            .inspect_paired_packet_limits(&low_connector)
+            .await?;
+        ensure!(limits_wr.source_max_allowed_packet == 1_048_576);
+        ensure!(limits_wr.target_max_allowed_packet == 1_048_576);
+
+        db.admin
+            .query_drop("SET GLOBAL max_allowed_packet = 8388608")
+            .await?;
+        low_connector.close().await?;
+
+        // Phase B: Prepare bidirectional schema on high_connector (8 MiB read & write sessions).
+        let mut install = high_connector.installation_conn().await?;
+        for ddl in MySql55Dialect.create_system_tables_sql(&db.schema)? {
+            install.query_drop(ddl).await?;
+        }
+        let add_cols: Vec<String> = BIDIRECTIONAL_OUTBOX_COLUMNS
+            .iter()
+            .map(|(name, col)| format!("ADD COLUMN `{name}` {col}"))
+            .collect();
+        install
+            .query_drop(format!("ALTER TABLE sync_outbox {}", add_cols.join(", ")))
+            .await?;
+        for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&db.schema)? {
+            install.query_drop(ddl).await?;
+        }
+        install
+            .query_drop(
+                "CREATE TABLE big_docs (
+                    id BIGINT NOT NULL PRIMARY KEY,
+                    doc_blob LONGBLOB NOT NULL,
+                    doc_text LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
+                ) ENGINE=InnoDB",
+            )
+            .await?;
+
+        let table = high_connector
+            .metadata()
+            .preflight_table(&db.schema, "big_docs")
+            .await?;
+        let payload = PayloadConfig {
+            large_columns: LargeColumns::ExternalDigest,
+            max_inline_row_bytes: 16_384,
+            external_read_chunk_bytes: 524_288,
+        };
+        let layout = MySql55RowLayout::new(
+            &table,
+            &["id", "doc_blob", "doc_text"],
+            MappingFingerprint([0xd7; 32]),
+            payload,
+        )?;
+        let scope = EventScope {
+            pipeline_id: format!("{}_big", db.schema),
+            source_node_id: "mysql".into(),
+            source_generation: 1,
+        };
+        let capture = BidirectionalCapture {
+            layout: layout.clone(),
+            peer_node_id: "pg".into(),
+            apply_username: writer.clone(),
+        };
+        let manager = TriggerManager::new(&db.schema)?.with_bidirectional_capture(capture);
+        manager.install(&mut install, &table, &scope).await?;
+        drop(install);
+
+        // Write > 1 MiB LONGBLOB (1.5 MiB) and > 1 MiB 4-byte UTF-8 LONGTEXT (300k emoji = 1.2 MiB).
+        let big_blob: Vec<u8> = (0..1_572_864usize)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let big_text: String = "🚀".repeat(300_000);
+        let big_text_bytes = big_text.as_bytes().to_vec();
+        ensure!(big_blob.len() > 1_048_576);
+        ensure!(big_text_bytes.len() == 1_200_000 && big_text_bytes.len() > 1_048_576);
+
+        let biz_cfg = node_config(&db.local, &db.schema, reader_user.clone(), password.clone());
+        let biz_connector = MySql55Connector::new(biz_cfg)?;
+        biz_connector.connect().await?;
+        let mut biz = biz_connector.get_conn().await?;
+        biz.exec_drop(
+            "INSERT INTO big_docs (id, doc_blob, doc_text) VALUES (1, ?, ?)",
+            (big_blob.as_slice(), big_text.as_str()),
+        )
+        .await?;
+        drop(biz);
+        biz_connector.close().await?;
+
+        let context = BidirectionalApplyContext::new(
+            ApplyContext {
+                scope: scope.clone(),
+                lease_epoch: LeaseEpoch(1),
+            },
+            "pg".into(),
+        )?;
+        let lease = high_connector.acquire_lease(&scope.pipeline_id).await?;
+        let source = high_connector
+            .source_reader(
+                MySql55ReaderConfig::new(&db.schema, 1).with_row_layout(layout.clone()),
+                context.apply_context().clone(),
+                lease,
+                1,
+            )
+            .await?;
+
+        let events = source.poll_bidirectional(&context, 10).await?;
+        ensure!(events.len() == 1);
+        let event = &events[0];
+        let image = event
+            .new_row_payload
+            .as_ref()
+            .context("expected bidirectional new_row_payload")?;
+        let expected_blob_digest: [u8; 32] = Sha256::digest(&big_blob).into();
+        let expected_text_digest: [u8; 32] = Sha256::digest(&big_text_bytes).into();
+        ensure!(
+            image.columns()[1].value
+                == RowColumnValue::ExternalDigest {
+                    byte_len: big_blob.len() as u64,
+                    sha256: expected_blob_digest,
+                }
+        );
+        ensure!(
+            image.columns()[2].value
+                == RowColumnValue::ExternalDigest {
+                    byte_len: big_text_bytes.len() as u64,
+                    sha256: expected_text_digest,
+                }
+        );
+
+        let blob_req = ExternalColumnRead {
+            scope: scope.clone(),
+            key: AffectedKey {
+                table_name: "big_docs".into(),
+                pk: PkPayload::new(vec![PkComponent::I64(1)]),
+            },
+            mapping_fingerprint: MappingFingerprint([0xd7; 32]),
+            event: event.identity(),
+            column_ordinal: 1,
+            expected_version: RowVersion {
+                generation: 1,
+                version: event.event_id,
+            },
+            byte_len: big_blob.len() as u64,
+            sha256: expected_blob_digest,
+            chunk_bytes: NonZeroUsize::new(524_288).unwrap(),
+        };
+        let text_req = ExternalColumnRead {
+            column_ordinal: 2,
+            byte_len: big_text_bytes.len() as u64,
+            sha256: expected_text_digest,
+            ..blob_req.clone()
+        };
+
+        let mut streamed_blob = Vec::new();
+        source
+            .read_external_column(&blob_req, &mut streamed_blob)
+            .await?;
+        ensure!(streamed_blob == big_blob);
+
+        let mut streamed_text = Vec::new();
+        source
+            .read_external_column(&text_req, &mut streamed_text)
+            .await?;
+        ensure!(streamed_text == big_text_bytes);
+        drop(source);
+
+        // Phase C: Prove read_external_column enforces packet budget BEFORE fetching `sync_outbox`.
+        // Even with a non-existent `event_id = 999_999`, an over-budget chunk returns
+        // PayloadLimitExceeded (not external_mismatch DataConversionError).
+        let constrained_lease = high_connector.acquire_lease(&scope.pipeline_id).await?;
+        let constrained_source = high_connector
+            .source_reader(
+                MySql55ReaderConfig::new(&db.schema, 1)
+                    .with_row_layout(layout)
+                    .with_write_max_allowed_packet(1_024),
+                context.apply_context().clone(),
+                constrained_lease,
+                1,
+            )
+            .await?;
+        let mut absent_identity = event.identity();
+        absent_identity.event_id = 999_999;
+        let absent_over_budget = ExternalColumnRead {
+            event: absent_identity,
+            expected_version: RowVersion {
+                generation: 1,
+                version: 999_999,
+            },
+            chunk_bytes: NonZeroUsize::new(1_000).unwrap(),
+            ..blob_req
+        };
+        let mut sink = Vec::new();
+        let pre_err = constrained_source
+            .read_external_column(&absent_over_budget, &mut sink)
+            .await;
+        ensure!(
+            matches!(pre_err, Err(SyncError::PayloadLimitExceeded(_))),
+            "expected PayloadLimitExceeded before querying sync_outbox, got {pre_err:?}"
+        );
+        drop(constrained_source);
+        high_connector.close().await?;
+        Ok(())
+    })
+    .await;
+    let _ = lock_conn.disconnect().await;
+    db.finish(res, &[&writer, &reader_user]).await
 }

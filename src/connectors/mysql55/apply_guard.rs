@@ -4,7 +4,7 @@ use mysql_async::{Conn, Params, Row, Value, prelude::Queryable};
 use sha2::{Digest, Sha256};
 
 use crate::core::conflict::PeerImageEvidence;
-use crate::core::errors::{SyncError, SyncResult};
+use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::models::{OpType, PkPayload, RowVersion};
 use crate::core::row_payload::RowPayloadLimits;
 use crate::core::traits::DdlDialect;
@@ -28,16 +28,63 @@ pub struct ApplyStatement<'a> {
     pub peer_image: &'a PeerImageEvidence,
 }
 
+/// Fault-injection points for verifying fail-closed connection eviction in tests.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardFault {
+    FailReadBefore,
+    FailSetContext,
+    FailRestoreReset,
+    CorruptRestoreVerify,
+    UncertainCommit,
+}
+
 /// Restore the previous context even when the DML fails. Uncertain setup or restore consumes
 /// the connection, so the caller abandons the transaction and cannot ACK its event.
 pub async fn execute_guarded_statement(
-    mut conn: Conn,
+    conn: Conn,
     statement: &ApplyStatement<'_>,
     sql: &str,
     params: Params,
 ) -> SyncResult<(Conn, SyncResult<u64>)> {
+    execute_guarded_statement_with_fault(conn, statement, sql, params, None).await
+}
+
+/// Fault-injectable variant of [`execute_guarded_statement`] used to verify pool eviction.
+#[doc(hidden)]
+pub async fn execute_guarded_statement_with_fault(
+    mut conn: Conn,
+    statement: &ApplyStatement<'_>,
+    sql: &str,
+    params: Params,
+    fault: Option<GuardFault>,
+) -> SyncResult<(Conn, SyncResult<u64>)> {
     let context = statement.parameters()?;
-    let previous = read_context(&mut conn).await?;
+    if fault == Some(GuardFault::FailReadBefore) {
+        let _ = conn.disconnect().await;
+        return Err(SyncError::LoopGuardViolation(
+            "injected failure reading MySQL statement guard".into(),
+        ));
+    }
+    let previous = match read_context(&mut conn).await {
+        Ok(previous) => previous,
+        Err(error) => {
+            let _ = conn.disconnect().await;
+            return Err(error);
+        }
+    };
+    if has_active_applying(&previous) {
+        let _ = conn.disconnect().await;
+        return Err(SyncError::LoopGuardViolation(
+            "MySQL connection entered guarded statement with active @bifrost_applying state".into(),
+        ));
+    }
+    if fault == Some(GuardFault::FailSetContext) {
+        let _ = conn.disconnect().await;
+        return Err(SyncError::LoopGuardViolation(
+            "injected failure setting MySQL statement guard".into(),
+        ));
+    }
     if let Err(error) = conn
         .exec_drop(SET_CONTEXT, Params::Positional(context))
         .await
@@ -47,6 +94,12 @@ pub async fn execute_guarded_statement(
     }
     let write = conn.exec_drop(sql, params).await;
     let affected_rows = conn.affected_rows();
+    if fault == Some(GuardFault::FailRestoreReset) {
+        let _ = conn.disconnect().await;
+        return Err(SyncError::LoopGuardViolation(
+            "injected failure restoring MySQL statement guard".into(),
+        ));
+    }
     if let Err(error) = conn
         .exec_drop(SET_CONTEXT, Params::Positional(previous.clone()))
         .await
@@ -54,7 +107,11 @@ pub async fn execute_guarded_statement(
         let _ = conn.disconnect().await;
         return Err(mysql_error("restore MySQL statement guard", error));
     }
-    if !matches!(read_context(&mut conn).await, Ok(current) if current == previous) {
+    let verified = match read_context(&mut conn).await {
+        Ok(current) if fault != Some(GuardFault::CorruptRestoreVerify) => current == previous,
+        _ => false,
+    };
+    if !verified {
         let _ = conn.disconnect().await;
         return Err(SyncError::LoopGuardViolation(
             "MySQL could not verify the restored statement guard".into(),
@@ -66,6 +123,71 @@ pub async fn execute_guarded_statement(
             .map(|()| affected_rows)
             .map_err(|error| mysql_error("execute guarded MySQL write", error)),
     ))
+}
+
+/// Runs a single guarded statement inside its own transaction and evicts the connection on any
+/// reset, rollback, or uncertain commit failure.
+pub async fn execute_guarded_transaction(
+    conn: Conn,
+    statement: &ApplyStatement<'_>,
+    sql: &str,
+    params: Params,
+) -> SyncResult<(Conn, SyncResult<u64>)> {
+    execute_guarded_transaction_with_fault(conn, statement, sql, params, None).await
+}
+
+/// Fault-injectable variant of [`execute_guarded_transaction`] used to verify rollback and
+/// uncertain commit eviction.
+#[doc(hidden)]
+pub async fn execute_guarded_transaction_with_fault(
+    mut conn: Conn,
+    statement: &ApplyStatement<'_>,
+    sql: &str,
+    params: Params,
+    fault: Option<GuardFault>,
+) -> SyncResult<(Conn, SyncResult<u64>)> {
+    if let Err(error) = conn.query_drop("START TRANSACTION").await {
+        let _ = conn.disconnect().await;
+        return Err(mysql_error("start MySQL guarded transaction", error));
+    }
+    let stmt_fault = match fault {
+        Some(GuardFault::UncertainCommit) => None,
+        other => other,
+    };
+    let (mut conn, write) = match execute_guarded_statement_with_fault(
+        conn, statement, sql, params, stmt_fault,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // `execute_guarded_statement_with_fault` already disconnected `conn` on error.
+            return Err(error);
+        }
+    };
+    match write {
+        Ok(affected) => {
+            if fault == Some(GuardFault::UncertainCommit) {
+                let _ = conn.disconnect().await;
+                return Err(SyncError::TransactionError {
+                    kind: TransactionKind::Other,
+                    message: "MySQL guarded commit outcome is uncertain; connection evicted".into(),
+                });
+            }
+            if let Err(error) = conn.query_drop("COMMIT").await {
+                let _ = conn.disconnect().await;
+                return Err(mysql_error("commit MySQL guarded transaction", error));
+            }
+            Ok((conn, Ok(affected)))
+        }
+        Err(dml_error) => {
+            if let Err(error) = conn.query_drop("ROLLBACK").await {
+                let _ = conn.disconnect().await;
+                return Err(mysql_error("rollback MySQL guarded transaction", error));
+            }
+            Ok((conn, Err(dml_error)))
+        }
+    }
 }
 
 impl ApplyStatement<'_> {
@@ -106,28 +228,36 @@ impl ApplyStatement<'_> {
                 ));
             }
             (Some(row), _) => {
-                if row.mapping_fingerprint != self.peer_image.mapping_fingerprint {
+                if row.mapping_fingerprint() != self.peer_image.mapping_fingerprint {
                     return Err(SyncError::SchemaMismatch(
                         "peer row does not match the guarded mapping".into(),
                     ));
                 }
-                // Prefer the exact captured bytes so a peer image read from the Outbox is
-                // applied without a second encoding. A caller may have modified a decoded
-                // image in place, which leaves its retained wire bytes stale, so only trust
-                // them when they still hash to the confirmed peer evidence.
-                let wire_matches = row.wire_bytes().is_some_and(|wire| {
-                    let digest: [u8; 32] = Sha256::digest(wire).into();
-                    digest == self.peer_image.image_digest
-                });
-                Some(if wire_matches {
-                    row.wire_bytes().expect("checked wire bytes").to_vec()
-                } else {
-                    row.encode(RowPayloadLimits {
-                        max_columns: u16::MAX,
-                        max_column_bytes: u32::MAX as usize,
-                        max_row_bytes: u32::MAX as usize,
-                    })?
-                })
+                // Provenance is authoritative: a decoded image carries its exact captured wire
+                // bytes and must match the confirmed digest. A mismatch fails closed rather than
+                // silently re-encoding.
+                let bytes = match row.wire_bytes() {
+                    Some(wire) => {
+                        let digest: [u8; 32] = Sha256::digest(wire).into();
+                        if digest != self.peer_image.image_digest {
+                            return Err(SyncError::PayloadVerificationFailed(
+                                "peer row wire bytes do not match the confirmed digest".into(),
+                            ));
+                        }
+                        wire.to_vec()
+                    }
+                    None => {
+                        let encoded = row.encode(RowPayloadLimits::UNBOUNDED)?;
+                        let digest: [u8; 32] = Sha256::digest(&encoded).into();
+                        if digest != self.peer_image.image_digest {
+                            return Err(SyncError::PayloadVerificationFailed(
+                                "peer row encoding does not match the confirmed digest".into(),
+                            ));
+                        }
+                        encoded
+                    }
+                };
+                Some(bytes)
             }
         };
         let digest = bytes
@@ -155,6 +285,14 @@ impl ApplyStatement<'_> {
             Value::Bytes(peer),
             bytes.into(),
         ])
+    }
+}
+
+fn has_active_applying(previous: &[Value]) -> bool {
+    match previous.first() {
+        None | Some(Value::NULL) | Some(Value::Int(0)) | Some(Value::UInt(0)) => false,
+        Some(Value::Bytes(bytes)) if bytes == b"0" => false,
+        _ => true,
     }
 }
 

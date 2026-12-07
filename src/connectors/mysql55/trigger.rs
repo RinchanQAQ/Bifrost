@@ -3,7 +3,7 @@
 use mysql_async::{Conn, prelude::Queryable};
 use thiserror::Error;
 
-use crate::core::errors::{SyncError, SyncResult};
+use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::metadata::{
     ColumnSchema, TableSchema, TriggerFingerprint, TriggerInfo, TriggerTiming,
 };
@@ -23,6 +23,10 @@ const TRIGGER_COLUMNS: &str = "TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_SCHEMA
     EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT, DEFINER, \
     SQL_MODE, CHARACTER_SET_CLIENT, COLLATION_CONNECTION, DATABASE_COLLATION";
 
+const UPGRADE_STATE_TABLE: &str = "sync_capture_upgrade_state";
+const TRIGGER_FINGERPRINT_ACTIVE_TAG: u8 = 1;
+const TRIGGER_FINGERPRINT_PENDING_TAG: u8 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerLifecycleAction {
     Inspect,
@@ -35,6 +39,73 @@ pub enum TriggerLifecycleAction {
 pub enum CaptureMode {
     OneWay,
     Bidirectional,
+}
+
+/// Strategy for handling pre-existing one-way Outbox rows during an upgrade to bidirectional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyOutboxPolicy {
+    /// Require all existing `sync_outbox` rows to be `ACKED` (`status = 1`) before switching.
+    RequireDrained,
+    /// Move any remaining un-ACKed legacy events into a dedicated generation-scoped archive
+    /// table and advance `sync_outbox_meta.source_generation` to `new_scope.source_generation`.
+    IsolateLegacyGeneration,
+}
+
+/// Reentrant upgrade plan from an existing one-way MySQL capture setup to bidirectional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureUpgradePlan {
+    pub old_scope: EventScope,
+    pub new_scope: EventScope,
+    pub outbox_policy: LegacyOutboxPolicy,
+}
+
+impl CaptureUpgradePlan {
+    /// Validate generation invariants for the selected legacy outbox handling policy.
+    pub fn validate(&self) -> TriggerResult<()> {
+        if self.old_scope.pipeline_id != self.new_scope.pipeline_id
+            || self.old_scope.source_node_id != self.new_scope.source_node_id
+            || self.old_scope.source_generation == 0
+            || self.new_scope.source_generation == 0
+        {
+            return Err(SyncError::ConfigurationError(
+                "upgrade plan scopes must share pipeline_id and source_node_id".into(),
+            )
+            .into());
+        }
+        match self.outbox_policy {
+            LegacyOutboxPolicy::RequireDrained
+                if self.old_scope.source_generation != self.new_scope.source_generation =>
+            {
+                Err(SyncError::ConfigurationError(
+                    "RequireDrained upgrade keeps the active source_generation".into(),
+                )
+                .into())
+            }
+            LegacyOutboxPolicy::IsolateLegacyGeneration
+                if self.new_scope.source_generation <= self.old_scope.source_generation =>
+            {
+                Err(SyncError::ConfigurationError(
+                    "IsolateLegacyGeneration upgrade requires a strictly newer source_generation"
+                        .into(),
+                )
+                .into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Fault-injection points for verifying reentrant trigger installation and upgrade convergence.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerLifecycleFault {
+    AfterOwnershipVerified,
+    AfterOldTriggerDropped(OpType),
+    AfterLegacyIsolated,
+    AfterDdlMigrated,
+    BeforeTriggerCreate(OpType),
+    AfterTriggerCreateBeforeRegister(OpType),
+    BeforeVerify,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +376,7 @@ fn bidirectional_action(
          DECLARE bifrost_event_id BIGINT UNSIGNED;\n\
          DECLARE bifrost_writer BOOLEAN;\n\
          DECLARE bifrost_scoped BOOLEAN;\n\
+         DECLARE bifrost_scope_present BOOLEAN;\n\
          DECLARE bifrost_client VARCHAR(288) CHARACTER SET utf8mb4;\n\
          DECLARE bifrost_origin VARCHAR(128) CHARACTER SET utf8mb4;\n\
          SET bifrost_client = USER();\n\
@@ -319,7 +391,20 @@ fn bidirectional_action(
              AND (BINARY @bifrost_apply_op <=> BINARY '{op}')\n\
              AND (BINARY @bifrost_apply_old_pk <=> BINARY bifrost_old_pk)\n\
              AND (BINARY @bifrost_apply_new_pk <=> BINARY bifrost_new_pk);\n\
-         IF bifrost_writer AND (bifrost_scoped OR @bifrost_apply_table IS NULL) THEN\n\
+         SET bifrost_scope_present = (@bifrost_apply_table IS NOT NULL)\n\
+             OR (@bifrost_apply_op IS NOT NULL)\n\
+             OR (@bifrost_apply_old_pk IS NOT NULL)\n\
+             OR (@bifrost_apply_new_pk IS NOT NULL);\n\
+         IF bifrost_writer THEN\n\
+             IF NOT bifrost_scoped THEN\n\
+                 IF bifrost_scope_present OR NOT (BINARY @bifrost_applying <=> BINARY '0') THEN\n\
+                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Bifrost writer scope mismatch';\n\
+                 END IF;\n\
+             ELSE\n\
+                 IF NOT (BINARY @bifrost_applying <=> BINARY '0' OR BINARY @bifrost_applying <=> BINARY '1') THEN\n\
+                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid Bifrost applying flag for scoped write';\n\
+                 END IF;\n\
+             END IF;\n\
              SET bifrost_origin = @bifrost_origin_node;\n\
          ELSE\n\
              SET bifrost_origin = {local};\n\
@@ -552,16 +637,22 @@ impl TriggerManager {
             .await?;
         let mut replace = false;
         let mut complete = true;
-        for (old, new) in old.iter().zip(&new) {
-            if let Some(trigger) = occupant(&live, new) {
+        let mut old_slots_to_drop = Vec::new();
+        for (old_trig, new_trig) in old.iter().zip(&new) {
+            if let Some(trigger) = occupant(&live, new_trig) {
                 let registration = self.registration(conn, trigger).await?;
-                if !matches_registration(scope, trigger, registration.as_deref()) {
+                if !matches_owned_registration(scope, trigger, registration.as_deref()) {
                     return Err(ownership_error(trigger));
                 }
-                if matches_definition(trigger, old) {
+                if matches_definition(trigger, old_trig) {
                     replace = true;
-                } else if !matches_definition(trigger, new) {
-                    return Err(conflict(new, trigger));
+                    old_slots_to_drop.push((trigger.clone(), registration.expect("checked")));
+                } else if matches_definition(trigger, new_trig) {
+                    if !matches_active_registration(scope, trigger, registration.as_deref()) {
+                        complete = false;
+                    }
+                } else {
+                    return Err(conflict(new_trig, trigger));
                 }
             } else {
                 complete = false;
@@ -591,41 +682,13 @@ impl TriggerManager {
         self.ensure_generation(conn, scope, false).await?;
         configure_install_session(conn).await?;
         if mode == CaptureMode::Bidirectional {
-            let existing: Vec<String> = conn.exec(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
-                (&self.outbox_schema, OUTBOX_TABLE),
-            ).await.map_err(|error| database("inspect capture migration columns", error))?;
-            let missing: Vec<_> = BIDIRECTIONAL_OUTBOX_COLUMNS
-                .iter()
-                .filter(|(name, _)| !existing.iter().any(|column| column == name))
-                .map(|(name, ty)| format!("ADD COLUMN `{name}` {ty}"))
-                .collect();
-            if !missing.is_empty() {
-                conn.query_drop(format!("ALTER TABLE {outbox} {}", missing.join(", ")))
-                    .await
-                    .map_err(|error| database("add bidirectional Outbox columns", error))?;
-            }
-            for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&self.outbox_schema)? {
-                conn.query_drop(ddl)
-                    .await
-                    .map_err(|error| database("prepare bidirectional system tables", error))?;
-            }
-            self.verify_bidirectional_setup(conn, table).await?;
-            // The intervening one-way triggers did not track peer images. Reconcile
-            // them again before treating any key as having a confirmed peer baseline.
-            let versions = self.system_table(CAPTURE_VERSIONS_TABLE)?;
-            conn.exec_drop(
-                format!("DELETE FROM {versions} WHERE `table_name` = ?"),
-                (table.table_name.as_bytes(),),
-            )
-            .await
-            .map_err(|error| {
-                database("clear stale baselines before bidirectional capture", error)
-            })?;
+            self.migrate_bidirectional_ddl(conn, table).await?;
         }
         let switch = async {
-            self.uninstall(conn, &table.schema_name, &table.table_name, scope)
-                .await?;
+            if !old_slots_to_drop.is_empty() {
+                self.drop_verified_triggers(conn, scope, old_slots_to_drop)
+                    .await?;
+            }
             desired
                 .install(conn, table, scope)
                 .await
@@ -644,6 +707,439 @@ impl TriggerManager {
                 Err(error)
             }
         }
+    }
+
+    /// Reentrant 5-stage upgrade from an existing one-way MySQL capture setup (old `sync_outbox`
+    /// lacking bidirectional columns and existing one-way triggers) to bidirectional capture:
+    /// 1. Quiesce writes / validate maintenance preconditions
+    /// 2. Verify ownership of existing one-way triggers
+    /// 3. Drain or isolate the legacy generation
+    /// 4. Migrate DDL (`sync_outbox` columns + `sync_capture_versions`) and pre-registered triggers
+    /// 5. Verify final capture state and convergence.
+    ///
+    /// Interruptions at any intermediate stage converge cleanly when re-run with the same plan.
+    pub async fn upgrade_one_way_to_bidirectional(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        plan: &CaptureUpgradePlan,
+    ) -> TriggerResult<Vec<String>> {
+        self.upgrade_one_way_to_bidirectional_with_fault(conn, table, plan, None)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn upgrade_one_way_to_bidirectional_with_fault(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        plan: &CaptureUpgradePlan,
+        fault: Option<TriggerLifecycleFault>,
+    ) -> TriggerResult<Vec<String>> {
+        if self.capture.is_none() {
+            return Err(SyncError::ConfigurationError(
+                "bidirectional upgrade requires a bidirectional capture configuration".into(),
+            )
+            .into());
+        }
+        plan.validate()?;
+
+        // Stage 1: Quiesce writes & validate table/system-table/writer prerequisites.
+        require_innodb(conn, &table.schema_name, &table.table_name).await?;
+        for system_table in [OUTBOX_TABLE, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE] {
+            require_innodb(conn, &self.outbox_schema, system_table).await?;
+        }
+        configure_install_session(conn).await?;
+        let definer = require_install_privileges(conn, table).await?;
+        require_live_primary_key(conn, table).await?;
+        self.verify_bidirectional_writer_and_layout(conn, table)
+            .await?;
+
+        self.ensure_upgrade_state_table(conn).await?;
+        let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        let existing_state: Option<(u64, u64, String)> = conn
+            .exec_first(
+                format!(
+                    "SELECT `from_generation`, `to_generation`, `phase` FROM {upgrade_state} \
+                     WHERE `pipeline_id` = ? AND `table_schema` = ? AND `table_name` = ?"
+                ),
+                (
+                    &plan.new_scope.pipeline_id,
+                    &table.schema_name,
+                    &table.table_name,
+                ),
+            )
+            .await
+            .map_err(|e| database("read capture upgrade state", e))?;
+        let mut phase = match existing_state {
+            Some((from_gen, to_gen, ref saved_phase)) => {
+                if saved_phase != "COMPLETED"
+                    && (from_gen != plan.old_scope.source_generation
+                        || to_gen != plan.new_scope.source_generation)
+                {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "interrupted upgrade exists for generations {from_gen}->{to_gen}, cannot start {0}->{1}",
+                        plan.old_scope.source_generation, plan.new_scope.source_generation
+                    ))
+                    .into());
+                }
+                if saved_phase == "COMPLETED"
+                    && from_gen == plan.old_scope.source_generation
+                    && to_gen == plan.new_scope.source_generation
+                {
+                    self.verify(conn, table, &plan.new_scope).await?;
+                    let names = self
+                        .generate(table, &plan.new_scope)?
+                        .into_iter()
+                        .map(|t| t.name)
+                        .collect();
+                    return Ok(names);
+                }
+                if saved_phase == "COMPLETED" {
+                    "INITIAL".to_owned()
+                } else {
+                    saved_phase.clone()
+                }
+            }
+            None => "INITIAL".to_owned(),
+        };
+
+        let expected_gen = if phase_at_least(&phase, "GENERATION_SWITCHED") {
+            &plan.new_scope
+        } else {
+            &plan.old_scope
+        };
+        self.ensure_generation(conn, expected_gen, false).await?;
+
+        // Stage 2: Verify ownership of every live trigger slot before any DDL or DROP.
+        let legacy = Self::new(&self.outbox_schema)?;
+        let old_generated = legacy.generate(table, &plan.old_scope)?;
+        let new_generated = self.generate(table, &plan.new_scope)?;
+        let live = self
+            .inspect(conn, &table.schema_name, &table.table_name)
+            .await?;
+        let database_collation = database_collation(conn, &table.schema_name).await?;
+
+        let mut old_to_drop = Vec::new();
+        for (old_trig, new_trig) in old_generated.iter().zip(&new_generated) {
+            if let Some(trigger) = occupant(&live, new_trig) {
+                let registration = self.registration(conn, trigger).await?;
+                if matches_owned_registration(&plan.old_scope, trigger, registration.as_deref())
+                    && matches_definition(trigger, old_trig)
+                {
+                    old_to_drop.push((trigger.clone(), registration.expect("checked")));
+                } else if matches_owned_registration(
+                    &plan.new_scope,
+                    trigger,
+                    registration.as_deref(),
+                ) && matches_definition(trigger, new_trig)
+                {
+                    check_creation_settings(trigger, Some(&definer), &database_collation)?;
+                } else {
+                    return Err(conflict(new_trig, trigger));
+                }
+            } else if !phase_at_least(&phase, "DROPPING_OLD_TRIGGERS") {
+                // Before the drop phase starts, missing slots are only allowed if no triggers
+                // were installed at all or a prior install was partially left; still reject any
+                // foreign trigger on the slot (already checked above).
+            }
+        }
+
+        if !phase_at_least(&phase, "OWNERSHIP_VERIFIED") {
+            self.set_upgrade_phase(conn, table, plan, "OWNERSHIP_VERIFIED")
+                .await?;
+            phase = "OWNERSHIP_VERIFIED".into();
+        }
+        if fault == Some(TriggerLifecycleFault::AfterOwnershipVerified) {
+            return Err(injected_upgrade_fault("after ownership verification"));
+        }
+
+        // Stage 3: Drain or isolate legacy generation before migrating DDL / installing new triggers.
+        let outbox = self.system_table(OUTBOX_TABLE)?;
+        if !phase_at_least(&phase, "GENERATION_SWITCHED") {
+            if plan.outbox_policy == LegacyOutboxPolicy::RequireDrained {
+                let pending: Option<u8> = conn
+                    .query_first(format!(
+                        "SELECT 1 FROM {outbox} WHERE `status` <> 1 LIMIT 1"
+                    ))
+                    .await
+                    .map_err(|e| database("verify legacy Outbox drained", e))?;
+                if pending.is_some() {
+                    return Err(SyncError::ConflictPending(
+                        "drain the legacy Outbox before upgrading capture protocol".into(),
+                    )
+                    .into());
+                }
+            }
+
+            if !phase_at_least(&phase, "DROPPING_OLD_TRIGGERS") {
+                self.set_upgrade_phase(conn, table, plan, "DROPPING_OLD_TRIGGERS")
+                    .await?;
+            }
+            for (trigger, registration) in old_to_drop {
+                let event = trigger.events.first().copied();
+                self.drop_verified_triggers(conn, &plan.old_scope, vec![(trigger, registration)])
+                    .await?;
+                if let Some(op) = event
+                    && fault == Some(TriggerLifecycleFault::AfterOldTriggerDropped(op))
+                {
+                    return Err(injected_upgrade_fault("after dropping old trigger"));
+                }
+            }
+
+            if plan.outbox_policy == LegacyOutboxPolicy::IsolateLegacyGeneration {
+                self.isolate_legacy_generation_tx(conn, table, plan).await?;
+                phase = "GENERATION_SWITCHED".into();
+                if fault == Some(TriggerLifecycleFault::AfterLegacyIsolated) {
+                    return Err(injected_upgrade_fault("after isolating legacy generation"));
+                }
+            } else {
+                self.set_upgrade_phase(conn, table, plan, "GENERATION_SWITCHED")
+                    .await?;
+                phase = "GENERATION_SWITCHED".into();
+            }
+        }
+
+        // Stage 4: Migrate DDL (idempotently) and install bidirectional triggers with pre-registration.
+        if !phase_at_least(&phase, "DDL_MIGRATED") {
+            self.migrate_bidirectional_ddl(conn, table).await?;
+            self.set_upgrade_phase(conn, table, plan, "DDL_MIGRATED")
+                .await?;
+        }
+        if fault == Some(TriggerLifecycleFault::AfterDdlMigrated) {
+            return Err(injected_upgrade_fault("after migrating DDL"));
+        }
+
+        let mut installed = Vec::new();
+        self.install_inner_with_fault(conn, table, &plan.new_scope, &mut installed, fault)
+            .await?;
+        self.set_upgrade_phase(conn, table, plan, "TRIGGERS_INSTALLED")
+            .await?;
+
+        // Stage 5: Final verification and completion marker.
+        if fault == Some(TriggerLifecycleFault::BeforeVerify) {
+            return Err(injected_upgrade_fault("before final upgrade verification"));
+        }
+        self.verify(conn, table, &plan.new_scope).await?;
+        self.set_upgrade_phase(conn, table, plan, "COMPLETED")
+            .await?;
+        Ok(installed)
+    }
+
+    async fn migrate_bidirectional_ddl(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+    ) -> TriggerResult<()> {
+        let outbox = self.system_table(OUTBOX_TABLE)?;
+        let existing: Vec<String> = conn
+            .exec(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+                (&self.outbox_schema, OUTBOX_TABLE),
+            )
+            .await
+            .map_err(|error| database("inspect capture migration columns", error))?;
+        let missing: Vec<_> = BIDIRECTIONAL_OUTBOX_COLUMNS
+            .iter()
+            .filter(|(name, _)| !existing.iter().any(|column| column == name))
+            .map(|(name, ty)| format!("ADD COLUMN `{name}` {ty}"))
+            .collect();
+        if !missing.is_empty() {
+            conn.query_drop(format!("ALTER TABLE {outbox} {}", missing.join(", ")))
+                .await
+                .map_err(|error| database("add bidirectional Outbox columns", error))?;
+        }
+        for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&self.outbox_schema)? {
+            conn.query_drop(ddl)
+                .await
+                .map_err(|error| database("prepare bidirectional system tables", error))?;
+        }
+        self.verify_bidirectional_writer_and_layout(conn, table)
+            .await?;
+        // The intervening one-way triggers did not track peer images. Reconcile
+        // them again before treating any key as having a confirmed peer baseline.
+        let versions = self.system_table(CAPTURE_VERSIONS_TABLE)?;
+        conn.exec_drop(
+            format!("DELETE FROM {versions} WHERE `table_name` = ?"),
+            (table.table_name.as_bytes(),),
+        )
+        .await
+        .map_err(|error| database("clear stale baselines before bidirectional capture", error))?;
+        Ok(())
+    }
+
+    async fn ensure_upgrade_state_table(&self, conn: &mut Conn) -> TriggerResult<()> {
+        let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        conn.query_drop(format!(
+            "CREATE TABLE IF NOT EXISTS {upgrade_state} (
+                `pipeline_id` VARCHAR(128) NOT NULL,
+                `table_schema` VARCHAR(64) NOT NULL,
+                `table_name` VARCHAR(64) NOT NULL,
+                `from_generation` BIGINT UNSIGNED NOT NULL,
+                `to_generation` BIGINT UNSIGNED NOT NULL,
+                `phase` VARCHAR(32) NOT NULL,
+                `updated_at` DATETIME NOT NULL,
+                PRIMARY KEY (`pipeline_id`, `table_schema`, `table_name`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ))
+        .await
+        .map_err(|e| database("create capture upgrade state table", e))
+    }
+
+    async fn set_upgrade_phase(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        plan: &CaptureUpgradePlan,
+        phase: &str,
+    ) -> TriggerResult<()> {
+        let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        conn.exec_drop(
+            format!(
+                "INSERT INTO {upgrade_state} \
+                 (`pipeline_id`, `table_schema`, `table_name`, `from_generation`, `to_generation`, `phase`, `updated_at`) \
+                 VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP()) \
+                 ON DUPLICATE KEY UPDATE `from_generation` = VALUES(`from_generation`), \
+                 `to_generation` = VALUES(`to_generation`), `phase` = VALUES(`phase`), `updated_at` = VALUES(`updated_at`)"
+            ),
+            (
+                &plan.new_scope.pipeline_id,
+                &table.schema_name,
+                &table.table_name,
+                plan.old_scope.source_generation,
+                plan.new_scope.source_generation,
+                phase,
+            ),
+        )
+        .await
+        .map_err(|e| database("persist capture upgrade phase", e))
+    }
+
+    async fn isolate_legacy_generation_tx(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        plan: &CaptureUpgradePlan,
+    ) -> TriggerResult<()> {
+        let legacy_table_name = format!(
+            "sync_outbox_legacy_gen_{}",
+            plan.old_scope.source_generation
+        );
+        let archive = self.system_table(&legacy_table_name)?;
+        let outbox = self.system_table(OUTBOX_TABLE)?;
+        let meta = self.system_table(OUTBOX_META_TABLE)?;
+
+        conn.query_drop(format!(
+            "CREATE TABLE IF NOT EXISTS {archive} (
+                `id` BIGINT UNSIGNED NOT NULL,
+                `table_name` VARCHAR(128) NOT NULL,
+                `op_type` CHAR(1) CHARACTER SET ascii NOT NULL,
+                `old_pk_payload` MEDIUMBLOB NULL,
+                `new_pk_payload` MEDIUMBLOB NULL,
+                `status` TINYINT UNSIGNED NOT NULL,
+                `attempts` INT UNSIGNED NOT NULL,
+                `created_at` DATETIME NOT NULL,
+                `next_attempt_at` DATETIME NOT NULL,
+                `acked_at` DATETIME NULL,
+                `last_error` TEXT NULL,
+                `isolated_at` DATETIME NOT NULL,
+                PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ))
+        .await
+        .map_err(|e| database("create legacy generation archive table", e))?;
+
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(|e| database("start legacy generation isolation transaction", e))?;
+        let tx_res: TriggerResult<()> = async {
+            conn.query_drop(format!(
+                "INSERT IGNORE INTO {archive} \
+                 (`id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `status`, \
+                  `attempts`, `created_at`, `next_attempt_at`, `acked_at`, `last_error`, `isolated_at`) \
+                 SELECT `id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `status`, \
+                        `attempts`, `created_at`, `next_attempt_at`, `acked_at`, `last_error`, UTC_TIMESTAMP() \
+                 FROM {outbox} WHERE `status` <> 1"
+            ))
+            .await
+            .map_err(|e| database("archive legacy un-acked outbox events", e))?;
+            conn.query_drop(format!("DELETE FROM {outbox} WHERE `status` <> 1"))
+                .await
+                .map_err(|e| database("remove isolated legacy un-acked outbox events", e))?;
+            conn.exec_drop(
+                format!(
+                    "UPDATE {meta} SET `source_generation` = ?, \
+                     `high_water_mark` = COALESCE((SELECT MAX(`id`) FROM {outbox}), 0) \
+                     WHERE `id` = 1 AND `source_generation` = ?"
+                ),
+                (
+                    plan.new_scope.source_generation,
+                    plan.old_scope.source_generation,
+                ),
+            )
+            .await
+            .map_err(|e| database("advance Outbox source_generation during upgrade", e))?;
+            if conn.affected_rows() == 0 {
+                return Err(SyncError::SchemaMismatch(
+                    "sync_outbox_meta source_generation changed concurrently during upgrade"
+                        .into(),
+                )
+                .into());
+            }
+            self.set_upgrade_phase(conn, table, plan, "GENERATION_SWITCHED")
+                .await?;
+            Ok(())
+        }
+        .await;
+
+        match tx_res {
+            Ok(()) => conn
+                .query_drop("COMMIT")
+                .await
+                .map_err(|e| database("commit legacy generation isolation", e)),
+            Err(err) => {
+                let _ = conn.query_drop("ROLLBACK").await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn drop_verified_triggers(
+        &self,
+        conn: &mut Conn,
+        scope: &EventScope,
+        owned: Vec<(TriggerInfo, Vec<u8>)>,
+    ) -> TriggerResult<Vec<String>> {
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        conn.query_drop("SET SESSION lock_wait_timeout = 5")
+            .await
+            .map_err(|e| database("bound Trigger DDL lock wait", e))?;
+        let mut removed = Vec::new();
+        for (trigger, registration) in owned {
+            let latest = self
+                .inspect_named(conn, &trigger.schema_name, &trigger.name)
+                .await?;
+            let current_registration = self.registration(conn, &trigger).await?;
+            if current_registration.as_deref() != Some(registration.as_slice())
+                || !latest.as_ref().is_some_and(|info| {
+                    matches_owned_registration(scope, info, Some(&registration))
+                })
+            {
+                return Err(ownership_error(&trigger));
+            }
+            let name = MySql55Dialect.qualified_name(&trigger.schema_name, &trigger.name)?;
+            conn.query_drop(format!("DROP TRIGGER {name}"))
+                .await
+                .map_err(|e| database("drop verified capture trigger", e))?;
+            conn.exec_drop(
+                format!("DELETE FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ? AND `fingerprint` = ?"),
+                (trigger.schema_name.as_bytes(), trigger.name.as_bytes(), registration),
+            )
+            .await
+            .map_err(|e| database("remove dropped trigger from registry", e))?;
+            removed.push(trigger.name);
+        }
+        Ok(removed)
     }
 
     async fn restore_capture_mode(
@@ -699,25 +1195,41 @@ impl TriggerManager {
         table: &TableSchema,
         scope: &EventScope,
     ) -> Result<Vec<String>, TriggerInstallError> {
+        self.install_with_fault(conn, table, scope, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn install_with_fault(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+        fault: Option<TriggerLifecycleFault>,
+    ) -> Result<Vec<String>, TriggerInstallError> {
         let mut installed = Vec::new();
-        match self.install_inner(conn, table, scope, &mut installed).await {
+        match self
+            .install_inner_with_fault(conn, table, scope, &mut installed, fault)
+            .await
+        {
             Ok(()) => Ok(installed),
             Err(cause) => Err(TriggerInstallError { installed, cause }),
         }
     }
 
-    async fn install_inner(
+    async fn install_inner_with_fault(
         &self,
         conn: &mut Conn,
         table: &TableSchema,
         scope: &EventScope,
         installed: &mut Vec<String>,
+        fault: Option<TriggerLifecycleFault>,
     ) -> TriggerResult<()> {
         let generated = self.generate(table, scope)?;
         require_innodb(conn, &table.schema_name, &table.table_name).await?;
         let live = self
             .inspect(conn, &table.schema_name, &table.table_name)
             .await?;
+        let mut existing_slots = Vec::new();
         let mut missing = Vec::new();
 
         // Examine every slot before executing any CREATE, including names on this table
@@ -725,7 +1237,8 @@ impl TriggerManager {
         for expected in &generated {
             if let Some(trigger) = occupant(&live, expected) {
                 let registered = self.registration(conn, trigger).await?;
-                check_owned_slot(scope, expected, trigger, registered.as_deref())?;
+                check_owned_slot_with_pending(scope, expected, trigger, registered.as_deref())?;
+                existing_slots.push((trigger, registered));
             } else {
                 missing.push(expected);
             }
@@ -739,11 +1252,13 @@ impl TriggerManager {
         require_live_primary_key(conn, table).await?;
         self.verify_bidirectional_setup(conn, table).await?;
         let database_collation = database_collation(conn, &table.schema_name).await?;
-        for expected in &generated {
-            if let Some(trigger) = occupant(&live, expected) {
-                check_creation_settings(trigger, Some(&definer), &database_collation)?;
-                installed.push(trigger.name.clone());
+        for (trigger, registered) in existing_slots {
+            check_creation_settings(trigger, Some(&definer), &database_collation)?;
+            if !matches_active_registration(scope, trigger, registered.as_deref()) {
+                // Promote a pre-registered pending trigger left behind by an interrupted CREATE.
+                self.register(conn, scope, trigger.clone()).await?;
             }
+            installed.push(trigger.name.clone());
         }
 
         self.probe_outbox(conn).await?;
@@ -753,6 +1268,33 @@ impl TriggerManager {
         self.ensure_generation(conn, scope, true).await?;
 
         for expected in missing {
+            if let Some(foreign) = self
+                .inspect_named(conn, &table.schema_name, &expected.name)
+                .await?
+            {
+                return Err(conflict(expected, &foreign));
+            }
+            let expected_info = TriggerInfo {
+                schema_name: table.schema_name.clone(),
+                name: expected.name.clone(),
+                table_schema: table.schema_name.clone(),
+                table_name: table.table_name.clone(),
+                timing: TriggerTiming::After,
+                events: vec![expected.event],
+                definition: expected.action_statement.clone(),
+                definer: Some(definer.clone()),
+                sql_mode: Some(SQL_MODE.into()),
+                character_set_client: Some(CLIENT_CHARSET.into()),
+                collation_connection: Some(CONNECTION_COLLATION.into()),
+                database_collation: Some(database_collation.clone()),
+            };
+            // Persist pending intent in sync_trigger_registry BEFORE CREATE TRIGGER so a
+            // crash after CREATE's implicit commit leaves a verifiable ownership trail.
+            self.register_pending(conn, scope, &expected_info).await?;
+            if fault == Some(TriggerLifecycleFault::BeforeTriggerCreate(expected.event)) {
+                return Err(injected_upgrade_fault("before CREATE TRIGGER"));
+            }
+
             if let Err(error) = conn.query_drop(&expected.create_sql).await {
                 if matches!(&error, mysql_async::Error::Server(server) if matches!(server.code, 1235 | 1359))
                 {
@@ -771,9 +1313,16 @@ impl TriggerManager {
                 }
                 return Err(database("create capture trigger", error));
             }
-            // CREATE implicitly commits. Record the name before verification or registry writes
-            // so the failure report also covers a trigger created but not registered.
             installed.push(expected.name.clone());
+            if fault
+                == Some(TriggerLifecycleFault::AfterTriggerCreateBeforeRegister(
+                    expected.event,
+                ))
+            {
+                return Err(injected_upgrade_fault(
+                    "after CREATE TRIGGER before finalized registration",
+                ));
+            }
             let info = self
                 .inspect_named(conn, &table.schema_name, &expected.name)
                 .await?
@@ -834,40 +1383,13 @@ impl TriggerManager {
         let mut owned = Vec::new();
         for trigger in self.inspect(conn, schema, table).await? {
             if let Some(registration) = self.registration(conn, &trigger).await? {
-                if !matches_registration(scope, &trigger, Some(&registration)) {
+                if !matches_owned_registration(scope, &trigger, Some(&registration)) {
                     return Err(ownership_error(&trigger));
                 }
                 owned.push((trigger, registration));
             }
         }
-        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
-        conn.query_drop("SET SESSION lock_wait_timeout = 5")
-            .await
-            .map_err(|e| database("bound Trigger DDL lock wait", e))?;
-        let mut removed = Vec::new();
-        for (trigger, registration) in owned {
-            let latest = self
-                .inspect_named(conn, &trigger.schema_name, &trigger.name)
-                .await?;
-            let current_registration = self.registration(conn, &trigger).await?;
-            if current_registration.as_deref() != Some(registration.as_slice())
-                || !latest
-                    .as_ref()
-                    .is_some_and(|info| matches_registration(scope, info, Some(&registration)))
-            {
-                return Err(ownership_error(&trigger));
-            }
-            let name = MySql55Dialect.qualified_name(&trigger.schema_name, &trigger.name)?;
-            conn.query_drop(format!("DROP TRIGGER {name}"))
-                .await
-                .map_err(|e| database("drop verified capture trigger", e))?;
-            conn.exec_drop(
-                format!("DELETE FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ? AND `fingerprint` = ?"),
-                (trigger.schema_name.as_bytes(), trigger.name.as_bytes(), registration),
-            ).await.map_err(|e| database("remove dropped trigger from registry", e))?;
-            removed.push(trigger.name);
-        }
-        Ok(removed)
+        self.drop_verified_triggers(conn, scope, owned).await
     }
 
     async fn inspect_named(
@@ -898,6 +1420,39 @@ impl TriggerManager {
             format!("SELECT `fingerprint` FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ?"),
             (info.schema_name.as_bytes(), info.name.as_bytes()),
         ).await.map_err(|e| database("read trigger registry", e))
+    }
+
+    async fn register_pending(
+        &self,
+        conn: &mut Conn,
+        scope: &EventScope,
+        trigger: &TriggerInfo,
+    ) -> TriggerResult<()> {
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        let fingerprint = TriggerFingerprint {
+            scope: scope.clone(),
+            trigger: trigger.clone(),
+        };
+        let bytes = pending_fingerprint_bytes(&fingerprint)
+            .ok_or_else(|| ownership_error(&fingerprint.trigger))?;
+        if let Some(existing) = self.registration(conn, trigger).await?
+            && !registration_belongs_to_pipeline(scope, &existing)
+        {
+            return Err(ownership_error(trigger));
+        }
+        conn.exec_drop(
+            format!(
+                "INSERT INTO {registry} (`trigger_schema`, `trigger_name`, `fingerprint`) \
+                 VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE `fingerprint` = VALUES(`fingerprint`)"
+            ),
+            (
+                trigger.schema_name.as_bytes(),
+                trigger.name.as_bytes(),
+                bytes,
+            ),
+        )
+        .await
+        .map_err(|e| database("pre-register pending capture trigger", e))
     }
 
     async fn register(
@@ -954,7 +1509,7 @@ impl TriggerManager {
         conn: &mut Conn,
         table: &TableSchema,
     ) -> TriggerResult<()> {
-        let Some(capture) = &self.capture else {
+        let Some(_) = &self.capture else {
             return Ok(());
         };
         require_innodb(conn, &self.outbox_schema, CAPTURE_VERSIONS_TABLE).await?;
@@ -969,6 +1524,18 @@ impl TriggerManager {
             )
             .into());
         }
+        self.verify_bidirectional_writer_and_layout(conn, table)
+            .await
+    }
+
+    async fn verify_bidirectional_writer_and_layout(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+    ) -> TriggerResult<()> {
+        let Some(capture) = &self.capture else {
+            return Ok(());
+        };
         // USER() is the presented username. Exclude anonymous authentication and proxy
         // mappings for the writer. Inside a MySQL 5.5 DEFINER trigger @@proxy_user reflects
         // the switched security context and cannot establish the caller's identity.
@@ -1300,6 +1867,20 @@ fn check_owned_slot(
     Ok(())
 }
 
+fn check_owned_slot_with_pending(
+    scope: &EventScope,
+    expected: &GeneratedTrigger,
+    trigger: &TriggerInfo,
+    registered: Option<&[u8]>,
+) -> TriggerResult<()> {
+    if !matches_owned_registration(scope, trigger, registered)
+        || !matches_definition(trigger, expected)
+    {
+        return Err(conflict(expected, trigger));
+    }
+    Ok(())
+}
+
 fn check_creation_settings(
     trigger: &TriggerInfo,
     definer: Option<&str>,
@@ -1338,6 +1919,14 @@ fn matches_registration(
     trigger: &TriggerInfo,
     registered: Option<&[u8]>,
 ) -> bool {
+    matches_active_registration(scope, trigger, registered)
+}
+
+fn matches_active_registration(
+    scope: &EventScope,
+    trigger: &TriggerInfo,
+    registered: Option<&[u8]>,
+) -> bool {
     let fingerprint = TriggerFingerprint {
         scope: scope.clone(),
         trigger: trigger.clone(),
@@ -1345,7 +1934,79 @@ fn matches_registration(
     registered.is_some() && fingerprint_bytes(&fingerprint).as_deref() == registered
 }
 
+fn matches_owned_registration(
+    scope: &EventScope,
+    trigger: &TriggerInfo,
+    registered: Option<&[u8]>,
+) -> bool {
+    let fingerprint = TriggerFingerprint {
+        scope: scope.clone(),
+        trigger: trigger.clone(),
+    };
+    registered.is_some()
+        && (fingerprint_bytes(&fingerprint).as_deref() == registered
+            || pending_fingerprint_bytes(&fingerprint).as_deref() == registered)
+}
+
+fn registration_belongs_to_pipeline(scope: &EventScope, registered: &[u8]) -> bool {
+    let Some((&tag, rest)) = registered.split_first() else {
+        return false;
+    };
+    if tag != TRIGGER_FINGERPRINT_ACTIVE_TAG && tag != TRIGGER_FINGERPRINT_PENDING_TAG {
+        return false;
+    }
+    let Some(after_gen) = rest.get(8..) else {
+        return false;
+    };
+    let Some((pipeline, after_pipeline)) = read_part(after_gen) else {
+        return false;
+    };
+    let Some((node, _)) = read_part(after_pipeline) else {
+        return false;
+    };
+    pipeline == scope.pipeline_id.as_bytes() && node == scope.source_node_id.as_bytes()
+}
+
+fn read_part(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len_bytes, rest) = bytes.split_first_chunk::<8>()?;
+    let len = usize::try_from(u64::from_be_bytes(*len_bytes)).ok()?;
+    rest.split_at_checked(len)
+}
+
+fn phase_rank(phase: &str) -> u8 {
+    match phase {
+        "INITIAL" => 0,
+        "OWNERSHIP_VERIFIED" => 1,
+        "DROPPING_OLD_TRIGGERS" => 2,
+        "GENERATION_SWITCHED" => 3,
+        "DDL_MIGRATED" => 4,
+        "TRIGGERS_INSTALLED" => 5,
+        "COMPLETED" => 6,
+        _ => 0,
+    }
+}
+
+fn phase_at_least(current: &str, target: &str) -> bool {
+    phase_rank(current) >= phase_rank(target)
+}
+
+fn injected_upgrade_fault(stage: &'static str) -> TriggerError {
+    SyncError::TransactionError {
+        kind: TransactionKind::Other,
+        message: format!("injected capture lifecycle fault {stage}"),
+    }
+    .into()
+}
+
+fn pending_fingerprint_bytes(fingerprint: &TriggerFingerprint) -> Option<Vec<u8>> {
+    fingerprint_bytes_with_tag(fingerprint, TRIGGER_FINGERPRINT_PENDING_TAG)
+}
+
 fn fingerprint_bytes(fingerprint: &TriggerFingerprint) -> Option<Vec<u8>> {
+    fingerprint_bytes_with_tag(fingerprint, TRIGGER_FINGERPRINT_ACTIVE_TAG)
+}
+
+fn fingerprint_bytes_with_tag(fingerprint: &TriggerFingerprint, tag: u8) -> Option<Vec<u8>> {
     let trigger = &fingerprint.trigger;
     let scope = &fingerprint.scope;
     let [event] = trigger.events.as_slice() else {
@@ -1380,7 +2041,7 @@ fn fingerprint_bytes(fingerprint: &TriggerFingerprint) -> Option<Vec<u8>> {
 
     // Versioned, length-delimited canonical metadata. Store the full value so comparisons
     // involve neither hash collisions nor assumptions about the registry table's collation.
-    let mut bytes = vec![1];
+    let mut bytes = vec![tag];
     bytes.extend_from_slice(&scope.source_generation.to_be_bytes());
     for part in [
         &scope.pipeline_id,
@@ -1684,6 +2345,62 @@ mod tests {
         assert_eq!(error.installed, ["bifrost_orders_insert"]);
         assert!(error.to_string().contains("UPDATE slot unavailable"));
         assert!(error.to_string().contains("bifrost_orders_insert"));
+    }
+
+    #[test]
+    fn pending_fingerprint_tag_distinguishes_staged_from_active_registration() {
+        let scope = scope();
+        let manager = TriggerManager::new("app").expect("manager");
+        let table = table("app", "orders", vec![column("id", "bigint", None, false)]);
+        let [generated, ..] = manager.generate(&table, &scope).expect("triggers");
+        let actual = info(&generated);
+        let fp = TriggerFingerprint {
+            scope: scope.clone(),
+            trigger: actual.clone(),
+        };
+        let pending = pending_fingerprint_bytes(&fp).expect("pending tag");
+        let active = fingerprint_bytes(&fp).expect("active tag");
+        assert_ne!(pending, active);
+        assert_eq!(pending[0], TRIGGER_FINGERPRINT_PENDING_TAG);
+        assert_eq!(active[0], TRIGGER_FINGERPRINT_ACTIVE_TAG);
+        assert!(!matches_registration(&scope, &actual, Some(&pending)));
+        assert!(matches_owned_registration(&scope, &actual, Some(&pending)));
+        assert!(matches_registration(&scope, &actual, Some(&active)));
+        assert!(matches_owned_registration(&scope, &actual, Some(&active)));
+    }
+
+    #[test]
+    fn capture_upgrade_plan_validates_generation_by_policy() {
+        let old_scope = scope();
+        let mut same_gen_new = old_scope.clone();
+        assert!(
+            CaptureUpgradePlan {
+                old_scope: old_scope.clone(),
+                new_scope: same_gen_new.clone(),
+                outbox_policy: LegacyOutboxPolicy::RequireDrained,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            CaptureUpgradePlan {
+                old_scope: old_scope.clone(),
+                new_scope: same_gen_new.clone(),
+                outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
+            }
+            .validate()
+            .is_err()
+        );
+        same_gen_new.source_generation += 1;
+        assert!(
+            CaptureUpgradePlan {
+                old_scope,
+                new_scope: same_gen_new,
+                outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     #[tokio::test]

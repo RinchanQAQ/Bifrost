@@ -73,6 +73,9 @@ pub struct MySql55ReaderConfig {
     /// Explicit MySQL session timezone offset used to interpret `TIMESTAMP` columns and
     /// `sync_outbox.created_at` (`SPEC.md` Section 10). Defaults to UTC (`+00:00`).
     pub session_offset: FixedOffset,
+    /// Optional paired writer session `max_allowed_packet` ceiling so asymmetric read/write
+    /// sessions enforce `min(read, write)` during polling and external reads.
+    pub write_max_allowed_packet: Option<u64>,
 }
 
 impl MySql55ReaderConfig {
@@ -87,6 +90,7 @@ impl MySql55ReaderConfig {
             row_layouts: HashMap::new(),
             bool_columns: HashMap::new(),
             session_offset: FixedOffset::east_opt(0).expect("UTC offset +00:00 is always valid"),
+            write_max_allowed_packet: None,
         }
     }
 
@@ -162,6 +166,12 @@ impl MySql55ReaderConfig {
         self.outbox_meta_table = outbox_meta_table.into();
         self
     }
+
+    /// Constrains packet budget checks to `min(read_session, global, write_session)`.
+    pub fn with_write_max_allowed_packet(mut self, max_allowed_packet: u64) -> Self {
+        self.write_max_allowed_packet = Some(max_allowed_packet);
+        self
+    }
 }
 
 /// Singleton metadata record stored in `sync_outbox_meta` (`WHERE id = 1`).
@@ -201,6 +211,7 @@ pub struct MySql55Reader {
     row_layouts: HashMap<String, MySql55RowLayout>,
     bool_columns: HashMap<String, HashSet<String>>,
     session_offset: FixedOffset,
+    write_max_allowed_packet: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +287,7 @@ impl MySql55Reader {
             row_layouts: config.row_layouts,
             bool_columns: config.bool_columns,
             session_offset: config.session_offset,
+            write_max_allowed_packet: config.write_max_allowed_packet,
         })
     }
 
@@ -405,11 +417,7 @@ impl MySql55Reader {
             .await
             .map_err(map_mysql_error)?;
         self.require_generation(&mut tx).await?;
-        let packet_limit: u64 = tx
-            .query_first("SELECT @@SESSION.max_allowed_packet")
-            .await
-            .map_err(map_mysql_error)?
-            .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL packet limit".into()))?;
+        let packet_limit = self.effective_packet_limit(&mut tx).await?;
         // Check every image before sending any LONGBLOB in the prepared result row.
         let image_budget = packet_limit
             .checked_sub(POLL_PACKET_OVERHEAD)
@@ -525,15 +533,33 @@ impl MySql55Reader {
                             version: base,
                         },
                     )]);
-                    let peer_image =
-                        decode_peer_baseline(peer, peer_row, layout)?.map(|(version, image)| {
+                    let peer_image = match decode_peer_baseline(peer, peer_row, layout)? {
+                        Some((version, image)) => {
                             baseline.insert(peer_node_id.to_owned(), version);
                             image
-                        });
+                        }
+                        None => {
+                            // The local key exists but the peer has never touched it. Record an
+                            // explicit absent baseline (generation 0, version 0) and a tombstone
+                            // image so core apply can verify both sides deterministically.
+                            baseline.insert(
+                                peer_node_id.to_owned(),
+                                RowVersion {
+                                    generation: 0,
+                                    version: 0,
+                                },
+                            );
+                            PeerImageEvidence {
+                                mapping_fingerprint: layout.fingerprint,
+                                image_digest: PeerImageEvidence::tombstone_digest(),
+                                row: None,
+                            }
+                        }
+                    };
                     Ok(Some(KeyVersionEvidence {
                         key: key.clone(),
                         baseline,
-                        peer_image,
+                        peer_image: Some(peer_image),
                         new_version: event.event_id,
                     }))
                 }
@@ -567,9 +593,9 @@ impl MySql55Reader {
         }
         let changed_columns = match (&event.old_row_payload, &event.new_row_payload) {
             (Some(old), Some(new)) => old
-                .columns
+                .columns()
                 .iter()
-                .zip(&new.columns)
+                .zip(new.columns())
                 .enumerate()
                 .filter(|(_, (old, new))| !same_row_value(&old.value, &new.value))
                 .map(|(ordinal, _)| ordinal as u16)
@@ -613,15 +639,28 @@ impl MySql55Reader {
             .map_err(map_mysql_error)?;
         self.require_generation(&mut tx).await?;
 
+        // Enforce packet budget before querying any row image from `sync_outbox`.
+        let packet = self.effective_packet_limit(&mut tx).await?;
+        if (request.chunk_bytes.get() as u64)
+            .saturating_add(super::metadata::EXTERNAL_PACKET_OVERHEAD)
+            > packet
+        {
+            return Err(SyncError::PayloadLimitExceeded(
+                "external MySQL chunk exceeds max_allowed_packet".into(),
+            ));
+        }
+
+        let max_row_bytes = (layout.payload.max_inline_row_bytes as u64)
+            .min(packet.saturating_sub(super::metadata::EXTERNAL_PACKET_OVERHEAD));
         let outbox = quote_qualified_table(&self.schema_name, &self.outbox_table)?;
         let wire: Vec<u8> = tx.exec_first(format!(
             "SELECT `new_row_payload` FROM {outbox} WHERE `id` = ? AND BINARY `table_name` = BINARY ? \
              AND BINARY `origin_node_id` = BINARY ? AND `capture_generation` = ? AND `new_pk_payload` = ? \
              AND OCTET_LENGTH(`new_row_payload`) <= ?"
-        ), (request.event.event_id, &request.key.table_name, &request.scope.source_node_id, self.source_generation, &key, layout.payload.max_inline_row_bytes))
+        ), (request.event.event_id, &request.key.table_name, &request.scope.source_node_id, self.source_generation, &key, max_row_bytes))
             .await.map_err(map_mysql_error)?.ok_or_else(external_mismatch)?;
         let image = decode_row_image(Value::Bytes(wire), layout)?.ok_or_else(external_mismatch)?;
-        if image.columns[ordinal].value
+        if image.columns()[ordinal].value
             != (RowColumnValue::ExternalDigest {
                 byte_len: request.byte_len,
                 sha256: request.sha256,
@@ -638,19 +677,6 @@ impl MySql55Reader {
             .await.map_err(map_mysql_error)?.ok_or_else(external_mismatch)?;
         if version != request.expected_version.version {
             return Err(external_mismatch());
-        }
-        let packet: u64 = tx
-            .query_first("SELECT @@SESSION.max_allowed_packet")
-            .await
-            .map_err(map_mysql_error)?
-            .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL packet limit".into()))?;
-        if (request.chunk_bytes.get() as u64)
-            .saturating_add(super::metadata::EXTERNAL_PACKET_OVERHEAD)
-            > packet
-        {
-            return Err(SyncError::PayloadLimitExceeded(
-                "external MySQL chunk exceeds max_allowed_packet".into(),
-            ));
         }
         let reference = quote_mysql_identifier(&column.name)?;
         let bytes = canonical_row_bytes(&reference, *tag);
@@ -702,6 +728,113 @@ impl MySql55Reader {
             ));
         }
         Ok(())
+    }
+
+    async fn effective_packet_limit(&self, conn: &mut impl Queryable) -> SyncResult<u64> {
+        let (session_packet, global_packet): (u64, u64) = conn
+            .query_first("SELECT @@SESSION.max_allowed_packet, @@GLOBAL.max_allowed_packet")
+            .await
+            .map_err(map_mysql_error)?
+            .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL packet limit".into()))?;
+        Ok(session_packet
+            .min(global_packet)
+            .min(self.write_max_allowed_packet.unwrap_or(u64::MAX)))
+    }
+
+    /// Converts a bidirectional [`OutboxEvent`] returned by [`Self::poll_bidirectional`] into
+    /// core [`EventChangeMapping`] entries without falling back to one-way current-row lookups.
+    pub fn bidirectional_changes(
+        &self,
+        event: &OutboxEvent,
+    ) -> SyncResult<Vec<EventChangeMapping>> {
+        if !self.is_bidirectional() {
+            return Err(SyncError::UnsupportedOperation(
+                "bidirectional_changes requires bidirectional row layouts".into(),
+            ));
+        }
+        validate_event_for_resolution(event, self.source_generation)?;
+        let layout = self.row_layouts.get(&event.table_name).ok_or_else(|| {
+            SyncError::SchemaMismatch(format!(
+                "source table `{}` is not registered in MySql55Reader bidirectional layouts",
+                event.table_name
+            ))
+        })?;
+        let bool_cols = self.bool_columns.get(&event.table_name);
+        let affected_pks: Vec<&PkPayload> = event.affected_keys()?.collect();
+        if affected_pks.is_empty() {
+            return Err(SyncError::DataConversionError(format!(
+                "event {} on table `{}` has no affected primary keys",
+                event.event_id, event.table_name
+            )));
+        }
+
+        let mut mappings = Vec::with_capacity(affected_pks.len());
+        for pk in affected_pks {
+            let pk_values = decode_pk_values(&layout.table, pk, bool_cols)?;
+            let is_delete = event.op_type == OpType::Delete
+                || (event.op_type == OpType::Update && event.new_pk.as_ref() != Some(pk));
+            let change = if is_delete {
+                ChangeRow {
+                    table_name: event.table_name.clone(),
+                    op_type: OpType::Delete,
+                    pk_values,
+                    values: IndexMap::new(),
+                }
+            } else {
+                let image = event.new_row_payload.as_ref().ok_or_else(|| {
+                    SyncError::PayloadVerificationFailed(format!(
+                        "bidirectional event {} on `{}` is missing new_row_payload",
+                        event.event_id, event.table_name
+                    ))
+                })?;
+                if image.mapping_fingerprint() != layout.fingerprint
+                    || image.columns().len() != layout.columns.len()
+                {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "bidirectional event {} row payload does not match layout for `{}`",
+                        event.event_id, event.table_name
+                    )));
+                }
+                let mut values = IndexMap::with_capacity(layout.columns.len());
+                for ((col_schema, expected_tag), row_col) in
+                    layout.columns.iter().zip(image.columns())
+                {
+                    if row_col.type_tag != *expected_tag {
+                        return Err(SyncError::SchemaMismatch(format!(
+                            "column `{}` type tag mismatch in bidirectional event {}",
+                            col_schema.name, event.event_id
+                        )));
+                    }
+                    let is_bool = is_column_bool(col_schema, bool_cols);
+                    if let Some(sync_val) = row_column_to_sync_value(row_col, col_schema, is_bool)?
+                    {
+                        values.insert(col_schema.name.clone(), sync_val);
+                    }
+                }
+                let op_type =
+                    if event.op_type == OpType::Insert || event.old_pk.as_ref() != Some(pk) {
+                        OpType::Insert
+                    } else {
+                        OpType::Update
+                    };
+                ChangeRow {
+                    table_name: event.table_name.clone(),
+                    op_type,
+                    pk_values,
+                    values,
+                }
+            };
+            mappings.push(EventChangeMapping {
+                source_key: AffectedKey {
+                    table_name: event.table_name.clone(),
+                    pk: pk.clone(),
+                },
+                change,
+                source_event_ids: vec![event.event_id],
+            });
+        }
+        ensure_non_empty_mappings(event, &mappings)?;
+        Ok(mappings)
     }
 
     /// Resolves every primary key affected by `event` against current committed MySQL state
@@ -1240,29 +1373,7 @@ pub fn build_event_change_mapping(
             }
         }
         None => {
-            if pk.components.len() != table.primary_key.len() {
-                return Err(SyncError::DataConversionError(format!(
-                    "PkPayload for table `{}` has {} components, expected {}",
-                    table.table_name,
-                    pk.components.len(),
-                    table.primary_key.len()
-                )));
-            }
-            let mut pk_values = Vec::with_capacity(table.primary_key.len());
-            for (pk_col_name, component) in table.primary_key.iter().zip(&pk.components) {
-                let col_schema = find_column(table, pk_col_name)?;
-                validate_pk_component_for_column(component, col_schema, &table.table_name)?;
-                let is_bool = is_column_bool(col_schema, bool_columns);
-                let sync_val = pk_component_to_sync_value(component, col_schema, is_bool)?;
-                if matches!(sync_val, SyncValue::Null) {
-                    return Err(SyncError::DataConversionError(format!(
-                        "primary key component for `{}`.`{pk_col_name}` resolved to NULL",
-                        table.table_name
-                    )));
-                }
-                pk_values.push(sync_val);
-            }
-
+            let pk_values = decode_pk_values(table, pk, bool_columns)?;
             ChangeRow {
                 table_name: event.table_name.clone(),
                 op_type: OpType::Delete,
@@ -1277,6 +1388,217 @@ pub fn build_event_change_mapping(
         change,
         source_event_ids: vec![event.event_id],
     })
+}
+
+fn decode_pk_values(
+    table: &TableSchema,
+    pk: &PkPayload,
+    bool_columns: Option<&HashSet<String>>,
+) -> SyncResult<Vec<SyncValue>> {
+    if pk.components.len() != table.primary_key.len() {
+        return Err(SyncError::DataConversionError(format!(
+            "PkPayload for table `{}` has {} components, expected {}",
+            table.table_name,
+            pk.components.len(),
+            table.primary_key.len()
+        )));
+    }
+    let mut pk_values = Vec::with_capacity(table.primary_key.len());
+    for (pk_col_name, component) in table.primary_key.iter().zip(&pk.components) {
+        let col_schema = find_column(table, pk_col_name)?;
+        validate_pk_component_for_column(component, col_schema, &table.table_name)?;
+        let is_bool = is_column_bool(col_schema, bool_columns);
+        let sync_val = pk_component_to_sync_value(component, col_schema, is_bool)?;
+        if matches!(sync_val, SyncValue::Null) {
+            return Err(SyncError::DataConversionError(format!(
+                "primary key component for `{}`.`{pk_col_name}` resolved to NULL",
+                table.table_name
+            )));
+        }
+        pk_values.push(sync_val);
+    }
+    Ok(pk_values)
+}
+
+fn row_column_to_sync_value(
+    row_col: &crate::core::row_payload::RowColumn,
+    column: &ColumnSchema,
+    is_bool: bool,
+) -> SyncResult<Option<SyncValue>> {
+    use crate::core::row_payload::RowTypeTag;
+
+    let raw = match &row_col.value {
+        RowColumnValue::Null => return Ok(Some(SyncValue::Null)),
+        RowColumnValue::ExternalDigest { .. } => return Ok(None),
+        RowColumnValue::Inline(bytes) => bytes,
+    };
+    let val = match row_col.type_tag {
+        RowTypeTag::I64 => {
+            let text = std::str::from_utf8(raw).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let n = text.parse::<i64>().map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid i64 `{text}` for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            if is_bool {
+                match n {
+                    0 => SyncValue::Bool(false),
+                    1 => SyncValue::Bool(true),
+                    other => {
+                        return Err(SyncError::DataConversionError(format!(
+                            "non-boolean value {other} for column `{}`",
+                            column.name
+                        )));
+                    }
+                }
+            } else {
+                SyncValue::I64(n)
+            }
+        }
+        RowTypeTag::U64 => {
+            let text = std::str::from_utf8(raw).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let n = text.parse::<u64>().map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid u64 `{text}` for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            if is_bool {
+                match n {
+                    0 => SyncValue::Bool(false),
+                    1 => SyncValue::Bool(true),
+                    other => {
+                        return Err(SyncError::DataConversionError(format!(
+                            "non-boolean value {other} for column `{}`",
+                            column.name
+                        )));
+                    }
+                }
+            } else {
+                SyncValue::U64(n)
+            }
+        }
+        RowTypeTag::Bool => match raw.as_slice() {
+            b"0" | [0] => SyncValue::Bool(false),
+            b"1" | [1] => SyncValue::Bool(true),
+            _ => {
+                return Err(SyncError::DataConversionError(format!(
+                    "invalid bool payload for column `{}`",
+                    column.name
+                )));
+            }
+        },
+        RowTypeTag::F64 => {
+            let text = std::str::from_utf8(raw).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let f = text.parse::<f64>().map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid f64 `{text}` for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            if !f.is_finite() {
+                return Err(SyncError::DataConversionError(format!(
+                    "non-finite f64 for column `{}`",
+                    column.name
+                )));
+            }
+            SyncValue::F64(f)
+        }
+        RowTypeTag::Decimal => {
+            validate_decimal_column_precision(column)?;
+            let text = std::str::from_utf8(raw).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let dec = Decimal::from_str_exact(text).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid decimal `{text}` for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            SyncValue::Decimal(dec)
+        }
+        RowTypeTag::Text => {
+            let text = String::from_utf8(raw.clone()).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            SyncValue::String(text)
+        }
+        RowTypeTag::Bytes => SyncValue::Bytes(raw.clone()),
+        RowTypeTag::Date => {
+            let text = std::str::from_utf8(raw).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid date `{text}` for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            SyncValue::NaiveDate(date)
+        }
+        RowTypeTag::DateTime => {
+            let text = std::str::from_utf8(raw).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let dt = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid datetime `{text}` for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            SyncValue::NaiveDateTime(dt)
+        }
+        RowTypeTag::Timestamp => {
+            let text = std::str::from_utf8(raw).map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let secs = text.parse::<i64>().map_err(|err| {
+                SyncError::DataConversionError(format!(
+                    "invalid timestamp `{text}` for column `{}`: {err}",
+                    column.name
+                ))
+            })?;
+            let dt = DateTime::<Utc>::from_timestamp(secs, 0).ok_or_else(|| {
+                SyncError::DataConversionError(format!(
+                    "out-of-range timestamp `{secs}` for column `{}`",
+                    column.name
+                ))
+            })?;
+            SyncValue::DateTime(dt)
+        }
+    };
+    Ok(Some(val))
 }
 
 /// Resolves an [`OutboxEvent`] using a caller-provided lookup callback.

@@ -11,6 +11,7 @@ pub use super::conflict::{
 };
 use super::errors::{PkCodecError, SyncError, SyncResult};
 pub use super::row_payload::RowPayload;
+use super::row_payload::RowPayloadLimits;
 
 pub const PK_PAYLOAD_VERSION: u8 = 1;
 pub const MAX_PK_COMPONENTS: usize = 16;
@@ -74,12 +75,12 @@ impl OutboxEvent {
         match (&self.op_type, &self.old_row_payload, &self.new_row_payload) {
             (OpType::Insert, None, Some(_)) | (OpType::Delete, Some(_), None) => Ok(()),
             (OpType::Update, Some(old), Some(new)) => {
-                if old.mapping_fingerprint != new.mapping_fingerprint
-                    || old.columns.len() != new.columns.len()
+                if old.mapping_fingerprint() != new.mapping_fingerprint()
+                    || old.columns().len() != new.columns().len()
                     || old
-                        .columns
+                        .columns()
                         .iter()
-                        .zip(&new.columns)
+                        .zip(new.columns())
                         .any(|(old, new)| old.type_tag != new.type_tag)
                 {
                     return Err(SyncError::SchemaMismatch(
@@ -603,7 +604,7 @@ impl BidirectionalApplyContext {
             .as_ref()
             .or(event.old_row_payload.as_ref())
             .expect("event row payload shape was checked");
-        let column_count = image.columns.len();
+        let column_count = image.columns().len();
         if column_count == 0
             || causality
                 .changed_columns
@@ -619,30 +620,71 @@ impl BidirectionalApplyContext {
             ));
         }
         for evidence in &causality.keys {
-            let baseline = evidence.baseline.get(self.origin_node_id());
-            if evidence.baseline.len() != 2
-                || !evidence
-                    .baseline
-                    .get(self.target_node_id())
-                    .is_some_and(|peer| peer.generation != 0)
-                || !evidence.peer_image.as_ref().is_some_and(|peer| {
-                    peer.mapping_fingerprint == image.mapping_fingerprint
-                        && peer.row.as_ref().map_or_else(
-                            || {
-                                peer.image_digest
-                                    == crate::core::conflict::PeerImageEvidence::tombstone_digest()
-                            },
-                            |row| row.mapping_fingerprint == peer.mapping_fingerprint,
-                        )
-                })
-                || !baseline.is_some_and(|version| {
-                    version.generation == event.source_generation
-                        && version.version < evidence.new_version
-                })
+            if evidence.baseline.len() != 2 {
+                return Err(SyncError::ConflictPending(
+                    "event lacks comparable per-key baseline versions".into(),
+                ));
+            }
+            let Some(source_version) = evidence.baseline.get(self.origin_node_id()) else {
+                return Err(SyncError::ConflictPending(
+                    "event lacks the source baseline version".into(),
+                ));
+            };
+            if source_version.generation != event.source_generation
+                || source_version.version >= evidence.new_version
             {
                 return Err(SyncError::ConflictPending(
                     "event lacks comparable per-key baseline versions".into(),
                 ));
+            }
+            let Some(peer_version) = evidence.baseline.get(self.target_node_id()) else {
+                return Err(SyncError::ConflictPending(
+                    "event lacks the peer baseline version".into(),
+                ));
+            };
+            let Some(peer) = evidence.peer_image.as_ref() else {
+                return Err(SyncError::ConflictPending(
+                    "event lacks peer image evidence".into(),
+                ));
+            };
+            if peer.mapping_fingerprint != image.mapping_fingerprint() {
+                return Err(SyncError::SchemaMismatch(
+                    "peer baseline uses a different mapping fingerprint".into(),
+                ));
+            }
+            match &peer.row {
+                Some(row) => {
+                    if peer_version.generation == 0 {
+                        return Err(SyncError::ConflictPending(
+                            "present peer row cannot carry an absent peer baseline generation"
+                                .into(),
+                        ));
+                    }
+                    if row.mapping_fingerprint() != peer.mapping_fingerprint {
+                        return Err(SyncError::SchemaMismatch(
+                            "peer row does not match the peer baseline mapping".into(),
+                        ));
+                    }
+                    if row.digest(RowPayloadLimits::UNBOUNDED)? != peer.image_digest {
+                        return Err(SyncError::PayloadVerificationFailed(
+                            "peer row digest does not match confirmed peer evidence".into(),
+                        ));
+                    }
+                }
+                None => {
+                    if peer.image_digest
+                        != crate::core::conflict::PeerImageEvidence::tombstone_digest()
+                    {
+                        return Err(SyncError::PayloadVerificationFailed(
+                            "missing peer row must carry the tombstone digest".into(),
+                        ));
+                    }
+                    if peer_version.generation == 0 && peer_version.version != 0 {
+                        return Err(SyncError::ConflictPending(
+                            "absent peer baseline must carry version 0".into(),
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -1053,7 +1095,7 @@ mod tests {
             }],
         );
         let mut new_image = old_image.clone();
-        new_image.columns[0].value = RowColumnValue::Inline(vec![8]);
+        new_image.columns_mut()[0].value = RowColumnValue::Inline(vec![8]);
         event.old_row_payload = Some(old_image);
         event.new_row_payload = Some(new_image);
         event.causality = Some(EventCausality {

@@ -570,6 +570,13 @@ impl MySql55SourceReader {
         self.lease.lock().await.check().await
     }
 
+    pub fn bidirectional_changes(
+        &self,
+        event: &OutboxEvent,
+    ) -> SyncResult<Vec<EventChangeMapping>> {
+        self.reader.bidirectional_changes(event)
+    }
+
     pub async fn release(self) -> SyncResult<()> {
         self.lease.into_inner().release().await
     }

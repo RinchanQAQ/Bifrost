@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::str::FromStr;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bifrost::config::{LargeColumns, PayloadConfig, SecretString, SyncConfig};
@@ -43,17 +44,46 @@ use tokio_postgres::{Client as PgClient, NoTls};
 
 const MYSQL_NODE_ID: &str = "mysql_source";
 const PG_NODE_ID: &str = "pg_target";
-const PIPELINE_ID: &str = "m25-poc-bidirectional";
-const ISOLATED_SCHEMA: &str = "bifrost_m25_poc";
-
-const APP_USER: &str = "bifrost_m25_app";
-const APP_PASS: &str = "bifrost_m25_app_2026";
-const BIZ_USER: &str = "bifrost_m25_biz";
-const BIZ_PASS: &str = "bifrost_m25_biz_2026";
 
 const MAX_INLINE_ROW_BYTES: usize = 65_536;
 const EXTERNAL_READ_CHUNK_BYTES: usize = 65_536;
 const CAPTURE_PACKET_BUDGET_BYTES: u64 = 1_048_576; // MySQL 5.5 default 1 MiB
+
+static POC_SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+struct IsolatedPocScope {
+    pipeline_id: String,
+    schema: String,
+    app_user: String,
+    app_pass: String,
+    biz_user: String,
+    biz_pass: String,
+}
+
+impl IsolatedPocScope {
+    fn new(label: &str) -> Self {
+        let seq = POC_SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let user_tag = ((nanos as u64) ^ (u64::from(pid) << 20)).wrapping_add(seq);
+        Self {
+            pipeline_id: format!("m25-poc-{label}-{pid:x}-{seq}"),
+            schema: format!(
+                "bifrost_m25_{label}_{pid:x}_{seq}_{:06x}",
+                user_tag & 0xff_ffff
+            ),
+            // Stay <= 16 chars (MySQL 5.5 user limit) and valid unquoted PG role identifiers.
+            app_user: format!("bma_{:010x}", user_tag & 0xff_ffff_ffff),
+            app_pass: format!("BmaPass_{:012x}!", user_tag),
+            biz_user: format!("bmb_{:010x}", user_tag & 0xff_ffff_ffff),
+            biz_pass: format!("BmbPass_{:012x}!", user_tag),
+        }
+    }
+}
 
 fn db_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -125,7 +155,10 @@ impl DualDbEnv {
     }
 }
 
-async fn mysql_fixture_connector(env: &DualDbEnv) -> Result<MySql55Connector> {
+async fn mysql_fixture_connector(
+    env: &DualDbEnv,
+    scope: &IsolatedPocScope,
+) -> Result<MySql55Connector> {
     let cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
     let mut node = cfg
         .source_node()
@@ -133,7 +166,7 @@ async fn mysql_fixture_connector(env: &DualDbEnv) -> Result<MySql55Connector> {
         .clone();
     node.host.clone_from(&env.mysql_host);
     node.port = env.mysql_port;
-    node.database = ISOLATED_SCHEMA.into();
+    node.database = scope.schema.clone();
     node.username.clone_from(&env.mysql_root_user);
     node.password = Some(SecretString::new(&env.mysql_root_password));
     node.timezone = Some("+00:00".into());
@@ -151,11 +184,16 @@ async fn configure_mysql_session(conn: &mut MySqlConn) -> Result<()> {
     Ok(())
 }
 
-/// Ensures isolated database `bifrost_m25_poc` on MySQL 5.5 and schema `bifrost_m25_poc` on PG 18
-/// plus dedicated least-privilege test accounts (`bifrost_m25_app` and `bifrost_m25_biz`).
-/// Never touches `bifrost_src` or `mirror`.
-async fn reset_isolated_environment(env: &DualDbEnv) -> Result<()> {
-    // 1. MySQL 5.5 isolated database + roles.
+/// Provision unique per-test disposable MySQL database/users and PG schema/roles.
+/// Never alters pre-existing roles or drops shared databases/schemas.
+async fn setup_isolated_environment(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()> {
+    let schema = &scope.schema;
+    let app_user = &scope.app_user;
+    let app_pass = &scope.app_pass;
+    let biz_user = &scope.biz_user;
+    let biz_pass = &scope.biz_pass;
+
+    // 1. MySQL 5.5 isolated database + unique per-test accounts.
     let root_pool = env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, None);
     let mut root = root_pool
         .get_conn()
@@ -165,70 +203,55 @@ async fn reset_isolated_environment(env: &DualDbEnv) -> Result<()> {
         .query_first("SELECT VERSION()")
         .await?
         .context("empty MySQL version")?;
-    assert!(
+    ensure!(
         mysql_version.starts_with("5.5.62"),
         "expected MySQL 5.5.62, got {mysql_version}"
     );
 
-    root.query_drop(format!("DROP DATABASE IF EXISTS `{ISOLATED_SCHEMA}`"))
-        .await?;
     root.query_drop(format!(
-        "CREATE DATABASE `{ISOLATED_SCHEMA}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+        "CREATE DATABASE `{schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
     ))
     .await?;
 
-    // MySQL 5.5 GRANT creates the user if absent; scope strictly to `bifrost_m25_poc`.*
     root.query_drop(format!(
-        "GRANT ALL PRIVILEGES ON `{ISOLATED_SCHEMA}`.* TO '{APP_USER}'@'%' IDENTIFIED BY '{APP_PASS}'"
+        "CREATE USER '{app_user}'@'%' IDENTIFIED BY '{app_pass}'"
     ))
     .await?;
     root.query_drop(format!(
-        "GRANT ALL PRIVILEGES ON `{ISOLATED_SCHEMA}`.* TO '{BIZ_USER}'@'%' IDENTIFIED BY '{BIZ_PASS}'"
+        "CREATE USER '{biz_user}'@'%' IDENTIFIED BY '{biz_pass}'"
+    ))
+    .await?;
+    root.query_drop(format!(
+        "GRANT ALL PRIVILEGES ON `{schema}`.* TO '{app_user}'@'%'"
+    ))
+    .await?;
+    root.query_drop(format!(
+        "GRANT ALL PRIVILEGES ON `{schema}`.* TO '{biz_user}'@'%'"
     ))
     .await?;
     root.query_drop("FLUSH PRIVILEGES").await?;
     drop(root);
     root_pool.disconnect().await?;
 
-    // 2. PostgreSQL 18.7 isolated schema + roles.
+    // 2. PostgreSQL 18.7 isolated schema + fresh per-test roles.
     let pg_admin = env
         .pg_connect(&env.pg_admin_user, &env.pg_admin_password)
         .await?;
     let pg_version: String = pg_admin.query_one("SELECT version()", &[]).await?.get(0);
-    assert!(
+    ensure!(
         pg_version.contains("PostgreSQL 18.7"),
         "expected PostgreSQL 18.7, got {pg_version}"
     );
 
     pg_admin
-        .batch_execute(&format!(
-            "DROP SCHEMA IF EXISTS {ISOLATED_SCHEMA} CASCADE; \
-             CREATE SCHEMA {ISOLATED_SCHEMA};"
-        ))
+        .batch_execute(&format!("CREATE SCHEMA {schema};"))
         .await?;
 
-    for (role, pass) in [(APP_USER, APP_PASS), (BIZ_USER, BIZ_PASS)] {
-        let exists: bool = pg_admin
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = $1)",
-                &[&role],
-            )
-            .await?
-            .get(0);
-        if !exists {
-            pg_admin
-                .batch_execute(&format!(
-                    "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{pass}'"
-                ))
-                .await?;
-        } else {
-            pg_admin
-                .batch_execute(&format!("ALTER ROLE {role} WITH LOGIN PASSWORD '{pass}'"))
-                .await?;
-        }
+    for (role, pass) in [(app_user, app_pass), (biz_user, biz_pass)] {
         pg_admin
             .batch_execute(&format!(
-                "GRANT USAGE, CREATE ON SCHEMA {ISOLATED_SCHEMA} TO {role};"
+                "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{pass}'; \
+                 GRANT USAGE, CREATE ON SCHEMA {schema} TO {role};"
             ))
             .await?;
     }
@@ -236,12 +259,74 @@ async fn reset_isolated_environment(env: &DualDbEnv) -> Result<()> {
     Ok(())
 }
 
-async fn grant_pg_schema_objects(pg_admin: &PgClient) -> Result<()> {
-    for role in [APP_USER, BIZ_USER] {
+/// Drops ONLY the unique disposable MySQL DB/users and PG schema/roles owned by `scope`.
+async fn teardown_isolated_environment(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()> {
+    let mut errors = Vec::new();
+
+    let mysql_res: Result<()> = async {
+        let root_pool = env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, None);
+        let mut root = root_pool.get_conn().await?;
+        for user in [&scope.app_user, &scope.biz_user] {
+            let exists: Option<i64> = root
+                .exec_first(
+                    "SELECT 1 FROM mysql.user WHERE User = ? AND Host = '%'",
+                    (user.as_str(),),
+                )
+                .await?;
+            if exists.is_some() {
+                root.query_drop(format!("DROP USER '{user}'@'%'")).await?;
+            }
+        }
+        root.query_drop(format!("DROP DATABASE IF EXISTS `{}`", scope.schema))
+            .await?;
+        drop(root);
+        root_pool.disconnect().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = mysql_res {
+        errors.push(format!("MySQL teardown: {err:#}"));
+    }
+
+    let pg_res: Result<()> = async {
+        let pg_admin = env
+            .pg_connect(&env.pg_admin_user, &env.pg_admin_password)
+            .await?;
+        pg_admin
+            .execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename IN ($1, $2)",
+                &[&scope.app_user, &scope.biz_user],
+            )
+            .await?;
         pg_admin
             .batch_execute(&format!(
-                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {ISOLATED_SCHEMA} TO {role}; \
-                 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {ISOLATED_SCHEMA} TO {role};"
+                "DROP SCHEMA IF EXISTS {} CASCADE; \
+                 DROP ROLE IF EXISTS {}; \
+                 DROP ROLE IF EXISTS {};",
+                scope.schema, scope.app_user, scope.biz_user
+            ))
+            .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = pg_res {
+        errors.push(format!("PostgreSQL teardown: {err:#}"));
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", errors.join("; "))
+    }
+}
+
+async fn grant_pg_schema_objects(pg_admin: &PgClient, scope: &IsolatedPocScope) -> Result<()> {
+    for role in [&scope.app_user, &scope.biz_user] {
+        pg_admin
+            .batch_execute(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {role}; \
+                 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {role};",
+                scope.schema, scope.schema
             ))
             .await?;
     }
@@ -292,11 +377,11 @@ fn decode_payload(
 }
 
 fn diff_columns(old: &RowPayload, new: &RowPayload, col_names: &[&str]) -> Vec<String> {
-    assert_eq!(old.columns.len(), col_names.len());
-    assert_eq!(old.columns.len(), new.columns.len());
-    old.columns
+    assert_eq!(old.columns().len(), col_names.len());
+    assert_eq!(old.columns().len(), new.columns().len());
+    old.columns()
         .iter()
-        .zip(&new.columns)
+        .zip(new.columns())
         .zip(col_names)
         .filter(|((old, new), _)| old != new)
         .map(|(_, name)| (*name).to_owned())
@@ -451,9 +536,11 @@ async fn reset_and_verify_mysql_applier_session(conn: &mut MySqlConn) -> Result<
 
 async fn apply_bi1_event_to_pg(
     pg_app: &mut PgClient,
+    scope: &IsolatedPocScope,
     ev: &Bi1OutboxEvent,
     suppress_flag: bool,
 ) -> Result<OriginCheckResult> {
+    let schema = &scope.schema;
     let check = check_event_origin("mysql_to_pg", &ev.origin_node_id);
     if check != OriginCheckResult::Allowed {
         return Ok(check);
@@ -475,7 +562,7 @@ async fn apply_bi1_event_to_pg(
             let val = ev.val.as_deref().unwrap_or("");
             tx.execute(
                 &format!(
-                    "INSERT INTO {ISOLATED_SCHEMA}.poc_bi1_items (id, val) VALUES ($1, $2) \
+                    "INSERT INTO {schema}.poc_bi1_items (id, val) VALUES ($1, $2) \
                      ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val"
                 ),
                 &[&ev.pk_id, &val],
@@ -484,7 +571,7 @@ async fn apply_bi1_event_to_pg(
         }
         "D" => {
             tx.execute(
-                &format!("DELETE FROM {ISOLATED_SCHEMA}.poc_bi1_items WHERE id = $1"),
+                &format!("DELETE FROM {schema}.poc_bi1_items WHERE id = $1"),
                 &[&ev.pk_id],
             )
             .await?;
@@ -579,12 +666,16 @@ async fn poll_mysql_bi1_pending(conn: &mut MySqlConn) -> Result<Vec<Bi1OutboxEve
         .collect())
 }
 
-async fn poll_pg_bi1_pending(pg: &PgClient) -> Result<Vec<Bi1OutboxEvent>> {
+async fn poll_pg_bi1_pending(
+    pg: &PgClient,
+    scope: &IsolatedPocScope,
+) -> Result<Vec<Bi1OutboxEvent>> {
     let rows = pg
         .query(
             &format!(
                 "SELECT id, op_type, origin_node_id, pk_id, row_val \
-                 FROM {ISOLATED_SCHEMA}.sync_outbox_bi1 WHERE status = 0 ORDER BY id"
+                 FROM {}.sync_outbox_bi1 WHERE status = 0 ORDER BY id",
+                scope.schema
             ),
             &[],
         )
@@ -603,16 +694,30 @@ async fn poll_pg_bi1_pending(pg: &PgClient) -> Result<Vec<Bi1OutboxEvent>> {
 
 #[tokio::test]
 async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
-    let _guard = db_lock().lock().await;
     let env = DualDbEnv::from_env();
-    reset_isolated_environment(&env).await?;
+    let scope = IsolatedPocScope::new("bi1");
+    setup_isolated_environment(&env, &scope).await?;
+    let env_task = env.clone();
+    let scope_task = scope.clone();
+    let res = match tokio::spawn(async move { poc_bi_1_inner(&env_task, &scope_task).await }).await
+    {
+        Ok(inner) => inner,
+        Err(join_err) => Err(anyhow!("poc_bi_1 panicked: {join_err}")),
+    };
+    let teardown = teardown_isolated_environment(&env, &scope).await;
+    res.and(teardown)
+}
+
+async fn poc_bi_1_inner(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()> {
+    let schema = scope.schema.as_str();
+    let app_user = scope.app_user.as_str();
+    let app_pass = scope.app_pass.as_str();
+    let biz_user = scope.biz_user.as_str();
+    let biz_pass = scope.biz_pass.as_str();
 
     // Setup MySQL 5.5 schema, outbox, and loopback-guarded triggers.
-    let mysql_root_pool = env.mysql_pool_for(
-        &env.mysql_root_user,
-        &env.mysql_root_password,
-        Some(ISOLATED_SCHEMA),
-    );
+    let mysql_root_pool =
+        env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, Some(schema));
     let mut mysql_root = mysql_root_pool.get_conn().await?;
     configure_mysql_session(&mut mysql_root).await?;
 
@@ -659,7 +764,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
                DECLARE v_user VARCHAR(128); \
                DECLARE v_origin VARCHAR(128); \
                SET v_user = SUBSTRING_INDEX(USER(), '@', 1); \
-               IF v_user = '{APP_USER}' THEN \
+               IF v_user = '{app_user}' THEN \
                  IF @bifrost_origin_node IS NULL OR @bifrost_origin_node = '' OR @bifrost_origin_node = '{MYSQL_NODE_ID}' THEN \
                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Bifrost MySQL applier missing valid origin context'; \
                  END IF; \
@@ -684,11 +789,11 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
         .await?;
     pg_admin
         .batch_execute(&format!(
-            "CREATE TABLE {ISOLATED_SCHEMA}.poc_bi1_items ( \
+            "CREATE TABLE {schema}.poc_bi1_items ( \
                 id BIGINT PRIMARY KEY, \
                 val VARCHAR(128) NOT NULL \
              ); \
-             CREATE TABLE {ISOLATED_SCHEMA}.sync_outbox_bi1 ( \
+             CREATE TABLE {schema}.sync_outbox_bi1 ( \
                 id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
                 table_name VARCHAR(128) NOT NULL, \
                 op_type CHAR(1) NOT NULL, \
@@ -698,7 +803,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
                 status SMALLINT NOT NULL DEFAULT 0, \
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW() \
              ); \
-             CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi1_capture() RETURNS TRIGGER AS $$ \
+             CREATE OR REPLACE FUNCTION {schema}.fn_bi1_capture() RETURNS TRIGGER AS $$ \
              DECLARE \
                v_applying TEXT := current_setting('bifrost.applying', true); \
                v_origin TEXT := NULLIF(current_setting('bifrost.origin_node', true), ''); \
@@ -710,38 +815,38 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
                ELSIF TG_OP = 'UPDATE' THEN v_op := 'U'; v_pk := NEW.id; v_val := NEW.val; \
                ELSE v_op := 'D'; v_pk := OLD.id; v_val := NULL; \
                END IF; \
-               IF current_user = '{APP_USER}' THEN \
+               IF current_user = '{app_user}' THEN \
                  IF v_origin IS NULL OR v_origin = '{PG_NODE_ID}' THEN \
                    RAISE EXCEPTION 'Bifrost PG applier missing valid origin context'; \
                  END IF; \
                  IF v_applying IS DISTINCT FROM 'on' THEN \
-                   INSERT INTO {ISOLATED_SCHEMA}.sync_outbox_bi1 (table_name, op_type, origin_node_id, pk_id, row_val, status) \
+                   INSERT INTO {schema}.sync_outbox_bi1 (table_name, op_type, origin_node_id, pk_id, row_val, status) \
                    VALUES ('poc_bi1_items', v_op, v_origin, v_pk, v_val, 0); \
                  END IF; \
                ELSE \
-                 INSERT INTO {ISOLATED_SCHEMA}.sync_outbox_bi1 (table_name, op_type, origin_node_id, pk_id, row_val, status) \
+                 INSERT INTO {schema}.sync_outbox_bi1 (table_name, op_type, origin_node_id, pk_id, row_val, status) \
                  VALUES ('poc_bi1_items', v_op, '{PG_NODE_ID}', v_pk, v_val, 0); \
                END IF; \
                RETURN NULL; \
              END; \
              $$ LANGUAGE plpgsql; \
              CREATE TRIGGER trg_bi1_capture \
-               AFTER INSERT OR UPDATE OR DELETE ON {ISOLATED_SCHEMA}.poc_bi1_items \
-               FOR EACH ROW EXECUTE FUNCTION {ISOLATED_SCHEMA}.fn_bi1_capture();"
+               AFTER INSERT OR UPDATE OR DELETE ON {schema}.poc_bi1_items \
+               FOR EACH ROW EXECUTE FUNCTION {schema}.fn_bi1_capture();"
         ))
         .await?;
-    grant_pg_schema_objects(&pg_admin).await?;
+    grant_pg_schema_objects(&pg_admin, scope).await?;
 
     // Separate connections for applier vs ordinary business sessions on both databases.
-    let mysql_app_pool = env.mysql_pool_for(APP_USER, APP_PASS, Some(ISOLATED_SCHEMA));
-    let mysql_biz_pool = env.mysql_pool_for(BIZ_USER, BIZ_PASS, Some(ISOLATED_SCHEMA));
+    let mysql_app_pool = env.mysql_pool_for(app_user, app_pass, Some(schema));
+    let mysql_biz_pool = env.mysql_pool_for(biz_user, biz_pass, Some(schema));
     let mut mysql_app = mysql_app_pool.get_conn().await?;
     let mut mysql_biz = mysql_biz_pool.get_conn().await?;
     configure_mysql_session(&mut mysql_app).await?;
     configure_mysql_session(&mut mysql_biz).await?;
 
-    let mut pg_app = env.pg_connect(APP_USER, APP_PASS).await?;
-    let pg_biz = env.pg_connect(BIZ_USER, BIZ_PASS).await?;
+    let mut pg_app = env.pg_connect(app_user, app_pass).await?;
+    let pg_biz = env.pg_connect(biz_user, biz_pass).await?;
 
     // ------------------------------------------------------------------------
     // Assertion 1: MySQL business write -> PG sync produces 0 new PG outbox rows
@@ -758,12 +863,12 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
 
     let pg_outbox_before: i64 = pg_admin
         .query_one(
-            &format!("SELECT COUNT(*) FROM {ISOLATED_SCHEMA}.sync_outbox_bi1"),
+            &format!("SELECT COUNT(*) FROM {schema}.sync_outbox_bi1"),
             &[],
         )
         .await?
         .get(0);
-    let check1 = apply_bi1_event_to_pg(&mut pg_app, &mysql_events[0], true).await?;
+    let check1 = apply_bi1_event_to_pg(&mut pg_app, scope, &mysql_events[0], true).await?;
     assert_eq!(check1, OriginCheckResult::Allowed);
     mysql_root
         .exec_drop(
@@ -792,7 +897,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
 
     let pg_outbox_after: i64 = pg_admin
         .query_one(
-            &format!("SELECT COUNT(*) FROM {ISOLATED_SCHEMA}.sync_outbox_bi1"),
+            &format!("SELECT COUNT(*) FROM {schema}.sync_outbox_bi1"),
             &[],
         )
         .await?
@@ -812,11 +917,11 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
     // ------------------------------------------------------------------------
     pg_biz
         .execute(
-            &format!("INSERT INTO {ISOLATED_SCHEMA}.poc_bi1_items (id, val) VALUES ($1, $2)"),
+            &format!("INSERT INTO {schema}.poc_bi1_items (id, val) VALUES ($1, $2)"),
             &[&201i64, &"from_pg_biz_1"],
         )
         .await?;
-    let pg_events = poll_pg_bi1_pending(&pg_admin).await?;
+    let pg_events = poll_pg_bi1_pending(&pg_admin, scope).await?;
     assert_eq!(pg_events.len(), 1);
     assert_eq!(pg_events[0].origin_node_id, PG_NODE_ID);
 
@@ -828,7 +933,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
     assert_eq!(check2, OriginCheckResult::Allowed);
     pg_admin
         .execute(
-            &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi1 SET status = 1 WHERE id = $1"),
+            &format!("UPDATE {schema}.sync_outbox_bi1 SET status = 1 WHERE id = $1"),
             &[&(pg_events[0].id as i64)],
         )
         .await?;
@@ -864,7 +969,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
             .await?;
         for ev in poll_mysql_bi1_pending(&mut mysql_root).await? {
             assert_eq!(
-                apply_bi1_event_to_pg(&mut pg_app, &ev, true).await?,
+                apply_bi1_event_to_pg(&mut pg_app, scope, &ev, true).await?,
                 OriginCheckResult::Allowed
             );
             mysql_root
@@ -876,26 +981,24 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
             total_pg_applied += 1;
         }
         assert!(
-            poll_pg_bi1_pending(&pg_admin).await?.is_empty(),
+            poll_pg_bi1_pending(&pg_admin, scope).await?.is_empty(),
             "round {round} MySQL INSERT leaked PG outbox"
         );
 
         pg_biz
             .execute(
-                &format!("UPDATE {ISOLATED_SCHEMA}.poc_bi1_items SET val = $1 WHERE id = $2"),
+                &format!("UPDATE {schema}.poc_bi1_items SET val = $1 WHERE id = $2"),
                 &[&format!("r{round}_p_upd"), &m_id],
             )
             .await?;
-        for ev in poll_pg_bi1_pending(&pg_admin).await? {
+        for ev in poll_pg_bi1_pending(&pg_admin, scope).await? {
             assert_eq!(
                 apply_bi1_event_to_mysql(&mut mysql_app, &ev, true).await?,
                 OriginCheckResult::Allowed
             );
             pg_admin
                 .execute(
-                    &format!(
-                        "UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi1 SET status = 1 WHERE id = $1"
-                    ),
+                    &format!("UPDATE {schema}.sync_outbox_bi1 SET status = 1 WHERE id = $1"),
                     &[&(ev.id as i64)],
                 )
                 .await?;
@@ -911,7 +1014,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
             .await?;
         for ev in poll_mysql_bi1_pending(&mut mysql_root).await? {
             assert_eq!(
-                apply_bi1_event_to_pg(&mut pg_app, &ev, true).await?,
+                apply_bi1_event_to_pg(&mut pg_app, scope, &ev, true).await?,
                 OriginCheckResult::Allowed
             );
             mysql_root
@@ -923,27 +1026,25 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
             total_pg_applied += 1;
         }
         assert!(
-            poll_pg_bi1_pending(&pg_admin).await?.is_empty(),
+            poll_pg_bi1_pending(&pg_admin, scope).await?.is_empty(),
             "round {round} MySQL DELETE leaked PG outbox"
         );
 
         // Round step B: PG INSERT -> sync to MySQL -> MySQL UPDATE -> sync to PG -> PG DELETE -> sync to MySQL
         pg_biz
             .execute(
-                &format!("INSERT INTO {ISOLATED_SCHEMA}.poc_bi1_items (id, val) VALUES ($1, $2)"),
+                &format!("INSERT INTO {schema}.poc_bi1_items (id, val) VALUES ($1, $2)"),
                 &[&p_id, &format!("r{round}_p_ins")],
             )
             .await?;
-        for ev in poll_pg_bi1_pending(&pg_admin).await? {
+        for ev in poll_pg_bi1_pending(&pg_admin, scope).await? {
             assert_eq!(
                 apply_bi1_event_to_mysql(&mut mysql_app, &ev, true).await?,
                 OriginCheckResult::Allowed
             );
             pg_admin
                 .execute(
-                    &format!(
-                        "UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi1 SET status = 1 WHERE id = $1"
-                    ),
+                    &format!("UPDATE {schema}.sync_outbox_bi1 SET status = 1 WHERE id = $1"),
                     &[&(ev.id as i64)],
                 )
                 .await?;
@@ -959,7 +1060,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
             .await?;
         for ev in poll_mysql_bi1_pending(&mut mysql_root).await? {
             assert_eq!(
-                apply_bi1_event_to_pg(&mut pg_app, &ev, true).await?,
+                apply_bi1_event_to_pg(&mut pg_app, scope, &ev, true).await?,
                 OriginCheckResult::Allowed
             );
             mysql_root
@@ -970,24 +1071,22 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
                 .await?;
             total_pg_applied += 1;
         }
-        assert!(poll_pg_bi1_pending(&pg_admin).await?.is_empty());
+        assert!(poll_pg_bi1_pending(&pg_admin, scope).await?.is_empty());
 
         pg_biz
             .execute(
-                &format!("DELETE FROM {ISOLATED_SCHEMA}.poc_bi1_items WHERE id = $1"),
+                &format!("DELETE FROM {schema}.poc_bi1_items WHERE id = $1"),
                 &[&p_id],
             )
             .await?;
-        for ev in poll_pg_bi1_pending(&pg_admin).await? {
+        for ev in poll_pg_bi1_pending(&pg_admin, scope).await? {
             assert_eq!(
                 apply_bi1_event_to_mysql(&mut mysql_app, &ev, true).await?,
                 OriginCheckResult::Allowed
             );
             pg_admin
                 .execute(
-                    &format!(
-                        "UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi1 SET status = 1 WHERE id = $1"
-                    ),
+                    &format!("UPDATE {schema}.sync_outbox_bi1 SET status = 1 WHERE id = $1"),
                     &[&(ev.id as i64)],
                 )
                 .await?;
@@ -1003,7 +1102,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
         .collect();
     let pg_snapshot: BTreeMap<i64, String> = pg_admin
         .query(
-            &format!("SELECT id, val FROM {ISOLATED_SCHEMA}.poc_bi1_items ORDER BY id"),
+            &format!("SELECT id, val FROM {schema}.poc_bi1_items ORDER BY id"),
             &[],
         )
         .await?
@@ -1075,7 +1174,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
     );
     let pg_missing_origin_err = pg_app
         .execute(
-            &format!("INSERT INTO {ISOLATED_SCHEMA}.poc_bi1_items (id, val) VALUES ($1, $2)"),
+            &format!("INSERT INTO {schema}.poc_bi1_items (id, val) VALUES ($1, $2)"),
             &[&302i64, &"pg_applier_no_origin"],
         )
         .await;
@@ -1105,25 +1204,25 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
         .await?;
 
     // Verify PG business role trying to spoof `SET LOCAL bifrost.applying = 'on'` is still captured!
-    let mut pg_biz_mut = env.pg_connect(BIZ_USER, BIZ_PASS).await?;
+    let mut pg_biz_mut = env.pg_connect(biz_user, biz_pass).await?;
     let pg_biz_tx = pg_biz_mut.transaction().await?;
     pg_biz_tx
         .batch_execute("SET LOCAL bifrost.applying = 'on'")
         .await?;
     pg_biz_tx
         .execute(
-            &format!("INSERT INTO {ISOLATED_SCHEMA}.poc_bi1_items (id, val) VALUES ($1, $2)"),
+            &format!("INSERT INTO {schema}.poc_bi1_items (id, val) VALUES ($1, $2)"),
             &[&304i64, &"pg_biz_spoof_attempt"],
         )
         .await?;
     pg_biz_tx.commit().await?;
-    let pg_biz_events = poll_pg_bi1_pending(&pg_admin).await?;
+    let pg_biz_events = poll_pg_bi1_pending(&pg_admin, scope).await?;
     assert_eq!(pg_biz_events.len(), 1);
     assert_eq!(pg_biz_events[0].pk_id, 304);
     assert_eq!(pg_biz_events[0].origin_node_id, PG_NODE_ID);
     pg_admin
         .execute(
-            &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi1 SET status = 1 WHERE id = $1"),
+            &format!("UPDATE {schema}.sync_outbox_bi1 SET status = 1 WHERE id = $1"),
             &[&(pg_biz_events[0].id as i64)],
         )
         .await?;
@@ -1144,10 +1243,10 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
         val: Some("suppression_fail_pg".into()),
     };
     assert_eq!(
-        apply_bi1_event_to_pg(&mut pg_app, &mysql_ev_for_fail, false).await?,
+        apply_bi1_event_to_pg(&mut pg_app, scope, &mysql_ev_for_fail, false).await?,
         OriginCheckResult::Allowed
     );
-    let leaked_pg_events = poll_pg_bi1_pending(&pg_admin).await?;
+    let leaked_pg_events = poll_pg_bi1_pending(&pg_admin, scope).await?;
     assert_eq!(leaked_pg_events.len(), 1);
     assert_eq!(
         leaked_pg_events[0].origin_node_id, MYSQL_NODE_ID,
@@ -1170,7 +1269,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
     );
     let pg_leaked_status: i16 = pg_admin
         .query_one(
-            &format!("SELECT status FROM {ISOLATED_SCHEMA}.sync_outbox_bi1 WHERE id = $1"),
+            &format!("SELECT status FROM {schema}.sync_outbox_bi1 WHERE id = $1"),
             &[&(leaked_pg_events[0].id as i64)],
         )
         .await?
@@ -1198,7 +1297,8 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
         leaked_mysql_events[0].origin_node_id, PG_NODE_ID,
         "Even when MySQL suppression fails, outbox MUST preserve immutable origin_node_id='pg_target'"
     );
-    let loopback_res_pg = apply_bi1_event_to_pg(&mut pg_app, &leaked_mysql_events[0], true).await?;
+    let loopback_res_pg =
+        apply_bi1_event_to_pg(&mut pg_app, scope, &leaked_mysql_events[0], true).await?;
     assert_eq!(loopback_res_pg, OriginCheckResult::RejectedLoopback);
     let mysql_leaked_status: u8 = mysql_root
         .exec_first(
@@ -1222,7 +1322,7 @@ async fn poc_bi_1_loopback_prevention_zero_pingpong() -> Result<()> {
             val: Some("bad_origin".into()),
         };
         assert_eq!(
-            apply_bi1_event_to_pg(&mut pg_app, &bad_ev, true).await?,
+            apply_bi1_event_to_pg(&mut pg_app, scope, &bad_ev, true).await?,
             OriginCheckResult::RejectedInvalidOrigin
         );
         assert_eq!(
@@ -1343,8 +1443,10 @@ struct PgChunkReadSpec<'a> {
 
 async fn pg_chunked_read_and_verify(
     pg: &mut PgClient,
+    scope: &IsolatedPocScope,
     spec: &PgChunkReadSpec<'_>,
 ) -> Result<Vec<u8>> {
+    let schema = &scope.schema;
     let tx = pg
         .build_transaction()
         .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
@@ -1362,9 +1464,7 @@ async fn pg_chunked_read_and_verify(
     };
     let meta = tx
         .query_opt(
-            &format!(
-                "SELECT row_ver, {len_expr} FROM {ISOLATED_SCHEMA}.poc_bi2_large WHERE id = $1"
-            ),
+            &format!("SELECT row_ver, {len_expr} FROM {schema}.poc_bi2_large WHERE id = $1"),
             &[&spec.row_id],
         )
         .await?;
@@ -1409,7 +1509,7 @@ async fn pg_chunked_read_and_verify(
     while (offset as u64) <= spec.expected_len {
         let chunk: Vec<u8> = tx
             .query_one(
-                &format!("SELECT {slice_expr} FROM {ISOLATED_SCHEMA}.poc_bi2_large WHERE id = $3"),
+                &format!("SELECT {slice_expr} FROM {schema}.poc_bi2_large WHERE id = $3"),
                 &[&offset, &(spec.chunk_bytes as i32), &spec.row_id],
             )
             .await?
@@ -1430,51 +1530,99 @@ async fn pg_chunked_read_and_verify(
 async fn poc_bi_2_row_payload_codec_and_large_columns() -> Result<()> {
     let _guard = db_lock().lock().await;
     let env = DualDbEnv::from_env();
-    reset_isolated_environment(&env).await?;
+    let scope = IsolatedPocScope::new("bi2");
+    setup_isolated_environment(&env, &scope).await?;
 
-    let mysql_root_pool = env.mysql_pool_for(
-        &env.mysql_root_user,
-        &env.mysql_root_password,
-        Some(ISOLATED_SCHEMA),
-    );
-    let mut mysql_root = mysql_root_pool.get_conn().await?;
-    configure_mysql_session(&mut mysql_root).await?;
+    let body_res: Result<()> = async {
+        let lock_pool = env.mysql_pool_for(
+            &env.mysql_root_user,
+            &env.mysql_root_password,
+            Some(scope.schema.as_str()),
+        );
+        let mut lock_conn = lock_pool.get_conn().await?;
+        configure_mysql_session(&mut lock_conn).await?;
 
-    // Save original GLOBAL max_allowed_packet so we always restore it at the end!
-    let orig_global_packet: u64 = mysql_root
-        .query_first("SELECT @@global.max_allowed_packet")
-        .await?
-        .context("read @@global.max_allowed_packet")?;
-    assert_eq!(
-        orig_global_packet, CAPTURE_PACKET_BUDGET_BYTES,
-        "expected default MySQL 5.5 max_allowed_packet = 1 MiB (1048576)"
-    );
+        let acquired: Option<u64> = lock_conn
+            .query_first("SELECT GET_LOCK('bifrost_test_global_packet_lock', 30)")
+            .await?;
+        ensure!(
+            acquired == Some(1),
+            "failed to acquire MySQL global packet test lock"
+        );
 
-    let result = poc_bi_2_inner(&env, &mut mysql_root, orig_global_packet).await;
+        let inner_res: Result<()> = async {
+            let orig_global_packet: u64 = lock_conn
+                .query_first("SELECT @@global.max_allowed_packet")
+                .await?
+                .context("read @@global.max_allowed_packet")?;
+            ensure!(
+                orig_global_packet == CAPTURE_PACKET_BUDGET_BYTES,
+                "expected default MySQL 5.5 max_allowed_packet = 1 MiB (1048576), got {orig_global_packet}"
+            );
 
-    // Always restore original GLOBAL max_allowed_packet before exiting.
-    let restore_res = mysql_root
-        .query_drop(format!(
-            "SET GLOBAL max_allowed_packet = {orig_global_packet}"
-        ))
+            let env_task = env.clone();
+            let scope_task = scope.clone();
+            let join_res = tokio::spawn(async move {
+                let inner_pool = env_task.mysql_pool_for(
+                    &env_task.mysql_root_user,
+                    &env_task.mysql_root_password,
+                    Some(scope_task.schema.as_str()),
+                );
+                let mut mysql_root = inner_pool.get_conn().await?;
+                configure_mysql_session(&mut mysql_root).await?;
+                let res = poc_bi_2_inner(&env_task, &scope_task, &mut mysql_root, orig_global_packet).await;
+                drop(mysql_root);
+                let _ = inner_pool.disconnect().await;
+                res
+            })
+            .await;
+            let result = match join_res {
+                Ok(inner) => inner,
+                Err(join_err) => Err(anyhow!("poc_bi_2 panicked: {join_err}")),
+            };
+
+            // Always restore original GLOBAL max_allowed_packet before exiting (even on panic).
+            let restore_res = lock_conn
+                .query_drop(format!(
+                    "SET GLOBAL max_allowed_packet = {orig_global_packet}"
+                ))
+                .await;
+            let verify_pkt: u64 = lock_conn
+                .query_first("SELECT @@global.max_allowed_packet")
+                .await?
+                .unwrap_or(0);
+            restore_res?;
+            ensure!(
+                verify_pkt == orig_global_packet,
+                "failed to restore @@global.max_allowed_packet"
+            );
+            result
+        }
         .await;
-    let verify_pkt: u64 = mysql_root
-        .query_first("SELECT @@global.max_allowed_packet")
-        .await?
-        .unwrap_or(0);
-    drop(mysql_root);
-    mysql_root_pool.disconnect().await?;
 
-    restore_res?;
-    assert_eq!(verify_pkt, orig_global_packet);
-    result
+        let unlock_res = lock_conn
+            .query_drop("SELECT RELEASE_LOCK('bifrost_test_global_packet_lock')")
+            .await
+            .context("release MySQL global packet test lock");
+        drop(lock_conn);
+        lock_pool.disconnect().await?;
+        inner_res.and(unlock_res)
+    }
+    .await;
+
+    let teardown = teardown_isolated_environment(&env, &scope).await;
+    body_res.and(teardown)
 }
 
 async fn poc_bi_2_inner(
     env: &DualDbEnv,
+    scope: &IsolatedPocScope,
     mysql_root: &mut MySqlConn,
     orig_global_packet: u64,
 ) -> Result<()> {
+    let schema = scope.schema.as_str();
+    let pipeline_id = scope.pipeline_id.as_str();
+    let app_user = scope.app_user.as_str();
     let mut pg = env
         .pg_connect(&env.pg_admin_user, &env.pg_admin_password)
         .await?;
@@ -1515,13 +1663,13 @@ async fn poc_bi_2_inner(
              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
         )
         .await?;
-    let connector = mysql_fixture_connector(env).await?;
+    let connector = mysql_fixture_connector(env, scope).await?;
     let regular_table = connector
         .metadata()
-        .inspect_table(ISOLATED_SCHEMA, "poc_bi2_types")
+        .inspect_table(schema, "poc_bi2_types")
         .await?;
     let regular_scope = EventScope {
-        pipeline_id: PIPELINE_ID.into(),
+        pipeline_id: pipeline_id.into(),
         source_node_id: MYSQL_NODE_ID.into(),
         source_generation: 1,
     };
@@ -1534,23 +1682,23 @@ async fn poc_bi_2_inner(
         MappingFingerprint(regular_fp),
         PayloadConfig::default(),
     )?;
-    for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(ISOLATED_SCHEMA)? {
+    for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(schema)? {
         mysql_root.query_drop(ddl).await?;
     }
-    TriggerManager::new(ISOLATED_SCHEMA)?
+    TriggerManager::new(schema)?
         .with_bidirectional_capture(BidirectionalCapture {
             layout: regular_layout.clone(),
             peer_node_id: PG_NODE_ID.into(),
-            apply_username: APP_USER.into(),
+            apply_username: app_user.into(),
         })
         .install(mysql_root, &regular_table, &regular_scope)
         .await?;
-    let regular_reader = connector
-        .reader(MySql55ReaderConfig::new(ISOLATED_SCHEMA, 1).with_row_layout(regular_layout))?;
+    let regular_reader =
+        connector.reader(MySql55ReaderConfig::new(schema, 1).with_row_layout(regular_layout))?;
 
     // PostgreSQL 18.7 table + Trigger producing the EXACT SAME RowPayload bytes!
     pg.batch_execute(&format!(
-        "CREATE TABLE {ISOLATED_SCHEMA}.poc_bi2_types ( \
+        "CREATE TABLE {schema}.poc_bi2_types ( \
             id BIGINT PRIMARY KEY, \
             u_val NUMERIC(20, 0) NOT NULL, \
             dec_val NUMERIC(28, 8) NOT NULL, \
@@ -1562,7 +1710,7 @@ async fn poc_bi_2_inner(
             opt_txt VARCHAR(64) NULL, \
             opt_bin BYTEA NULL \
          ); \
-         CREATE TABLE {ISOLATED_SCHEMA}.sync_outbox_bi2 ( \
+         CREATE TABLE {schema}.sync_outbox_bi2 ( \
             id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
             table_name VARCHAR(128) NOT NULL, \
             op_type CHAR(1) NOT NULL, \
@@ -1571,7 +1719,7 @@ async fn poc_bi_2_inner(
             new_row_payload BYTEA NULL, \
             status SMALLINT NOT NULL DEFAULT 0 \
          ); \
-         CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi2_encode_inline(p_tag BYTEA, p_val BYTEA) \
+         CREATE OR REPLACE FUNCTION {schema}.fn_bi2_encode_inline(p_tag BYTEA, p_val BYTEA) \
          RETURNS BYTEA AS $$ \
          BEGIN \
            IF p_val IS NULL THEN \
@@ -1580,28 +1728,28 @@ async fn poc_bi_2_inner(
            RETURN p_tag || E'\\\\x01'::bytea || int4send(octet_length(p_val)) || p_val; \
          END; \
          $$ LANGUAGE plpgsql IMMUTABLE; \
-         CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi2_types_i() RETURNS TRIGGER AS $$ \
+         CREATE OR REPLACE FUNCTION {schema}.fn_bi2_types_i() RETURNS TRIGGER AS $$ \
          DECLARE \
            v_payload BYTEA; \
          BEGIN \
            v_payload := decode('01000a{regular_fp_hex_lower}', 'hex') \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x01', convert_to(NEW.id::text, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x02', convert_to(NEW.u_val::text, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x08', convert_to(NEW.dec_val::text, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x03', convert_to(NEW.txt_val, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x04', NEW.bin_val) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x05', convert_to(to_char(NEW.d_val, 'YYYY-MM-DD'), 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x06', convert_to(to_char(NEW.dt_val, 'YYYY-MM-DD HH24:MI:SS'), 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x07', CASE WHEN NEW.ts_val IS NULL THEN NULL ELSE convert_to(floor(extract(epoch FROM NEW.ts_val))::bigint::text, 'UTF8') END) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x03', CASE WHEN NEW.opt_txt IS NULL THEN NULL ELSE convert_to(NEW.opt_txt, 'UTF8') END) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x04', NEW.opt_bin); \
-           INSERT INTO {ISOLATED_SCHEMA}.sync_outbox_bi2 (table_name, op_type, new_row_payload) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x01', convert_to(NEW.id::text, 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x02', convert_to(NEW.u_val::text, 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x08', convert_to(NEW.dec_val::text, 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x03', convert_to(NEW.txt_val, 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x04', NEW.bin_val) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x05', convert_to(to_char(NEW.d_val, 'YYYY-MM-DD'), 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x06', convert_to(to_char(NEW.dt_val, 'YYYY-MM-DD HH24:MI:SS'), 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x07', CASE WHEN NEW.ts_val IS NULL THEN NULL ELSE convert_to(floor(extract(epoch FROM NEW.ts_val))::bigint::text, 'UTF8') END) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x03', CASE WHEN NEW.opt_txt IS NULL THEN NULL ELSE convert_to(NEW.opt_txt, 'UTF8') END) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x04', NEW.opt_bin); \
+           INSERT INTO {schema}.sync_outbox_bi2 (table_name, op_type, new_row_payload) \
            VALUES ('poc_bi2_types', 'I', v_payload); \
            RETURN NULL; \
          END; \
          $$ LANGUAGE plpgsql; \
-         CREATE TRIGGER trg_bi2_types_i AFTER INSERT ON {ISOLATED_SCHEMA}.poc_bi2_types \
-           FOR EACH ROW EXECUTE FUNCTION {ISOLATED_SCHEMA}.fn_bi2_types_i();"
+         CREATE TRIGGER trg_bi2_types_i AFTER INSERT ON {schema}.poc_bi2_types \
+           FOR EACH ROW EXECUTE FUNCTION {schema}.fn_bi2_types_i();"
     ))
     .await?;
 
@@ -1638,7 +1786,7 @@ async fn poc_bi_2_inner(
         .await?;
     pg.execute(
         &format!(
-            "INSERT INTO {ISOLATED_SCHEMA}.poc_bi2_types \
+            "INSERT INTO {schema}.poc_bi2_types \
              (id, u_val, dec_val, txt_val, bin_val, d_val, dt_val, ts_val, opt_txt, opt_bin) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
         ),
@@ -1679,7 +1827,7 @@ async fn poc_bi_2_inner(
         .await?;
     pg.execute(
         &format!(
-            "INSERT INTO {ISOLATED_SCHEMA}.poc_bi2_types \
+            "INSERT INTO {schema}.poc_bi2_types \
              (id, u_val, dec_val, txt_val, bin_val, d_val, dt_val, ts_val, opt_txt, opt_bin) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9)"
         ),
@@ -1702,7 +1850,7 @@ async fn poc_bi_2_inner(
         .await?;
     let pg_bytes_rows: Vec<Vec<u8>> = pg
         .query(
-            &format!("SELECT new_row_payload FROM {ISOLATED_SCHEMA}.sync_outbox_bi2 ORDER BY id"),
+            &format!("SELECT new_row_payload FROM {schema}.sync_outbox_bi2 ORDER BY id"),
             &[],
         )
         .await?
@@ -1778,8 +1926,8 @@ async fn poc_bi_2_inner(
     let decoded2 = decode_payload(&pg_bytes_rows[1], &regular_fp, &regular_tags, 65_536)?;
     assert_eq!(decoded1, expected_row1);
     assert_eq!(decoded2, expected_row2);
-    assert_ne!(decoded1.columns[8].value, decoded2.columns[8].value); // NULL != ""
-    assert_ne!(decoded1.columns[9].value, decoded2.columns[9].value); // NULL != b""
+    assert_ne!(decoded1.columns()[8].value, decoded2.columns()[8].value); // NULL != ""
+    assert_ne!(decoded1.columns()[9].value, decoded2.columns()[9].value); // NULL != b""
 
     let mut bad_fp = regular_fp;
     bad_fp[0] ^= 0xff;
@@ -1867,7 +2015,7 @@ async fn poc_bi_2_inner(
     // Install hybrid `external_digest` triggers (threshold = MAX_INLINE_ROW_BYTES = 65536).
     let table = connector
         .metadata()
-        .inspect_table(ISOLATED_SCHEMA, "poc_bi2_large")
+        .inspect_table(schema, "poc_bi2_large")
         .await?;
     let large_layout = MySql55RowLayout::new(
         &table,
@@ -1910,7 +2058,7 @@ async fn poc_bi_2_inner(
 
     // PostgreSQL 18.7 matching table + hybrid external_digest trigger.
     pg.batch_execute(&format!(
-        "CREATE TABLE {ISOLATED_SCHEMA}.poc_bi2_large ( \
+        "CREATE TABLE {schema}.poc_bi2_large ( \
             id BIGINT PRIMARY KEY, \
             row_ver BIGINT NOT NULL DEFAULT 1, \
             title VARCHAR(128) NOT NULL, \
@@ -1918,7 +2066,7 @@ async fn poc_bi_2_inner(
             big_text TEXT NULL, \
             big_blob BYTEA NULL \
          ); \
-         CREATE TABLE {ISOLATED_SCHEMA}.sync_outbox_bi2_large ( \
+         CREATE TABLE {schema}.sync_outbox_bi2_large ( \
             id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
             op_type CHAR(1) NOT NULL, \
             pk_id BIGINT NOT NULL, \
@@ -1927,7 +2075,7 @@ async fn poc_bi_2_inner(
             new_row_payload BYTEA NULL, \
             status SMALLINT NOT NULL DEFAULT 0 \
          ); \
-         CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi2_encode_hybrid(p_tag BYTEA, p_val BYTEA, p_limit INT) \
+         CREATE OR REPLACE FUNCTION {schema}.fn_bi2_encode_hybrid(p_tag BYTEA, p_val BYTEA, p_limit INT) \
          RETURNS BYTEA AS $$ \
          BEGIN \
            IF p_val IS NULL THEN \
@@ -1939,7 +2087,7 @@ async fn poc_bi_2_inner(
            END IF; \
          END; \
          $$ LANGUAGE plpgsql IMMUTABLE; \
-         CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi2_large_capture() RETURNS TRIGGER AS $$ \
+         CREATE OR REPLACE FUNCTION {schema}.fn_bi2_large_capture() RETURNS TRIGGER AS $$ \
          DECLARE \
            v_new BYTEA; \
          BEGIN \
@@ -1947,18 +2095,18 @@ async fn poc_bi_2_inner(
              RETURN NULL; \
            END IF; \
            v_new := decode('010005{large_fp_lower}', 'hex') \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x01', convert_to(NEW.id::text, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x03', convert_to(NEW.title, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_inline(E'\\\\x08', convert_to(NEW.amount::text, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_hybrid(E'\\\\x03', CASE WHEN NEW.big_text IS NULL THEN NULL ELSE convert_to(NEW.big_text, 'UTF8') END, {MAX_INLINE_ROW_BYTES}) \
-             || {ISOLATED_SCHEMA}.fn_bi2_encode_hybrid(E'\\\\x04', NEW.big_blob, {MAX_INLINE_ROW_BYTES}); \
-           INSERT INTO {ISOLATED_SCHEMA}.sync_outbox_bi2_large (op_type, pk_id, row_ver, new_row_payload) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x01', convert_to(NEW.id::text, 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x03', convert_to(NEW.title, 'UTF8')) \
+             || {schema}.fn_bi2_encode_inline(E'\\\\x08', convert_to(NEW.amount::text, 'UTF8')) \
+             || {schema}.fn_bi2_encode_hybrid(E'\\\\x03', CASE WHEN NEW.big_text IS NULL THEN NULL ELSE convert_to(NEW.big_text, 'UTF8') END, {MAX_INLINE_ROW_BYTES}) \
+             || {schema}.fn_bi2_encode_hybrid(E'\\\\x04', NEW.big_blob, {MAX_INLINE_ROW_BYTES}); \
+           INSERT INTO {schema}.sync_outbox_bi2_large (op_type, pk_id, row_ver, new_row_payload) \
            VALUES ('I', NEW.id, NEW.row_ver, v_new); \
            RETURN NULL; \
          END; \
          $$ LANGUAGE plpgsql; \
-         CREATE TRIGGER trg_bi2_large_i AFTER INSERT ON {ISOLATED_SCHEMA}.poc_bi2_large \
-           FOR EACH ROW EXECUTE FUNCTION {ISOLATED_SCHEMA}.fn_bi2_large_capture();"
+         CREATE TRIGGER trg_bi2_large_i AFTER INSERT ON {schema}.poc_bi2_large \
+           FOR EACH ROW EXECUTE FUNCTION {schema}.fn_bi2_large_capture();"
     ))
     .await?;
 
@@ -1981,11 +2129,8 @@ async fn poc_bi_2_inner(
     mysql_root
         .query_drop("SET GLOBAL max_allowed_packet = 8388608")
         .await?;
-    let writer_pool = env.mysql_pool_for(
-        &env.mysql_root_user,
-        &env.mysql_root_password,
-        Some(ISOLATED_SCHEMA),
-    );
+    let writer_pool =
+        env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, Some(schema));
     let mut mysql_writer = writer_pool.get_conn().await?;
     configure_mysql_session(&mut mysql_writer).await?;
     let writer_pkt: u64 = mysql_writer
@@ -2000,11 +2145,8 @@ async fn poc_bi_2_inner(
             "SET GLOBAL max_allowed_packet = {orig_global_packet}"
         ))
         .await?;
-    let reader_1m_pool = env.mysql_pool_for(
-        &env.mysql_root_user,
-        &env.mysql_root_password,
-        Some(ISOLATED_SCHEMA),
-    );
+    let reader_1m_pool =
+        env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, Some(schema));
     let mut mysql_reader_1m = reader_1m_pool.get_conn().await?;
     configure_mysql_session(&mut mysql_reader_1m).await?;
     let reader_pkt: u64 = mysql_reader_1m
@@ -2083,22 +2225,22 @@ async fn poc_bi_2_inner(
         MAX_INLINE_ROW_BYTES,
     )?;
     assert_eq!(
-        ev20_decoded.columns[1].value,
+        ev20_decoded.columns()[1].value,
         RowColumnValue::Inline(b"hybrid_large_row".to_vec())
     );
     assert_eq!(
-        ev20_decoded.columns[2].value,
+        ev20_decoded.columns()[2].value,
         RowColumnValue::Inline(b"999.95".to_vec())
     );
     assert_eq!(
-        ev20_decoded.columns[3].value,
+        ev20_decoded.columns()[3].value,
         RowColumnValue::ExternalDigest {
             byte_len: big_text_v1.len() as u64,
             sha256: big_text_v1_sha,
         }
     );
     assert_eq!(
-        ev20_decoded.columns[4].value,
+        ev20_decoded.columns()[4].value,
         RowColumnValue::ExternalDigest {
             byte_len: big_blob_v1.len() as u64,
             sha256: big_blob_v1_sha,
@@ -2156,7 +2298,7 @@ async fn poc_bi_2_inner(
     // the EXACT SAME byte-for-byte external_digest RowPayload!).
     pg.execute(
         &format!(
-            "INSERT INTO {ISOLATED_SCHEMA}.poc_bi2_large \
+            "INSERT INTO {schema}.poc_bi2_large \
              (id, row_ver, title, amount, big_text, big_blob) \
              VALUES ($1, $2, $3, $4, $5, $6)"
         ),
@@ -2173,7 +2315,7 @@ async fn poc_bi_2_inner(
     let pg_ev20_payload: Vec<u8> = pg
         .query_one(
             &format!(
-                "SELECT new_row_payload FROM {ISOLATED_SCHEMA}.sync_outbox_bi2_large WHERE pk_id = 20 LIMIT 1"
+                "SELECT new_row_payload FROM {schema}.sync_outbox_bi2_large WHERE pk_id = 20 LIMIT 1"
             ),
             &[],
         )
@@ -2187,6 +2329,7 @@ async fn poc_bi_2_inner(
     // Verify PG chunked read back also matches length + SHA-256!
     let pg_read_blob = pg_chunked_read_and_verify(
         &mut pg,
+        scope,
         &PgChunkReadSpec {
             row_id: 20,
             column_name: "big_blob",
@@ -2201,6 +2344,7 @@ async fn poc_bi_2_inner(
     assert_eq!(pg_read_blob, big_blob_v1);
     let pg_read_text = pg_chunked_read_and_verify(
         &mut pg,
+        scope,
         &PgChunkReadSpec {
             row_id: 20,
             column_name: "big_text",
@@ -2348,7 +2492,7 @@ async fn poc_bi_2_inner(
         "1-byte flip past 1 MiB in big_blob must detect ONLY `big_blob` changed"
     );
     assert_eq!(
-        u2_new.columns[4].value,
+        u2_new.columns()[4].value,
         RowColumnValue::ExternalDigest {
             byte_len: big_blob_v2.len() as u64,
             sha256: big_blob_v2_sha,
@@ -2436,7 +2580,7 @@ async fn poc_bi_2_inner(
     .await?;
     assert_eq!(e2_verified_blob, big_blob_v4);
     assert_eq!(
-        e2_new.columns[4].value,
+        e2_new.columns()[4].value,
         RowColumnValue::ExternalDigest {
             byte_len: big_blob_v4.len() as u64,
             sha256: big_blob_v4_sha,
@@ -2444,9 +2588,7 @@ async fn poc_bi_2_inner(
     );
     // Apply reconstructed batch to PG and ACK both e1 & e2 only after verified commit!
     pg.execute(
-        &format!(
-            "UPDATE {ISOLATED_SCHEMA}.poc_bi2_large SET row_ver = $1, big_blob = $2 WHERE id = $3"
-        ),
+        &format!("UPDATE {schema}.poc_bi2_large SET row_ver = $1, big_blob = $2 WHERE id = $3"),
         &[&(e2_ver as i64), &e2_verified_blob, &20i64],
     )
     .await?;
@@ -2514,7 +2656,7 @@ async fn poc_bi_2_inner(
     );
     let pg_row30: Option<i64> = pg
         .query_opt(
-            &format!("SELECT id FROM {ISOLATED_SCHEMA}.poc_bi2_large WHERE id = $1"),
+            &format!("SELECT id FROM {schema}.poc_bi2_large WHERE id = $1"),
             &[&30i64],
         )
         .await?
@@ -2671,7 +2813,7 @@ fn decode_account_row(fp: &[u8; 32], bytes: &[u8]) -> Result<AccountRow> {
     ];
     let payload = decode_payload(bytes, fp, &tags, 65_536)?;
     let as_str = |idx: usize| -> Result<Option<String>> {
-        match &payload.columns[idx].value {
+        match &payload.columns()[idx].value {
             RowColumnValue::Null => Ok(None),
             RowColumnValue::Inline(raw) => Ok(Some(String::from_utf8(raw.clone())?)),
             RowColumnValue::ExternalDigest { .. } => bail!("unexpected external digest"),
@@ -2705,6 +2847,7 @@ fn changed_account_columns(old_row: &AccountRow, new_row: &AccountRow) -> BTreeS
 
 fn deterministic_resolution_id(
     audit_key: &AuditKey,
+    scope: &IsolatedPocScope,
     table: &str,
     pk_id: i64,
     versions: (i64, i64, i64, i64),
@@ -2712,14 +2855,23 @@ fn deterministic_resolution_id(
 ) -> String {
     let (mysql_gen, mysql_ver, pg_gen, pg_ver) = versions;
     let input = format!(
-        "{PIPELINE_ID}|{table}|{pk_id}|{mysql_gen}:{mysql_ver}|{pg_gen}:{pg_ver}|{:?}|{:?}|{}",
-        policy.detect_type, policy.resolve_type, policy.preferred_node
+        "{}|{}|{}|{}:{}|{}:{}|{:?}|{:?}|{}",
+        scope.pipeline_id,
+        table,
+        pk_id,
+        mysql_gen,
+        mysql_ver,
+        pg_gen,
+        pg_ver,
+        policy.detect_type,
+        policy.resolve_type,
+        policy.preferred_node
     );
     hex_encode(&audit_key.resolution_id(input.as_bytes()))
 }
 
 fn redact_pk(audit_key: &AuditKey, table: &str, pk_id: i64) -> String {
-    let id = audit_key.redact(PIPELINE_ID, table, &pk_id.to_be_bytes());
+    let id = audit_key.redact(table, &pk_id.to_be_bytes());
     format!("pk_hmac_sha256:{}", hex_encode(id.as_bytes()))
 }
 
@@ -2911,6 +3063,7 @@ fn account_col_eq(a: &AccountRow, b: &AccountRow, col: &str) -> bool {
 
 async fn apply_repair_to_mysql(
     mysql: &mut MySqlConn,
+    scope: &IsolatedPocScope,
     pk_id: i64,
     row_opt: Option<&AccountRow>,
     new_mysql_ver: i64,
@@ -2988,14 +3141,28 @@ async fn apply_repair_to_mysql(
                     .await?;
             }
         }
-        mysql
-            .exec_drop(
-                "INSERT INTO sync_conflict_handoff (resolution_id, mysql_applied, pg_audit_synced) \
-                 VALUES (?, 1, 0) \
-                 ON DUPLICATE KEY UPDATE mysql_applied = 1",
-                (resolution_id,),
-            )
-            .await?;
+        if !resolution_id.starts_with("seed_") {
+            mysql
+                .exec_drop(
+                    "INSERT INTO sync_conflict_handoff ( \
+                        resolution_id, pipeline_id, direction, table_name, pk_id, \
+                        mysql_outbox_id, pg_outbox_id, mysql_generation, mysql_version, \
+                        pg_generation, pg_version, conflict_type, detect_type, resolve_type, \
+                        preferred_node, winner_node, changed_columns, resolved_op, \
+                        resolved_row_payload, lease_epoch, mysql_applied, pg_audit_synced \
+                     ) VALUES (?, ?, '', 'poc_bi3_accounts', ?, 0, 0, 1, ?, 1, ?, '', '', '', NULL, NULL, '', ?, NULL, 1, 1, 0) \
+                     ON DUPLICATE KEY UPDATE mysql_applied = 1",
+                    (
+                        resolution_id,
+                        scope.pipeline_id.as_str(),
+                        pk_id,
+                        new_mysql_ver,
+                        new_pg_ver,
+                        if row_opt.is_some() { "U" } else { "D" },
+                    ),
+                )
+                .await?;
+        }
         mysql.query_drop("COMMIT").await?;
         Ok(())
     }
@@ -3007,14 +3174,353 @@ async fn apply_repair_to_mysql(
     res
 }
 
+struct DurableHandoffInput<'a> {
+    resolution_id: &'a str,
+    direction: &'a str,
+    table_name: &'a str,
+    pk_id: i64,
+    mysql_outbox_id: u64,
+    pg_outbox_id: u64,
+    mysql_generation: i64,
+    mysql_version: i64,
+    pg_generation: i64,
+    pg_version: i64,
+    conflict_type: &'a str,
+    detect_type: &'a str,
+    resolve_type: &'a str,
+    preferred_node: Option<&'a str>,
+    winner_node: Option<&'a str>,
+    changed_columns: &'a str,
+    resolved_row: Option<&'a AccountRow>,
+    resolved_row_payload: Option<&'a [u8]>,
+    lease_epoch: i64,
+}
+
+async fn persist_mysql_repair_with_durable_handoff(
+    mysql: &mut MySqlConn,
+    scope: &IsolatedPocScope,
+    input: &DurableHandoffInput<'_>,
+) -> Result<()> {
+    apply_repair_to_mysql(
+        mysql,
+        scope,
+        input.pk_id,
+        input.resolved_row,
+        input.mysql_version,
+        input.pg_version,
+        input.resolution_id,
+    )
+    .await?;
+    mysql
+        .exec_drop(
+            "UPDATE sync_conflict_handoff SET \
+                pipeline_id = ?, direction = ?, table_name = ?, pk_id = ?, \
+                mysql_outbox_id = ?, pg_outbox_id = ?, mysql_generation = ?, mysql_version = ?, \
+                pg_generation = ?, pg_version = ?, conflict_type = ?, detect_type = ?, \
+                resolve_type = ?, preferred_node = ?, winner_node = ?, changed_columns = ?, \
+                resolved_op = ?, resolved_row_payload = ?, lease_epoch = ? \
+             WHERE resolution_id = ?",
+            mysql_async::Params::Positional(vec![
+                mysql_async::Value::from(scope.pipeline_id.as_str()),
+                mysql_async::Value::from(input.direction),
+                mysql_async::Value::from(input.table_name),
+                mysql_async::Value::from(input.pk_id),
+                mysql_async::Value::from(input.mysql_outbox_id),
+                mysql_async::Value::from(input.pg_outbox_id as i64),
+                mysql_async::Value::from(input.mysql_generation),
+                mysql_async::Value::from(input.mysql_version),
+                mysql_async::Value::from(input.pg_generation),
+                mysql_async::Value::from(input.pg_version),
+                mysql_async::Value::from(input.conflict_type),
+                mysql_async::Value::from(input.detect_type),
+                mysql_async::Value::from(input.resolve_type),
+                mysql_async::Value::from(input.preferred_node),
+                mysql_async::Value::from(input.winner_node),
+                mysql_async::Value::from(input.changed_columns),
+                mysql_async::Value::from(if input.resolved_row.is_some() {
+                    "U"
+                } else {
+                    "D"
+                }),
+                mysql_async::Value::from(input.resolved_row_payload),
+                mysql_async::Value::from(input.lease_epoch),
+                mysql_async::Value::from(input.resolution_id),
+            ]),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn recover_handoff_from_durable_records(
+    mysql: &mut MySqlConn,
+    pg: &mut PgClient,
+    scope: &IsolatedPocScope,
+    audit_key: &AuditKey,
+    acct_fp: &[u8; 32],
+    pk_id: i64,
+    active_lease_epoch: i64,
+) -> Result<()> {
+    let schema = scope.schema.as_str();
+    let pipeline_id = scope.pipeline_id.as_str();
+    let mut row: mysql_async::Row = mysql
+        .exec_first(
+            "SELECT h.resolution_id, h.direction, h.table_name, h.mysql_outbox_id, h.pg_outbox_id, \
+                    h.mysql_generation, h.mysql_version, h.pg_generation, h.pg_version, \
+                    h.conflict_type, h.detect_type, h.resolve_type, h.preferred_node, h.winner_node, \
+                    h.changed_columns, h.resolved_op, h.resolved_row_payload \
+             FROM sync_conflict_handoff AS h \
+             JOIN sync_outbox_bi3 AS o ON o.id = h.mysql_outbox_id \
+             WHERE h.pk_id = ? AND h.mysql_applied = 1 AND o.status = 0 \
+             ORDER BY h.resolution_id LIMIT 1",
+            (pk_id,),
+        )
+        .await?
+        .with_context(|| format!("missing durable handoff for pk_id={pk_id}"))?;
+    let resolution_id: String = row.take("resolution_id").context("resolution_id")?;
+    let direction: String = row.take("direction").context("direction")?;
+    let table_name: String = row.take("table_name").context("table_name")?;
+    let mysql_outbox_id: u64 = row.take("mysql_outbox_id").context("mysql_outbox_id")?;
+    let pg_outbox_id: i64 = row.take("pg_outbox_id").context("pg_outbox_id")?;
+    let mysql_generation: i64 = row.take("mysql_generation").context("mysql_generation")?;
+    let mysql_version: i64 = row.take("mysql_version").context("mysql_version")?;
+    let pg_generation: i64 = row.take("pg_generation").context("pg_generation")?;
+    let pg_version: i64 = row.take("pg_version").context("pg_version")?;
+    let conflict_type: String = row.take("conflict_type").context("conflict_type")?;
+    let detect_type: String = row.take("detect_type").context("detect_type")?;
+    let resolve_type: String = row.take("resolve_type").context("resolve_type")?;
+    let preferred_node: Option<String> = row.take("preferred_node").context("preferred_node")?;
+    let winner_node: Option<String> = row.take("winner_node").context("winner_node")?;
+    let changed_columns: String = row.take("changed_columns").context("changed_columns")?;
+    let resolved_op: String = row.take("resolved_op").context("resolved_op")?;
+    let resolved_row_payload: Option<Vec<u8>> = row
+        .take("resolved_row_payload")
+        .context("resolved_row_payload")?;
+
+    let m_outbox: Option<(u8, i64)> = mysql
+        .exec_first(
+            "SELECT status, capture_generation FROM sync_outbox_bi3 WHERE id = ?",
+            (mysql_outbox_id,),
+        )
+        .await?;
+    ensure!(
+        m_outbox == Some((0, mysql_generation)),
+        "MySQL outbox event must still be pending in the expected generation"
+    );
+    let p_outbox = pg
+        .query_opt(
+            &format!(
+                "SELECT status, capture_generation FROM {schema}.sync_outbox_bi3 WHERE id = $1"
+            ),
+            &[&pg_outbox_id],
+        )
+        .await?;
+    ensure!(
+        p_outbox
+            .as_ref()
+            .map(|r| (r.get::<_, i16>(0), r.get::<_, i64>(1)))
+            == Some((0, pg_generation)),
+        "PG outbox event must still be pending in the expected generation"
+    );
+
+    let live_pg_lease: i64 = pg
+        .query_one(
+            &format!(
+                "SELECT lease_epoch FROM {schema}.sync_pipeline_state_bi3 WHERE pipeline_id = $1"
+            ),
+            &[&pipeline_id],
+        )
+        .await?
+        .get(0);
+    ensure!(
+        live_pg_lease == active_lease_epoch,
+        "stale recovery lease epoch"
+    );
+
+    let recovered_row = match resolved_op.as_str() {
+        "U" => {
+            let wire = resolved_row_payload
+                .as_deref()
+                .context("durable handoff missing resolved_row_payload")?;
+            Some(decode_account_row(acct_fp, wire)?)
+        }
+        "D" => None,
+        other => bail!("unexpected durable resolved_op {other}"),
+    };
+
+    let audit = ConflictAuditEntry {
+        resolution_id: resolution_id.clone(),
+        direction,
+        redacted_pk: redact_pk(audit_key, &table_name, pk_id),
+        mysql_generation,
+        mysql_version,
+        pg_generation,
+        pg_version,
+        conflict_type,
+        detect_type,
+        resolve_type,
+        preferred_node,
+        winner_node,
+        resolution_status: "RESOLVED".into(),
+        mysql_repaired: true,
+        pg_repaired: true,
+        changed_columns,
+        operator_id: None,
+    };
+    apply_repair_to_pg_and_audit(
+        pg,
+        scope,
+        pk_id,
+        recovered_row.as_ref(),
+        mysql_version,
+        pg_version,
+        &audit,
+    )
+    .await?;
+
+    let confirmed = pg
+        .query_opt(
+            &format!(
+                "SELECT resolution_status, mysql_repaired, pg_repaired \
+                 FROM {schema}.sync_conflict_audit WHERE resolution_id = $1"
+            ),
+            &[&resolution_id],
+        )
+        .await?;
+    ensure!(
+        confirmed.as_ref().map(|r| (
+            r.get::<_, String>(0),
+            r.get::<_, bool>(1),
+            r.get::<_, bool>(2)
+        )) == Some(("RESOLVED".into(), true, true)),
+        "PG audit completion evidence missing after repair"
+    );
+    mysql
+        .exec_drop(
+            "UPDATE sync_conflict_handoff SET pg_audit_synced = 1, lease_epoch = ? WHERE resolution_id = ?",
+            (active_lease_epoch, &resolution_id),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn ack_recovered_conflict(
+    mysql: &mut MySqlConn,
+    pg: &mut PgClient,
+    scope: &IsolatedPocScope,
+    resolution_id: &str,
+    lease_epoch: i64,
+    expected_generation: i64,
+) -> Result<()> {
+    let schema = scope.schema.as_str();
+    let pipeline_id = scope.pipeline_id.as_str();
+    let handoff: Option<(u64, i64, i64, i64, u8, u8)> = mysql
+        .exec_first(
+            "SELECT mysql_outbox_id, pg_outbox_id, mysql_generation, pg_generation, \
+                    mysql_applied, pg_audit_synced \
+             FROM sync_conflict_handoff WHERE resolution_id = ?",
+            (resolution_id,),
+        )
+        .await?;
+    let (m_id, p_id, m_gen, p_gen, m_applied, pg_synced) =
+        handoff.context("missing handoff record for ACK")?;
+    ensure!(
+        m_applied == 1 && pg_synced == 1,
+        "cannot ACK conflict before handoff and PG audit completion"
+    );
+    ensure!(
+        m_gen == expected_generation && p_gen == expected_generation,
+        "generation mismatch blocks ACK"
+    );
+
+    let mysql_lease: Option<(i64, i64)> = mysql
+        .exec_first(
+            "SELECT source_generation, lease_epoch FROM sync_pipeline_state_bi3 WHERE pipeline_id = ?",
+            (pipeline_id,),
+        )
+        .await?;
+    ensure!(
+        mysql_lease == Some((expected_generation, lease_epoch)),
+        "stale MySQL lease or generation blocks ACK"
+    );
+    let pg_lease = pg
+        .query_one(
+            &format!(
+                "SELECT source_generation, lease_epoch FROM {schema}.sync_pipeline_state_bi3 \
+                 WHERE pipeline_id = $1"
+            ),
+            &[&pipeline_id],
+        )
+        .await?;
+    ensure!(
+        (pg_lease.get::<_, i64>(0), pg_lease.get::<_, i64>(1))
+            == (expected_generation, lease_epoch),
+        "stale PG lease or generation blocks ACK"
+    );
+
+    let audit = pg
+        .query_opt(
+            &format!(
+                "SELECT resolution_status, mysql_repaired, pg_repaired \
+                 FROM {schema}.sync_conflict_audit WHERE resolution_id = $1"
+            ),
+            &[&resolution_id],
+        )
+        .await?;
+    ensure!(
+        audit.as_ref().map(|r| (
+            r.get::<_, String>(0),
+            r.get::<_, bool>(1),
+            r.get::<_, bool>(2)
+        )) == Some(("RESOLVED".into(), true, true)),
+        "PG conflict audit completion proof required before ACK"
+    );
+
+    let pg_updated = pg
+        .execute(
+            &format!(
+                "UPDATE {schema}.sync_outbox_bi3 SET status = 1 \
+                 WHERE id = $1 AND capture_generation = $2 AND status = 0"
+            ),
+            &[&p_id, &expected_generation],
+        )
+        .await?;
+    ensure!(pg_updated == 1, "PG outbox ACK did not match active row");
+    mysql
+        .exec_drop(
+            "UPDATE sync_outbox_bi3 AS o \
+             JOIN sync_conflict_handoff AS h ON h.resolution_id = ? \
+             JOIN sync_pipeline_state_bi3 AS s ON s.pipeline_id = h.pipeline_id \
+             SET o.status = 1 \
+             WHERE o.id = ? AND o.capture_generation = ? AND o.status = 0 \
+               AND h.mysql_applied = 1 AND h.pg_audit_synced = 1 \
+               AND s.lease_epoch = ? AND s.source_generation = ?",
+            (
+                resolution_id,
+                m_id,
+                expected_generation,
+                lease_epoch,
+                expected_generation,
+            ),
+        )
+        .await?;
+    ensure!(
+        mysql.affected_rows() == 1,
+        "MySQL outbox ACK did not match active row"
+    );
+    Ok(())
+}
+
 async fn apply_repair_to_pg_and_audit(
     pg: &mut PgClient,
+    scope: &IsolatedPocScope,
     pk_id: i64,
     row_opt: Option<&AccountRow>,
     new_mysql_ver: i64,
     new_pg_ver: i64,
     audit: &ConflictAuditEntry,
 ) -> Result<()> {
+    let schema = scope.schema.as_str();
+    let pipeline_id = scope.pipeline_id.as_str();
     let tx = pg.transaction().await?;
     tx.batch_execute("SET LOCAL bifrost.applying = 'on'")
         .await?;
@@ -3026,7 +3532,7 @@ async fn apply_repair_to_pg_and_audit(
 
     if audit.resolution_status == "RESOLVED" {
         let baseline = tx.query_opt(
-            &format!("SELECT mysql_ver, pg_ver FROM {ISOLATED_SCHEMA}.sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = $1 FOR UPDATE"),
+            &format!("SELECT mysql_ver, pg_ver FROM {schema}.sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = $1 FOR UPDATE"),
             &[&pk_id],
         ).await?;
         ensure!(
@@ -3039,7 +3545,7 @@ async fn apply_repair_to_pg_and_audit(
             Some(row) => {
                 tx.execute(
                     &format!(
-                        "INSERT INTO {ISOLATED_SCHEMA}.poc_bi3_accounts \
+                        "INSERT INTO {schema}.poc_bi3_accounts \
                          (id, owner_name, balance, status, note) VALUES ($1, $2, $3, $4, $5) \
                          ON CONFLICT (id) DO UPDATE SET \
                            owner_name = EXCLUDED.owner_name, \
@@ -3058,7 +3564,7 @@ async fn apply_repair_to_pg_and_audit(
                 .await?;
                 tx.execute(
                     &format!(
-                        "INSERT INTO {ISOLATED_SCHEMA}.sync_row_state_bi3 \
+                        "INSERT INTO {schema}.sync_row_state_bi3 \
                          (table_name, pk_id, mysql_ver, pg_ver, is_tombstone) \
                          VALUES ('poc_bi3_accounts', $1, $2, $3, FALSE) \
                          ON CONFLICT (table_name, pk_id) DO UPDATE SET \
@@ -3072,13 +3578,13 @@ async fn apply_repair_to_pg_and_audit(
             }
             None => {
                 tx.execute(
-                    &format!("DELETE FROM {ISOLATED_SCHEMA}.poc_bi3_accounts WHERE id = $1"),
+                    &format!("DELETE FROM {schema}.poc_bi3_accounts WHERE id = $1"),
                     &[&pk_id],
                 )
                 .await?;
                 tx.execute(
                     &format!(
-                        "INSERT INTO {ISOLATED_SCHEMA}.sync_row_state_bi3 \
+                        "INSERT INTO {schema}.sync_row_state_bi3 \
                          (table_name, pk_id, mysql_ver, pg_ver, is_tombstone) \
                          VALUES ('poc_bi3_accounts', $1, $2, $3, TRUE) \
                          ON CONFLICT (table_name, pk_id) DO UPDATE SET \
@@ -3096,7 +3602,7 @@ async fn apply_repair_to_pg_and_audit(
     // Idempotent UPSERT into unified PG `sync_conflict_audit` keyed by `resolution_id` (SPEC §3.8.3).
     tx.execute(
         &format!(
-            "INSERT INTO {ISOLATED_SCHEMA}.sync_conflict_audit ( \
+            "INSERT INTO {schema}.sync_conflict_audit ( \
                 resolution_id, pipeline_id, direction, table_name, redacted_pk, \
                 mysql_node_id, mysql_generation, mysql_version, \
                 pg_node_id, pg_generation, pg_version, \
@@ -3110,12 +3616,12 @@ async fn apply_repair_to_pg_and_audit(
                 resolution_status = EXCLUDED.resolution_status, \
                 mysql_repaired = EXCLUDED.mysql_repaired, \
                 pg_repaired = EXCLUDED.pg_repaired, \
-                operator_id = COALESCE(EXCLUDED.operator_id, {ISOLATED_SCHEMA}.sync_conflict_audit.operator_id), \
+                operator_id = COALESCE(EXCLUDED.operator_id, {schema}.sync_conflict_audit.operator_id), \
                 updated_at = NOW()"
         ),
         &[
             &audit.resolution_id,
-            &PIPELINE_ID,
+            &pipeline_id,
             &audit.direction,
             &"poc_bi3_accounts",
             &audit.redacted_pk,
@@ -3182,12 +3688,17 @@ async fn fetch_mysql_account(conn: &mut MySqlConn, id: i64) -> Result<Option<Acc
     )
 }
 
-async fn fetch_pg_account(pg: &PgClient, id: i64) -> Result<Option<AccountRow>> {
+async fn fetch_pg_account(
+    pg: &PgClient,
+    scope: &IsolatedPocScope,
+    id: i64,
+) -> Result<Option<AccountRow>> {
     let row = pg
         .query_opt(
             &format!(
                 "SELECT id, owner_name, balance, status, note \
-                 FROM {ISOLATED_SCHEMA}.poc_bi3_accounts WHERE id = $1"
+                 FROM {}.poc_bi3_accounts WHERE id = $1",
+                scope.schema
             ),
             &[&id],
         )
@@ -3204,10 +3715,21 @@ async fn fetch_pg_account(pg: &PgClient, id: i64) -> Result<Option<AccountRow>> 
 async fn seed_converged_account(
     mysql: &mut MySqlConn,
     pg: &mut PgClient,
+    scope: &IsolatedPocScope,
     row: &AccountRow,
 ) -> Result<()> {
+    let schema = scope.schema.as_str();
     // Seed directly with loopback suppression so both sides start at baseline (mysql_ver=1, pg_ver=0).
-    apply_repair_to_mysql(mysql, row.id, Some(row), 1, 0, &format!("seed_{}", row.id)).await?;
+    apply_repair_to_mysql(
+        mysql,
+        scope,
+        row.id,
+        Some(row),
+        1,
+        0,
+        &format!("seed_{}", row.id),
+    )
+    .await?;
     let tx = pg.transaction().await?;
     tx.batch_execute("SET LOCAL bifrost.applying = 'on'")
         .await?;
@@ -3218,7 +3740,7 @@ async fn seed_converged_account(
     .await?;
     tx.execute(
         &format!(
-            "INSERT INTO {ISOLATED_SCHEMA}.poc_bi3_accounts \
+            "INSERT INTO {schema}.poc_bi3_accounts \
              (id, owner_name, balance, status, note) VALUES ($1, $2, $3, $4, $5)"
         ),
         &[
@@ -3232,7 +3754,7 @@ async fn seed_converged_account(
     .await?;
     tx.execute(
         &format!(
-            "INSERT INTO {ISOLATED_SCHEMA}.sync_row_state_bi3 \
+            "INSERT INTO {schema}.sync_row_state_bi3 \
              (table_name, pk_id, mysql_ver, pg_ver, is_tombstone) \
              VALUES ('poc_bi3_accounts', $1, 1, 0, FALSE)"
         ),
@@ -3287,14 +3809,20 @@ async fn poll_mysql_bi3_event(conn: &mut MySqlConn, fp: &[u8; 32], pk_id: i64) -
     })
 }
 
-async fn poll_pg_bi3_event(pg: &PgClient, fp: &[u8; 32], pk_id: i64) -> Result<Bi3Event> {
+async fn poll_pg_bi3_event(
+    pg: &PgClient,
+    scope: &IsolatedPocScope,
+    fp: &[u8; 32],
+    pk_id: i64,
+) -> Result<Bi3Event> {
     let r = pg
         .query_one(
             &format!(
                 "SELECT id, op_type, base_mysql_ver, base_pg_ver, event_ver, captured_utc_sec, \
                  old_row_payload, new_row_payload \
-                 FROM {ISOLATED_SCHEMA}.sync_outbox_bi3 \
-                 WHERE pk_id = $1 AND status = 0 ORDER BY id DESC LIMIT 1"
+                 FROM {}.sync_outbox_bi3 \
+                 WHERE pk_id = $1 AND status = 0 ORDER BY id DESC LIMIT 1",
+                scope.schema
             ),
             &[&pk_id],
         )
@@ -3325,21 +3853,38 @@ async fn poll_pg_bi3_event(pg: &PgClient, fp: &[u8; 32], pk_id: i64) -> Result<B
 
 #[tokio::test]
 async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Result<()> {
+    let env = DualDbEnv::from_env();
+    let scope = IsolatedPocScope::new("bi3");
+    setup_isolated_environment(&env, &scope).await?;
+    let env_task = env.clone();
+    let scope_task = scope.clone();
+    let res = match tokio::spawn(async move { poc_bi_3_inner(&env_task, &scope_task).await }).await
+    {
+        Ok(inner) => inner,
+        Err(join_err) => Err(anyhow!("poc_bi_3 panicked: {join_err}")),
+    };
+    let teardown = teardown_isolated_environment(&env, &scope).await;
+    res.and(teardown)
+}
+
+async fn poc_bi_3_inner(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()> {
     use ring::rand::{SecureRandom, SystemRandom};
+    let schema = scope.schema.as_str();
+    let pipeline_id = scope.pipeline_id.as_str();
     let mut audit_secret = [0; 32];
     SystemRandom::new()
         .fill(&mut audit_secret)
         .map_err(|_| anyhow!("failed to provision PoC audit key"))?;
-    let audit_key = AuditKey::new(&audit_secret);
-    let _guard = db_lock().lock().await;
-    let env = DualDbEnv::from_env();
-    reset_isolated_environment(&env).await?;
-
-    let mysql_pool = env.mysql_pool_for(
-        &env.mysql_root_user,
-        &env.mysql_root_password,
-        Some(ISOLATED_SCHEMA),
+    let audit_key = AuditKey::for_pipeline(&audit_secret, pipeline_id)?;
+    let cross_pipeline_key = AuditKey::for_pipeline(&audit_secret, "unrelated-pipeline")?;
+    ensure!(
+        audit_key.redact("poc_bi3_accounts", &3001_i64.to_be_bytes())
+            != cross_pipeline_key.redact("poc_bi3_accounts", &3001_i64.to_be_bytes()),
+        "AuditKey must derive distinct isolated keys per pipeline"
     );
+
+    let mysql_pool =
+        env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, Some(schema));
     let mut mysql = mysql_pool.get_conn().await?;
     configure_mysql_session(&mut mysql).await?;
     let mut pg = env
@@ -3399,17 +3944,52 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         .query_drop(
             "CREATE TABLE sync_conflict_handoff ( \
                 resolution_id VARCHAR(128) NOT NULL, \
+                pipeline_id VARCHAR(128) NOT NULL, \
+                direction VARCHAR(32) NOT NULL, \
+                table_name VARCHAR(128) NOT NULL, \
+                pk_id BIGINT NOT NULL, \
+                mysql_outbox_id BIGINT UNSIGNED NOT NULL, \
+                pg_outbox_id BIGINT NOT NULL, \
+                mysql_generation BIGINT NOT NULL, \
+                mysql_version BIGINT NOT NULL, \
+                pg_generation BIGINT NOT NULL, \
+                pg_version BIGINT NOT NULL, \
+                conflict_type VARCHAR(64) NOT NULL, \
+                detect_type VARCHAR(64) NOT NULL, \
+                resolve_type VARCHAR(64) NOT NULL, \
+                preferred_node VARCHAR(128) NULL, \
+                winner_node VARCHAR(128) NULL, \
+                changed_columns TEXT NOT NULL, \
+                resolved_op CHAR(1) CHARACTER SET ascii NOT NULL, \
+                resolved_row_payload LONGBLOB NULL, \
+                lease_epoch BIGINT NOT NULL DEFAULT 1, \
                 mysql_applied TINYINT(1) NOT NULL DEFAULT 0, \
                 pg_audit_synced TINYINT(1) NOT NULL DEFAULT 0, \
                 PRIMARY KEY (resolution_id) \
              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
         )
         .await?;
+    mysql
+        .query_drop(
+            "CREATE TABLE sync_pipeline_state_bi3 ( \
+                pipeline_id VARCHAR(128) NOT NULL, \
+                source_generation BIGINT NOT NULL, \
+                lease_epoch BIGINT NOT NULL, \
+                PRIMARY KEY (pipeline_id) \
+             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+        )
+        .await?;
+    mysql
+        .exec_drop(
+            "INSERT INTO sync_pipeline_state_bi3 (pipeline_id, source_generation, lease_epoch) VALUES (?, 1, 1)",
+            (pipeline_id,),
+        )
+        .await?;
 
-    let connector = mysql_fixture_connector(&env).await?;
+    let connector = mysql_fixture_connector(env, scope).await?;
     let table = connector
         .metadata()
-        .inspect_table(ISOLATED_SCHEMA, "poc_bi3_accounts")
+        .inspect_table(schema, "poc_bi3_accounts")
         .await?;
     let layout = MySql55RowLayout::new(
         &table,
@@ -3459,14 +4039,14 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
 
     // Setup zero-intrusion business table + sync_row_state + outbox + unified `sync_conflict_audit` on PG 18.
     pg.batch_execute(&format!(
-        "CREATE TABLE {ISOLATED_SCHEMA}.poc_bi3_accounts ( \
+        "CREATE TABLE {schema}.poc_bi3_accounts ( \
             id BIGINT PRIMARY KEY, \
             owner_name VARCHAR(128) NOT NULL, \
             balance NUMERIC(18, 2) NOT NULL, \
             status VARCHAR(32) NOT NULL, \
             note VARCHAR(255) NULL \
          ); \
-         CREATE TABLE {ISOLATED_SCHEMA}.sync_row_state_bi3 ( \
+         CREATE TABLE {schema}.sync_row_state_bi3 ( \
             table_name VARCHAR(128) NOT NULL, \
             pk_id BIGINT NOT NULL, \
             mysql_ver BIGINT NOT NULL DEFAULT 0, \
@@ -3474,7 +4054,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
             is_tombstone BOOLEAN NOT NULL DEFAULT FALSE, \
             PRIMARY KEY (table_name, pk_id) \
          ); \
-         CREATE TABLE {ISOLATED_SCHEMA}.sync_outbox_bi3 ( \
+         CREATE TABLE {schema}.sync_outbox_bi3 ( \
             id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
             op_type CHAR(1) NOT NULL, \
             origin_node_id VARCHAR(128) NOT NULL, \
@@ -3488,7 +4068,14 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
             new_row_payload BYTEA NULL, \
             status SMALLINT NOT NULL DEFAULT 0 \
          ); \
-         CREATE TABLE {ISOLATED_SCHEMA}.sync_conflict_audit ( \
+         CREATE TABLE {schema}.sync_pipeline_state_bi3 ( \
+            pipeline_id VARCHAR(128) PRIMARY KEY, \
+            source_generation BIGINT NOT NULL, \
+            lease_epoch BIGINT NOT NULL \
+         ); \
+         INSERT INTO {schema}.sync_pipeline_state_bi3 (pipeline_id, source_generation, lease_epoch) \
+         VALUES ('{pipeline_id}', 1, 1); \
+         CREATE TABLE {schema}.sync_conflict_audit ( \
             resolution_id VARCHAR(128) PRIMARY KEY, \
             pipeline_id VARCHAR(128) NOT NULL, \
             direction VARCHAR(32) NOT NULL, \
@@ -3513,25 +4100,25 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() \
          ); \
-         CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi3_enc_col(p_tag BYTEA, p_val BYTEA) \
+         CREATE OR REPLACE FUNCTION {schema}.fn_bi3_enc_col(p_tag BYTEA, p_val BYTEA) \
          RETURNS BYTEA AS $$ \
          BEGIN \
            IF p_val IS NULL THEN RETURN p_tag || E'\\\\x00'::bytea || int4send(0); END IF; \
            RETURN p_tag || E'\\\\x01'::bytea || int4send(octet_length(p_val)) || p_val; \
          END; \
          $$ LANGUAGE plpgsql IMMUTABLE; \
-         CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi3_enc_row(p_r {ISOLATED_SCHEMA}.poc_bi3_accounts) \
+         CREATE OR REPLACE FUNCTION {schema}.fn_bi3_enc_row(p_r {schema}.poc_bi3_accounts) \
          RETURNS BYTEA AS $$ \
          BEGIN \
            RETURN decode('010005{acct_fp_lower}', 'hex') \
-             || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x01', convert_to(p_r.id::text, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x03', convert_to(p_r.owner_name, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x08', convert_to(p_r.balance::text, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x03', convert_to(p_r.status, 'UTF8')) \
-             || {ISOLATED_SCHEMA}.fn_bi3_enc_col(E'\\\\x03', CASE WHEN p_r.note IS NULL THEN NULL ELSE convert_to(p_r.note, 'UTF8') END); \
+             || {schema}.fn_bi3_enc_col(E'\\\\x01', convert_to(p_r.id::text, 'UTF8')) \
+             || {schema}.fn_bi3_enc_col(E'\\\\x03', convert_to(p_r.owner_name, 'UTF8')) \
+             || {schema}.fn_bi3_enc_col(E'\\\\x08', convert_to(p_r.balance::text, 'UTF8')) \
+             || {schema}.fn_bi3_enc_col(E'\\\\x03', convert_to(p_r.status, 'UTF8')) \
+             || {schema}.fn_bi3_enc_col(E'\\\\x03', CASE WHEN p_r.note IS NULL THEN NULL ELSE convert_to(p_r.note, 'UTF8') END); \
          END; \
          $$ LANGUAGE plpgsql IMMUTABLE; \
-         CREATE OR REPLACE FUNCTION {ISOLATED_SCHEMA}.fn_bi3_capture() RETURNS TRIGGER AS $$ \
+         CREATE OR REPLACE FUNCTION {schema}.fn_bi3_capture() RETURNS TRIGGER AS $$ \
          DECLARE \
            v_mver BIGINT := 0; \
            v_pver BIGINT := 0; \
@@ -3548,22 +4135,22 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
            END IF; \
            IF TG_OP = 'UPDATE' THEN \
              v_pk := NEW.id; v_op := 'U'; \
-             v_old := {ISOLATED_SCHEMA}.fn_bi3_enc_row(OLD); \
-             v_new := {ISOLATED_SCHEMA}.fn_bi3_enc_row(NEW); \
+             v_old := {schema}.fn_bi3_enc_row(OLD); \
+             v_new := {schema}.fn_bi3_enc_row(NEW); \
            ELSIF TG_OP = 'DELETE' THEN \
              v_pk := OLD.id; v_op := 'D'; v_tomb := TRUE; \
-             v_old := {ISOLATED_SCHEMA}.fn_bi3_enc_row(OLD); \
+             v_old := {schema}.fn_bi3_enc_row(OLD); \
            ELSE \
              RETURN NULL; \
            END IF; \
            SELECT COALESCE(MAX(mysql_ver), 0), COALESCE(MAX(pg_ver), 0) INTO v_mver, v_pver \
-           FROM {ISOLATED_SCHEMA}.sync_row_state_bi3 \
+           FROM {schema}.sync_row_state_bi3 \
            WHERE table_name = 'poc_bi3_accounts' AND pk_id = v_pk; \
-           INSERT INTO {ISOLATED_SCHEMA}.sync_row_state_bi3 (table_name, pk_id, mysql_ver, pg_ver, is_tombstone) \
+           INSERT INTO {schema}.sync_row_state_bi3 (table_name, pk_id, mysql_ver, pg_ver, is_tombstone) \
            VALUES ('poc_bi3_accounts', v_pk, v_mver, v_pver + 1, v_tomb) \
            ON CONFLICT (table_name, pk_id) DO UPDATE SET pg_ver = v_pver + 1, is_tombstone = v_tomb; \
            v_ts := CASE WHEN v_force_ts IS NOT NULL THEN v_force_ts::bigint ELSE floor(extract(epoch FROM clock_timestamp()))::bigint END; \
-           INSERT INTO {ISOLATED_SCHEMA}.sync_outbox_bi3 ( \
+           INSERT INTO {schema}.sync_outbox_bi3 ( \
              op_type, origin_node_id, pk_id, base_mysql_ver, base_pg_ver, event_ver, \
              captured_utc_sec, old_row_payload, new_row_payload, status \
            ) VALUES ( \
@@ -3573,8 +4160,8 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
          END; \
          $$ LANGUAGE plpgsql; \
          CREATE TRIGGER trg_bi3_capture \
-           AFTER UPDATE OR DELETE ON {ISOLATED_SCHEMA}.poc_bi3_accounts \
-           FOR EACH ROW EXECUTE FUNCTION {ISOLATED_SCHEMA}.fn_bi3_capture();"
+           AFTER UPDATE OR DELETE ON {schema}.poc_bi3_accounts \
+           FOR EACH ROW EXECUTE FUNCTION {schema}.fn_bi3_capture();"
     ))
     .await?;
 
@@ -3593,7 +4180,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     // Scenario 3A: Field-level merge (`use_changed_data`) -> MySQL modifies col A,
     // PG modifies col B -> both preserved and converged!
     // ------------------------------------------------------------------------
-    seed_converged_account(&mut mysql, &mut pg, &sample_acct).await?;
+    seed_converged_account(&mut mysql, &mut pg, scope, &sample_acct).await?;
     mysql
         .exec_drop(
             "UPDATE poc_bi3_accounts SET balance = ? WHERE id = ?",
@@ -3601,13 +4188,13 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.poc_bi3_accounts SET status = $1 WHERE id = $2"),
+        &format!("UPDATE {schema}.poc_bi3_accounts SET status = $1 WHERE id = $2"),
         &[&"VIP", &3001i64],
     )
     .await?;
 
     let m_ev_3a = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3001).await?;
-    let p_ev_3a = poll_pg_bi3_event(&pg, &acct_fp, 3001).await?;
+    let p_ev_3a = poll_pg_bi3_event(&pg, scope, &acct_fp, 3001).await?;
     let policy_mysql_pref = parse_and_validate_conflict_policy(
         "use_changed_data",
         "node_priority",
@@ -3631,6 +4218,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
 
     let res_id_3a = deterministic_resolution_id(
         &audit_key,
+        scope,
         "poc_bi3_accounts",
         3001,
         (1, m_ev_3a.event_ver, 1, p_ev_3a.event_ver),
@@ -3638,6 +4226,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     );
     apply_repair_to_mysql(
         &mut mysql,
+        scope,
         3001,
         Some(&merged_3a),
         m_ev_3a.event_ver,
@@ -3647,6 +4236,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     .await?;
     apply_repair_to_pg_and_audit(
         &mut pg,
+        scope,
         3001,
         Some(&merged_3a),
         m_ev_3a.event_ver,
@@ -3679,7 +4269,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
+        &format!("UPDATE {schema}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
         &[&(p_ev_3a.outbox_id as i64)],
     )
     .await?;
@@ -3687,7 +4277,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         fetch_mysql_account(&mut mysql, 3001).await?,
         Some(merged_3a.clone())
     );
-    assert_eq!(fetch_pg_account(&pg, 3001).await?, Some(merged_3a));
+    assert_eq!(fetch_pg_account(&pg, scope, 3001).await?, Some(merged_3a));
     println!(
         "[PoC-BI-3A] Field-level merge (use_changed_data): MySQL balance=250.50 + PG status='VIP' both preserved and converged (PASS)"
     );
@@ -3704,7 +4294,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         status: "OPEN".into(),
         note: Some("v1".into()),
     };
-    seed_converged_account(&mut mysql, &mut pg, &acct_3b1).await?;
+    seed_converged_account(&mut mysql, &mut pg, scope, &acct_3b1).await?;
     mysql
         .exec_drop(
             "UPDATE poc_bi3_accounts SET balance = ?, note = ? WHERE id = ?",
@@ -3712,15 +4302,13 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!(
-            "UPDATE {ISOLATED_SCHEMA}.poc_bi3_accounts SET balance = $1, status = $2 WHERE id = $3"
-        ),
+        &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1, status = $2 WHERE id = $3"),
         &[&Decimal::new(33300, 2), &"HOLD", &3002i64],
     )
     .await?;
 
     let m_ev_3b1 = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3002).await?;
-    let p_ev_3b1 = poll_pg_bi3_event(&pg, &acct_fp, 3002).await?;
+    let p_ev_3b1 = poll_pg_bi3_event(&pg, scope, &acct_fp, 3002).await?;
     let ResolvedOutcome::ConvergedRow {
         row: win_3b1,
         winner_node: winner_3b1,
@@ -3736,6 +4324,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     assert_eq!(win_3b1.status, "HOLD"); // PG independent col kept!
     let res_id_3b1 = deterministic_resolution_id(
         &audit_key,
+        scope,
         "poc_bi3_accounts",
         3002,
         (1, m_ev_3b1.event_ver, 1, p_ev_3b1.event_ver),
@@ -3743,6 +4332,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     );
     apply_repair_to_mysql(
         &mut mysql,
+        scope,
         3002,
         Some(&win_3b1),
         m_ev_3b1.event_ver,
@@ -3752,6 +4342,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     .await?;
     apply_repair_to_pg_and_audit(
         &mut pg,
+        scope,
         3002,
         Some(&win_3b1),
         m_ev_3b1.event_ver,
@@ -3784,7 +4375,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
+        &format!("UPDATE {schema}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
         &[&(p_ev_3b1.outbox_id as i64)],
     )
     .await?;
@@ -3792,7 +4383,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         fetch_mysql_account(&mut mysql, 3002).await?,
         Some(win_3b1.clone())
     );
-    assert_eq!(fetch_pg_account(&pg, 3002).await?, Some(win_3b1));
+    assert_eq!(fetch_pg_account(&pg, scope, 3002).await?, Some(win_3b1));
 
     // 3B-2: PG preferred (`preferred_node = "pg_target"`).
     let policy_pg_pref = parse_and_validate_conflict_policy(
@@ -3809,7 +4400,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         status: "OPEN".into(),
         note: Some("v1".into()),
     };
-    seed_converged_account(&mut mysql, &mut pg, &acct_3b2).await?;
+    seed_converged_account(&mut mysql, &mut pg, scope, &acct_3b2).await?;
     mysql
         .exec_drop(
             "UPDATE poc_bi3_accounts SET balance = ? WHERE id = ?",
@@ -3817,12 +4408,12 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+        &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
         &[&Decimal::new(11100, 2), &3003i64],
     )
     .await?;
     let m_ev_3b2 = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3003).await?;
-    let p_ev_3b2 = poll_pg_bi3_event(&pg, &acct_fp, 3003).await?;
+    let p_ev_3b2 = poll_pg_bi3_event(&pg, scope, &acct_fp, 3003).await?;
     let ResolvedOutcome::ConvergedRow {
         row: win_3b2,
         winner_node: winner_3b2,
@@ -3836,6 +4427,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     assert_eq!(win_3b2.balance, Decimal::new(11100, 2));
     let res_id_3b2 = deterministic_resolution_id(
         &audit_key,
+        scope,
         "poc_bi3_accounts",
         3003,
         (1, m_ev_3b2.event_ver, 1, p_ev_3b2.event_ver),
@@ -3843,6 +4435,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     );
     apply_repair_to_mysql(
         &mut mysql,
+        scope,
         3003,
         Some(&win_3b2),
         m_ev_3b2.event_ver,
@@ -3852,6 +4445,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     .await?;
     apply_repair_to_pg_and_audit(
         &mut pg,
+        scope,
         3003,
         Some(&win_3b2),
         m_ev_3b2.event_ver,
@@ -3884,7 +4478,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
+        &format!("UPDATE {schema}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
         &[&(p_ev_3b2.outbox_id as i64)],
     )
     .await?;
@@ -3892,7 +4486,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         fetch_mysql_account(&mut mysql, 3003).await?,
         Some(win_3b2.clone())
     );
-    assert_eq!(fetch_pg_account(&pg, 3003).await?, Some(win_3b2));
+    assert_eq!(fetch_pg_account(&pg, scope, 3003).await?, Some(win_3b2));
     println!(
         "[PoC-BI-3B] Same-column node_priority verified: MySQL-preferred -> (777.00, HOLD, mysql_note); PG-preferred -> (111.00) (PASS)"
     );
@@ -3908,9 +4502,9 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         status: "ACTIVE".into(),
         note: None,
     };
-    seed_converged_account(&mut mysql, &mut pg, &acct_3c1).await?;
+    seed_converged_account(&mut mysql, &mut pg, scope, &acct_3c1).await?;
     pg.execute(
-        &format!("DELETE FROM {ISOLATED_SCHEMA}.poc_bi3_accounts WHERE id = $1"),
+        &format!("DELETE FROM {schema}.poc_bi3_accounts WHERE id = $1"),
         &[&3004i64],
     )
     .await?;
@@ -3921,7 +4515,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     let m_ev_3c1 = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3004).await?;
-    let p_ev_3c1 = poll_pg_bi3_event(&pg, &acct_fp, 3004).await?;
+    let p_ev_3c1 = poll_pg_bi3_event(&pg, scope, &acct_fp, 3004).await?;
     let ResolvedOutcome::ConvergedRow {
         row: win_3c1,
         winner_node: winner_3c1,
@@ -3934,6 +4528,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     assert_eq!(ctype_3c1, "delete_update_concurrent");
     let res_id_3c1 = deterministic_resolution_id(
         &audit_key,
+        scope,
         "poc_bi3_accounts",
         3004,
         (1, m_ev_3c1.event_ver, 1, p_ev_3c1.event_ver),
@@ -3941,6 +4536,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     );
     apply_repair_to_mysql(
         &mut mysql,
+        scope,
         3004,
         Some(&win_3c1),
         m_ev_3c1.event_ver,
@@ -3950,6 +4546,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     .await?;
     apply_repair_to_pg_and_audit(
         &mut pg,
+        scope,
         3004,
         Some(&win_3c1),
         m_ev_3c1.event_ver,
@@ -3982,7 +4579,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
+        &format!("UPDATE {schema}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
         &[&(p_ev_3c1.outbox_id as i64)],
     )
     .await?;
@@ -3990,7 +4587,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         fetch_mysql_account(&mut mysql, 3004).await?,
         Some(win_3c1.clone())
     );
-    assert_eq!(fetch_pg_account(&pg, 3004).await?, Some(win_3c1));
+    assert_eq!(fetch_pg_account(&pg, scope, 3004).await?, Some(win_3c1));
 
     // 3C-2: MySQL DELETE vs PG UPDATE (MySQL preferred -> DELETE wins & removes PG row + tombstone on both)
     let acct_3c2 = AccountRow {
@@ -4000,17 +4597,17 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         status: "ACTIVE".into(),
         note: None,
     };
-    seed_converged_account(&mut mysql, &mut pg, &acct_3c2).await?;
+    seed_converged_account(&mut mysql, &mut pg, scope, &acct_3c2).await?;
     mysql
         .exec_drop("DELETE FROM poc_bi3_accounts WHERE id = ?", (3005i64,))
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+        &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
         &[&Decimal::new(44444, 2), &3005i64],
     )
     .await?;
     let m_ev_3c2 = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3005).await?;
-    let p_ev_3c2 = poll_pg_bi3_event(&pg, &acct_fp, 3005).await?;
+    let p_ev_3c2 = poll_pg_bi3_event(&pg, scope, &acct_fp, 3005).await?;
     let ResolvedOutcome::ConvergedDelete {
         winner_node: winner_3c2,
         conflict_type: ctype_3c2,
@@ -4021,6 +4618,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     };
     let res_id_3c2 = deterministic_resolution_id(
         &audit_key,
+        scope,
         "poc_bi3_accounts",
         3005,
         (1, m_ev_3c2.event_ver, 1, p_ev_3c2.event_ver),
@@ -4028,6 +4626,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     );
     apply_repair_to_mysql(
         &mut mysql,
+        scope,
         3005,
         None,
         m_ev_3c2.event_ver,
@@ -4037,6 +4636,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     .await?;
     apply_repair_to_pg_and_audit(
         &mut pg,
+        scope,
         3005,
         None,
         m_ev_3c2.event_ver,
@@ -4069,12 +4669,12 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
+        &format!("UPDATE {schema}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
         &[&(p_ev_3c2.outbox_id as i64)],
     )
     .await?;
     assert_eq!(fetch_mysql_account(&mut mysql, 3005).await?, None);
-    assert_eq!(fetch_pg_account(&pg, 3005).await?, None);
+    assert_eq!(fetch_pg_account(&pg, scope, 3005).await?, None);
     let mysql_tomb: u8 = mysql
         .exec_first(
             "SELECT is_tombstone FROM sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = 3005",
@@ -4085,7 +4685,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     let pg_tomb: bool = pg
         .query_one(
             &format!(
-                "SELECT is_tombstone FROM {ISOLATED_SCHEMA}.sync_row_state_bi3 \
+                "SELECT is_tombstone FROM {schema}.sync_row_state_bi3 \
                  WHERE table_name = 'poc_bi3_accounts' AND pk_id = 3005"
             ),
             &[],
@@ -4099,124 +4699,201 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     );
 
     // ------------------------------------------------------------------------
-    // Scenario 3D: Partial repair recovery, idempotent retry, no-ACK-before-completion,
-    // and unified PG audit PII redaction check
+    // Scenario 3D: Durable recovery from persisted records across simulated restart,
+    // concurrent newer-version refusal, stale lease/generation ACK refusal,
+    // idempotent retry, and evidence-gated ACK
     // ------------------------------------------------------------------------
-    let acct_3d = AccountRow {
-        id: 3006,
-        owner_name: "SECRET_PII_DAVE_666".into(),
-        balance: Decimal::new(60000, 2),
-        status: "OPEN".into(),
-        note: Some("partial_test".into()),
+    let res_id_3d: String = {
+        let acct_3d = AccountRow {
+            id: 3006,
+            owner_name: "SECRET_PII_DAVE_666".into(),
+            balance: Decimal::new(60000, 2),
+            status: "OPEN".into(),
+            note: Some("partial_test".into()),
+        };
+        seed_converged_account(&mut mysql, &mut pg, scope, &acct_3d).await?;
+        mysql
+            .exec_drop(
+                "UPDATE poc_bi3_accounts SET balance = ? WHERE id = ?",
+                (Decimal::new(61000, 2), 3006i64),
+            )
+            .await?;
+        pg.execute(
+            &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+            &[&Decimal::new(62000, 2), &3006i64],
+        )
+        .await?;
+        let m_ev_3d = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3006).await?;
+        let p_ev_3d = poll_pg_bi3_event(&pg, scope, &acct_fp, 3006).await?;
+        let ResolvedOutcome::ConvergedRow {
+            row: win_3d,
+            winner_node: winner_3d,
+            conflict_type: ctype_3d,
+            changed_cols: cols_3d,
+        } = resolve_concurrent_pair(&m_ev_3d, &p_ev_3d, &policy_pg_pref, 0)?
+        else {
+            bail!("expected converged row for 3D");
+        };
+        let res_id_3d = deterministic_resolution_id(
+            &audit_key,
+            scope,
+            "poc_bi3_accounts",
+            3006,
+            (1, m_ev_3d.event_ver, 1, p_ev_3d.event_ver),
+            &policy_pg_pref,
+        );
+        let win_3d_wire = encode_account_row(&acct_fp, &win_3d)?;
+        persist_mysql_repair_with_durable_handoff(
+            &mut mysql,
+            scope,
+            &DurableHandoffInput {
+                resolution_id: &res_id_3d,
+                direction: "pg_to_mysql",
+                table_name: "poc_bi3_accounts",
+                pk_id: 3006,
+                mysql_outbox_id: m_ev_3d.outbox_id,
+                pg_outbox_id: p_ev_3d.outbox_id,
+                mysql_generation: m_ev_3d.source_gen,
+                mysql_version: m_ev_3d.event_ver,
+                pg_generation: p_ev_3d.source_gen,
+                pg_version: p_ev_3d.event_ver,
+                conflict_type: &ctype_3d,
+                detect_type: "use_changed_data",
+                resolve_type: "node_priority",
+                preferred_node: Some(PG_NODE_ID),
+                winner_node: Some(&winner_3d),
+                changed_columns: &cols_3d.join(","),
+                resolved_row: Some(&win_3d),
+                resolved_row_payload: Some(&win_3d_wire),
+                lease_epoch: 1,
+            },
+        )
+        .await?;
+
+        // Also seed key 3009, persist its durable handoff, and simulate a newer local PG write
+        // occurring before recovery completes so recovery must refuse to overwrite 3009.
+        let acct_3009 = AccountRow {
+            id: 3009,
+            owner_name: "ACCT_3009".into(),
+            balance: Decimal::new(70000, 2),
+            status: "OPEN".into(),
+            note: Some("concurrent_new_ver".into()),
+        };
+        seed_converged_account(&mut mysql, &mut pg, scope, &acct_3009).await?;
+        mysql
+            .exec_drop(
+                "UPDATE poc_bi3_accounts SET balance = ? WHERE id = ?",
+                (Decimal::new(71000, 2), 3009i64),
+            )
+            .await?;
+        pg.execute(
+            &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+            &[&Decimal::new(72000, 2), &3009i64],
+        )
+        .await?;
+        let m_ev_9 = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3009).await?;
+        let p_ev_9 = poll_pg_bi3_event(&pg, scope, &acct_fp, 3009).await?;
+        let ResolvedOutcome::ConvergedRow {
+            row: win_9,
+            winner_node: winner_9,
+            conflict_type: ctype_9,
+            changed_cols: cols_9,
+        } = resolve_concurrent_pair(&m_ev_9, &p_ev_9, &policy_pg_pref, 0)?
+        else {
+            bail!("expected converged row for 3009");
+        };
+        let res_id_9 = deterministic_resolution_id(
+            &audit_key,
+            scope,
+            "poc_bi3_accounts",
+            3009,
+            (1, m_ev_9.event_ver, 1, p_ev_9.event_ver),
+            &policy_pg_pref,
+        );
+        let win_9_wire = encode_account_row(&acct_fp, &win_9)?;
+        persist_mysql_repair_with_durable_handoff(
+            &mut mysql,
+            scope,
+            &DurableHandoffInput {
+                resolution_id: &res_id_9,
+                direction: "pg_to_mysql",
+                table_name: "poc_bi3_accounts",
+                pk_id: 3009,
+                mysql_outbox_id: m_ev_9.outbox_id,
+                pg_outbox_id: p_ev_9.outbox_id,
+                mysql_generation: m_ev_9.source_gen,
+                mysql_version: m_ev_9.event_ver,
+                pg_generation: p_ev_9.source_gen,
+                pg_version: p_ev_9.event_ver,
+                conflict_type: &ctype_9,
+                detect_type: "use_changed_data",
+                resolve_type: "node_priority",
+                preferred_node: Some(PG_NODE_ID),
+                winner_node: Some(&winner_9),
+                changed_columns: &cols_9.join(","),
+                resolved_row: Some(&win_9),
+                resolved_row_payload: Some(&win_9_wire),
+                lease_epoch: 1,
+            },
+        )
+        .await?;
+        // Concurrent newer local PG write on 3009 while repair is pending!
+        pg.execute(
+            &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+            &[&Decimal::new(99900, 2), &3009i64],
+        )
+        .await?;
+        res_id_3d
     };
-    seed_converged_account(&mut mysql, &mut pg, &acct_3d).await?;
+
+    // Simulate process restart: drop pre-crash DB connections and open fresh ones; advance lease_epoch 1 -> 2.
+    drop(mysql);
+    drop(pg);
+    let mut mysql = mysql_pool.get_conn().await?;
+    configure_mysql_session(&mut mysql).await?;
+    let mut pg = env
+        .pg_connect(&env.pg_admin_user, &env.pg_admin_password)
+        .await?;
     mysql
         .exec_drop(
-            "UPDATE poc_bi3_accounts SET balance = ? WHERE id = ?",
-            (Decimal::new(61000, 2), 3006i64),
+            "UPDATE sync_pipeline_state_bi3 SET lease_epoch = 2 WHERE pipeline_id = ?",
+            (pipeline_id,),
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
-        &[&Decimal::new(62000, 2), &3006i64],
+        &format!(
+            "UPDATE {schema}.sync_pipeline_state_bi3 SET lease_epoch = 2 WHERE pipeline_id = $1"
+        ),
+        &[&pipeline_id],
     )
     .await?;
-    let m_ev_3d = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3006).await?;
-    let p_ev_3d = poll_pg_bi3_event(&pg, &acct_fp, 3006).await?;
-    let ResolvedOutcome::ConvergedRow {
-        row: win_3d,
-        winner_node: winner_3d,
-        conflict_type: ctype_3d,
-        changed_cols: cols_3d,
-    } = resolve_concurrent_pair(&m_ev_3d, &p_ev_3d, &policy_pg_pref, 0)?
-    else {
-        bail!("expected converged row for 3D");
-    };
-    let res_id_3d = deterministic_resolution_id(
-        &audit_key,
-        "poc_bi3_accounts",
-        3006,
-        (1, m_ev_3d.event_ver, 1, p_ev_3d.event_ver),
-        &policy_pg_pref,
+
+    // Verify stale lease (epoch 1) and uncompleted audit both block ACK.
+    assert!(
+        ack_recovered_conflict(&mut mysql, &mut pg, scope, &res_id_3d, 1, 1)
+            .await
+            .is_err(),
+        "stale lease epoch must be refused for ACK"
+    );
+    assert!(
+        ack_recovered_conflict(&mut mysql, &mut pg, scope, &res_id_3d, 2, 1)
+            .await
+            .is_err(),
+        "ACK must be refused before PG repair + audit commit evidence exists"
     );
 
-    // Step 1: Apply MySQL repair + persist local handoff (`pg_audit_synced = 0`), then simulate crash
-    // before PG repair/audit completes! Events MUST NOT be ACKed!
-    apply_repair_to_mysql(
-        &mut mysql,
-        3006,
-        Some(&win_3d),
-        m_ev_3d.event_ver,
-        p_ev_3d.event_ver,
-        &res_id_3d,
-    )
+    // Inject audit failure and verify recovery from durable records rolls back cleanly.
+    pg.batch_execute(&format!(
+        "ALTER TABLE {schema}.sync_conflict_audit ADD CONSTRAINT fixture_audit_failure CHECK (FALSE) NOT VALID"
+    ))
     .await?;
-    let (h_applied, h_synced): (u8, u8) = mysql
-        .exec_first(
-            "SELECT mysql_applied, pg_audit_synced FROM sync_conflict_handoff WHERE resolution_id = ?",
-            (res_id_3d.as_str(),),
-        )
-        .await?
-        .context("missing handoff row")?;
-    assert_eq!((h_applied, h_synced), (1, 0));
-    let m_status_partial: u8 = mysql
-        .exec_first(
-            "SELECT status FROM sync_outbox_bi3 WHERE id = ?",
-            (m_ev_3d.outbox_id,),
-        )
-        .await?
-        .unwrap_or(99);
-    let p_status_partial: i16 = pg
-        .query_one(
-            &format!("SELECT status FROM {ISOLATED_SCHEMA}.sync_outbox_bi3 WHERE id = $1"),
-            &[&(p_ev_3d.outbox_id as i64)],
-        )
-        .await?
-        .get(0);
-    assert_eq!(
-        m_status_partial, 0,
-        "MUST NOT ACK MySQL event before PG audit completes"
-    );
-    assert_eq!(
-        p_status_partial, 0,
-        "MUST NOT ACK PG event before PG audit completes"
-    );
-
-    // Step 2: Recovery + idempotent retry (execute the exact same resolution_id twice!).
-    let audit_3d = ConflictAuditEntry {
-        resolution_id: res_id_3d.clone(),
-        direction: "pg_to_mysql".into(),
-        redacted_pk: redact_pk(&audit_key, "poc_bi3_accounts", 3006),
-        mysql_generation: 1,
-        mysql_version: m_ev_3d.event_ver,
-        pg_generation: 1,
-        pg_version: p_ev_3d.event_ver,
-        conflict_type: ctype_3d,
-        detect_type: "use_changed_data".into(),
-        resolve_type: "node_priority".into(),
-        preferred_node: Some(PG_NODE_ID.into()),
-        winner_node: Some(winner_3d),
-        resolution_status: "RESOLVED".into(),
-        mysql_repaired: true,
-        pg_repaired: true,
-        changed_columns: cols_3d.join(","),
-        operator_id: None,
-    };
     let pg_baseline_sql = format!(
-        "SELECT mysql_ver, pg_ver FROM {ISOLATED_SCHEMA}.sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = 3006"
+        "SELECT mysql_ver, pg_ver FROM {schema}.sync_row_state_bi3 WHERE table_name = 'poc_bi3_accounts' AND pk_id = 3006"
     );
     let before = pg.query_one(&pg_baseline_sql, &[]).await?;
-    let pg_outbox = format!("{ISOLATED_SCHEMA}.sync_outbox_bi3");
-    let pg_event = p_ev_3d.outbox_id as i64;
-    pg.batch_execute(&format!("ALTER TABLE {ISOLATED_SCHEMA}.sync_conflict_audit ADD CONSTRAINT fixture_audit_failure CHECK (FALSE) NOT VALID")).await?;
     assert!(
-        apply_repair_to_pg_and_audit(
-            &mut pg,
-            3006,
-            Some(&win_3d),
-            m_ev_3d.event_ver,
-            p_ev_3d.event_ver,
-            &audit_3d
+        recover_handoff_from_durable_records(
+            &mut mysql, &mut pg, scope, &audit_key, &acct_fp, 3006, 2
         )
         .await
         .is_err()
@@ -4232,94 +4909,84 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
             (&res_id_3d,),
         )
         .await?;
-    assert_eq!(
-        blocked,
-        Some(0),
-        "failed audit must leave the retry handoff open"
-    );
+    assert_eq!(blocked, Some(0), "failed audit must keep handoff open");
     pg.batch_execute(&format!(
-        "ALTER TABLE {ISOLATED_SCHEMA}.sync_conflict_audit DROP CONSTRAINT fixture_audit_failure"
+        "ALTER TABLE {schema}.sync_conflict_audit DROP CONSTRAINT fixture_audit_failure"
     ))
     .await?;
-    for _retry in 0..2 {
-        apply_repair_to_mysql(
-            &mut mysql,
-            3006,
-            Some(&win_3d),
-            m_ev_3d.event_ver,
-            p_ev_3d.event_ver,
-            &res_id_3d,
+
+    // Recovery of key 3009 must detect the newer local PG version and REFUSE to overwrite 999.00!
+    assert!(
+        recover_handoff_from_durable_records(
+            &mut mysql, &mut pg, scope, &audit_key, &acct_fp, 3009, 2
         )
+        .await
+        .is_err(),
+        "recovery must refuse to overwrite a row whose live version advanced during repair"
+    );
+    assert_eq!(
+        fetch_pg_account(&pg, scope, 3009).await?.unwrap().balance,
+        Decimal::new(99900, 2)
+    );
+    // Clean up 3009's test rows from outbox/handoff so final leftover pending check covers 3006..3008.
+    mysql
+        .exec_drop("DELETE FROM sync_outbox_bi3 WHERE pk_id = 3009", ())
         .await?;
-        apply_repair_to_pg_and_audit(
-            &mut pg,
-            3006,
-            Some(&win_3d),
-            m_ev_3d.event_ver,
-            p_ev_3d.event_ver,
-            &audit_3d,
+    pg.execute(
+        &format!("DELETE FROM {schema}.sync_outbox_bi3 WHERE pk_id = 3009"),
+        &[],
+    )
+    .await?;
+    mysql
+        .exec_drop("DELETE FROM sync_conflict_handoff WHERE pk_id = 3009", ())
+        .await?;
+
+    // Recover key 3006 twice purely from durable DB records (reconstructed RowPayload + outbox).
+    for _retry in 0..2 {
+        recover_handoff_from_durable_records(
+            &mut mysql, &mut pg, scope, &audit_key, &acct_fp, 3006, 2,
         )
         .await?;
     }
-    mysql
-        .exec_drop(
-            "UPDATE sync_conflict_handoff SET pg_audit_synced = 1 WHERE resolution_id = ?",
-            (res_id_3d.as_str(),),
-        )
-        .await?;
-    let pg_ack_sql = format!(
-        "UPDATE {pg_outbox} SET status = 1 WHERE id = $1 AND capture_generation = $2 AND status = 0"
+
+    // Stale lease (1) and stale generation (2) MUST both fail ACK even after convergence.
+    assert!(
+        ack_recovered_conflict(&mut mysql, &mut pg, scope, &res_id_3d, 1, 1)
+            .await
+            .is_err()
     );
-    let mysql_ack_sql = "UPDATE sync_outbox_bi3 AS o JOIN sync_conflict_handoff AS h ON h.resolution_id = ? SET o.status = 1 WHERE o.id = ? AND o.capture_generation = ? AND o.status = 0 AND h.mysql_applied = 1 AND h.pg_audit_synced = 1";
-    assert_eq!(pg.execute(&pg_ack_sql, &[&pg_event, &2_i64]).await?, 0);
-    mysql
-        .exec_drop(mysql_ack_sql, (&res_id_3d, m_ev_3d.outbox_id, 2))
-        .await?;
-    assert_eq!(
-        mysql.affected_rows(),
-        0,
-        "stale generation cannot ACK recovered MySQL work"
+    assert!(
+        ack_recovered_conflict(&mut mysql, &mut pg, scope, &res_id_3d, 2, 2)
+            .await
+            .is_err()
     );
-    let tx = pg.transaction().await?;
-    assert_eq!(
-        tx.execute(&pg_ack_sql, &[&pg_event, &audit_3d.pg_generation])
-            .await?,
-        1
-    );
-    tx.rollback().await?;
-    assert_eq!(
-        pg.execute(&pg_ack_sql, &[&pg_event, &audit_3d.pg_generation])
-            .await?,
-        1
-    );
-    mysql
-        .exec_drop(
-            mysql_ack_sql,
-            (&res_id_3d, m_ev_3d.outbox_id, audit_3d.mysql_generation),
-        )
-        .await?;
-    assert_eq!(mysql.affected_rows(), 1);
+    // Active lease (2) and active generation (1) with full PG audit + MySQL handoff proof succeeds!
+    ack_recovered_conflict(&mut mysql, &mut pg, scope, &res_id_3d, 2, 1).await?;
 
     let audit_3d_count: i64 = pg
         .query_one(
-            &format!(
-                "SELECT COUNT(*) FROM {ISOLATED_SCHEMA}.sync_conflict_audit WHERE resolution_id = $1"
-            ),
+            &format!("SELECT COUNT(*) FROM {schema}.sync_conflict_audit WHERE resolution_id = $1"),
             &[&res_id_3d],
         )
         .await?
         .get(0);
     assert_eq!(
         audit_3d_count, 1,
-        "Idempotent retry MUST keep exactly 1 audit record"
+        "Idempotent durable recovery MUST keep exactly 1 audit record"
     );
     assert_eq!(
-        fetch_mysql_account(&mut mysql, 3006).await?,
-        Some(win_3d.clone())
+        fetch_mysql_account(&mut mysql, 3006)
+            .await?
+            .unwrap()
+            .balance,
+        Decimal::new(62000, 2)
     );
-    assert_eq!(fetch_pg_account(&pg, 3006).await?, Some(win_3d));
+    assert_eq!(
+        fetch_pg_account(&pg, scope, 3006).await?.unwrap().balance,
+        Decimal::new(62000, 2)
+    );
     println!(
-        "[PoC-BI-3D] Partial repair handoff recovered & idempotently retried (1 audit row, 0 premature ACKs, converged at 620.00) (PASS)"
+        "[PoC-BI-3D] Durable restart recovery, newer-version refusal, stale lease/generation ACK refusal, and evidence-gated ACK (1 audit row, converged at 620.00) (PASS)"
     );
 
     // ------------------------------------------------------------------------
@@ -4334,7 +5001,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         status: "OPEN".into(),
         note: None,
     };
-    seed_converged_account(&mut mysql, &mut pg, &acct_3e1).await?;
+    seed_converged_account(&mut mysql, &mut pg, scope, &acct_3e1).await?;
     let tie_ts: i64 = 1_796_371_750;
     mysql
         .exec_drop("SET @poc_force_utc_sec = ?", (tie_ts,))
@@ -4356,14 +5023,14 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         .await?;
     pg_tx_tie
         .execute(
-            &format!("UPDATE {ISOLATED_SCHEMA}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+            &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
             &[&Decimal::new(22222, 2), &3007i64],
         )
         .await?;
     pg_tx_tie.commit().await?;
 
     let m_ev_tie = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3007).await?;
-    let p_ev_tie = poll_pg_bi3_event(&pg, &acct_fp, 3007).await?;
+    let p_ev_tie = poll_pg_bi3_event(&pg, scope, &acct_fp, 3007).await?;
     assert_eq!(m_ev_tie.captured_utc_sec, Some(tie_ts));
     assert_eq!(p_ev_tie.captured_utc_sec, Some(tie_ts));
 
@@ -4414,7 +5081,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         status: "OPEN".into(),
         note: None,
     };
-    seed_converged_account(&mut mysql, &mut pg, &acct_3e2).await?;
+    seed_converged_account(&mut mysql, &mut pg, scope, &acct_3e2).await?;
     mysql
         .exec_drop(
             "UPDATE poc_bi3_accounts SET balance = ? WHERE id = ?",
@@ -4422,12 +5089,12 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+        &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
         &[&Decimal::new(30200, 2), &3008i64],
     )
     .await?;
     let m_ev_man = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3008).await?;
-    let p_ev_man = poll_pg_bi3_event(&pg, &acct_fp, 3008).await?;
+    let p_ev_man = poll_pg_bi3_event(&pg, scope, &acct_fp, 3008).await?;
     let manual_policy = parse_and_validate_conflict_policy(
         "use_changed_data",
         "manual",
@@ -4445,6 +5112,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     };
     let res_id_man = deterministic_resolution_id(
         &audit_key,
+        scope,
         "poc_bi3_accounts",
         3008,
         (1, m_ev_man.event_ver, 1, p_ev_man.event_ver),
@@ -4452,6 +5120,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     );
     apply_repair_to_pg_and_audit(
         &mut pg,
+        scope,
         3008,
         None,
         m_ev_man.event_ver,
@@ -4487,13 +5156,13 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         Decimal::new(30100, 2)
     );
     assert_eq!(
-        fetch_pg_account(&pg, 3008).await?.unwrap().balance,
+        fetch_pg_account(&pg, scope, 3008).await?.unwrap().balance,
         Decimal::new(30200, 2)
     );
     let man_audit_status: String = pg
         .query_one(
             &format!(
-                "SELECT resolution_status FROM {ISOLATED_SCHEMA}.sync_conflict_audit \
+                "SELECT resolution_status FROM {schema}.sync_conflict_audit \
                  WHERE resolution_id = $1"
             ),
             &[&res_id_man],
@@ -4506,6 +5175,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     let chosen_row = p_ev_man.new_row.clone().unwrap();
     apply_repair_to_mysql(
         &mut mysql,
+        scope,
         3008,
         Some(&chosen_row),
         m_ev_man.event_ver,
@@ -4515,6 +5185,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     .await?;
     apply_repair_to_pg_and_audit(
         &mut pg,
+        scope,
         3008,
         Some(&chosen_row),
         m_ev_man.event_ver,
@@ -4547,7 +5218,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         )
         .await?;
     pg.execute(
-        &format!("UPDATE {ISOLATED_SCHEMA}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
+        &format!("UPDATE {schema}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
         &[&(p_ev_man.outbox_id as i64)],
     )
     .await?;
@@ -4555,7 +5226,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         fetch_mysql_account(&mut mysql, 3008).await?,
         Some(chosen_row.clone())
     );
-    assert_eq!(fetch_pg_account(&pg, 3008).await?, Some(chosen_row));
+    assert_eq!(fetch_pg_account(&pg, scope, 3008).await?, Some(chosen_row));
 
     // 3E-3: Static policy validator MUST reject FALLBACK and IGNORE (including symmetric bilateral configs).
     for forbidden in ["FALLBACK", "fallback", "IGNORE", "ignore"] {
@@ -4593,7 +5264,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
         .query(
             &format!(
                 "SELECT direction, resolution_status, redacted_pk, conflict_type, changed_columns, \
-                 COALESCE(operator_id, '') FROM {ISOLATED_SCHEMA}.sync_conflict_audit"
+                 COALESCE(operator_id, '') FROM {schema}.sync_conflict_audit"
             ),
             &[],
         )
@@ -4642,7 +5313,7 @@ async fn poc_bi_3_conflict_detection_resolution_delete_update_and_audit() -> Res
     let leftover_pg_pending: i64 = pg
         .query_one(
             &format!(
-                "SELECT COUNT(*) FROM {ISOLATED_SCHEMA}.sync_outbox_bi3 \
+                "SELECT COUNT(*) FROM {schema}.sync_outbox_bi3 \
                  WHERE status = 0 AND pk_id <> 3007"
             ),
             &[],
