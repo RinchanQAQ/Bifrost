@@ -6,6 +6,7 @@ pub mod dialect;
 pub mod metadata;
 pub mod outbox;
 pub mod pool;
+pub mod reader;
 pub mod schema;
 pub mod trigger;
 

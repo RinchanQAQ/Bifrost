@@ -9,9 +9,10 @@ use bifrost::config::{
 };
 use bifrost::connectors::postgres::PostgresConnector;
 use bifrost::connectors::postgres::outbox::{PgCaptureTable, PgMappedColumn, PgSourceScope};
+use bifrost::connectors::postgres::reader::PgReader;
 use bifrost::connectors::postgres::trigger::{PgTriggerManager, PgTriggerStatus};
 use bifrost::core::metadata::MappingFingerprint;
-use bifrost::core::models::{PkComponent, PkPayload};
+use bifrost::core::models::{OpType, PkComponent, PkPayload, SyncValue};
 use bifrost::core::row_payload::{
     RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
 };
@@ -108,6 +109,7 @@ impl Fixture {
             ))
             .await?;
         self.source.ensure_system_tables().await?;
+        self.source.connect().await?;
         let db = self.source.connect_dedicated().await?;
         db.batch_execute(&format!(
             "INSERT INTO {}.sync_outbox_meta (id, source_generation) VALUES (1, 7)",
@@ -384,6 +386,81 @@ async fn trigger_protects_unknown_and_drifted_objects() -> Result<()> {
         db.batch_execute("ALTER TABLE public.item ALTER COLUMN data SET NOT NULL").await?;
         ensure!(manager.verify(&table).await.is_err());
         ensure!(manager.uninstall(&table).await.is_err());
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn reader_revisits_late_ids_and_retries_and_resolves_primary_key_moves() -> Result<()> {
+    let f = Fixture::new().await?;
+    let outcome =
+        async {
+            let table = f.simple_table("item").await?;
+            f.triggers()?.install(&table).await?;
+            let reader = PgReader::new(f.source.clone(), f.scope(), vec![table])?;
+            let mut slow = f.source.connect_dedicated().await?;
+            let fast = f.source.connect_dedicated().await?;
+            let tx = slow.transaction().await?;
+            tx.batch_execute("INSERT INTO public.item VALUES (1, '\\x0102')")
+                .await?;
+            fast.batch_execute("INSERT INTO public.item VALUES (2, '\\x03')")
+                .await?;
+            let visible = reader.poll_pending(10).await?;
+            ensure!(visible.len() == 1 && visible[0].event_id == 2);
+            tx.commit().await?;
+            fast.batch_execute(&format!(
+            "UPDATE {}.sync_outbox SET next_attempt_at = NOW() + INTERVAL '1 day' WHERE id = 2; \
+             UPDATE public.item SET id = 3 WHERE id = 1", f.schema,
+        )).await?;
+            let events = reader.poll_pending(10).await?;
+            ensure!(events.iter().map(|event| event.event_id).eq([1, 3]));
+            let original = reader.resolve_event(&events[0]).await?;
+            ensure!(original[0].change.pk_values == [SyncValue::I64(1)]);
+            ensure!(original[0].change.values["data"] == SyncValue::Bytes(vec![1, 2]));
+            let changes = reader.resolve_event(&events[1]).await?;
+            ensure!(changes.len() == 2 && changes[0].change.op_type == OpType::Delete);
+            ensure!(changes[0].change.pk_values == [SyncValue::I64(1)]);
+            ensure!(changes[1].change.pk_values == [SyncValue::I64(3)]);
+            ensure!(events[1].causality.as_ref().unwrap().changed_columns == [0]);
+            ensure!(events[1].causality.as_ref().unwrap().keys[0].baseline["pg"].version == 1);
+            let mut forged = events[0].clone();
+            forged.origin_node_id = Some("my".into());
+            ensure!(reader.resolve_event(&forged).await.is_err());
+            Ok(())
+        }
+        .await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn reader_verifies_external_bytes_and_rejects_replacement_or_corrupt_evidence() -> Result<()>
+{
+    let f = Fixture::new().await?;
+    let outcome = async {
+        let table = f.simple_table("item").await?;
+        f.triggers()?.install(&table).await?;
+        let reader = PgReader::new(f.source.clone(), f.scope(), vec![table])?;
+        let db = f.source.connect_dedicated().await?;
+        let bytes = vec![0xf0_u8; 70_000];
+        db.execute("INSERT INTO public.item VALUES (1, $1)", &[&bytes]).await?;
+        let events = reader.poll_pending(1).await?;
+        let changes = reader.resolve_event(&events[0]).await?;
+        ensure!(changes[0].change.values["data"] == SyncValue::Bytes(bytes.clone()));
+        db.batch_execute("UPDATE public.item SET data = data WHERE id = 1").await?;
+        ensure!(reader.resolve_event(&events[0]).await.is_err());
+        let current = reader.poll_pending(2).await?.pop().unwrap();
+        db.batch_execute(
+            "ALTER TABLE public.item DISABLE TRIGGER bifrost_capture_v1;
+             UPDATE public.item SET data = set_byte(data, 105, 5) WHERE id = 1;
+             ALTER TABLE public.item ENABLE ALWAYS TRIGGER bifrost_capture_v1",
+        ).await?;
+        ensure!(reader.resolve_event(&current).await.is_err());
+        db.batch_execute(&format!(
+            "UPDATE {}.sync_outbox SET new_peer_baseline = set_byte(new_peer_baseline, 79, 0) WHERE id = 1",
+            f.schema,
+        )).await?;
+        ensure!(reader.poll_pending(1).await.is_err());
         Ok(())
     }.await;
     f.finish(outcome).await
