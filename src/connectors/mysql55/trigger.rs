@@ -3151,8 +3151,8 @@ async fn require_complete_trigger_visibility(conn: &mut Conn) -> TriggerResult<(
 
 fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult<()> {
     let parsed: Vec<ParsedGrant> = grants.iter().filter_map(|g| parse_grant(g)).collect();
-    // Only a grant ON *.* is global. Schema patterns never imply global visibility, and every
-    // schema must be covered by ONE grant line that itself carries TRIGGER.
+    // Global privileges come only from a grant structurally parsed as ON *.* — a database
+    // pattern, even one matching every name, is never global.
     let global = |privilege: &str| {
         parsed
             .iter()
@@ -3166,6 +3166,19 @@ fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult
             "the capture installer must see every trigger on the server: grant TRIGGER ON *.* (or SHOW DATABASES ON *.* plus TRIGGER on every schema)".into(),
         ));
     }
+    // MySQL 5.5 database-level ACL (mysql.db): entries are ordered most specific first and the
+    // FIRST matching entry alone decides the schema's database privileges; entries are never
+    // merged. Equally specific matches have no defined order, so all of them must carry TRIGGER.
+    let mut database_grants: Vec<(&ParsedGrant, &str, u32)> = parsed
+        .iter()
+        .filter_map(|grant| {
+            grant
+                .database
+                .as_deref()
+                .map(|pattern| (grant, pattern, grant_pattern_specificity(pattern)))
+        })
+        .collect();
+    database_grants.sort_by_key(|grant| std::cmp::Reverse(grant.2));
     let hidden: Vec<&String> = schemas
         .iter()
         .filter(|schema| {
@@ -3175,13 +3188,16 @@ fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult
             )
         })
         .filter(|schema| {
-            !parsed.iter().any(|grant| {
-                grant
-                    .database
-                    .as_deref()
-                    .is_some_and(|pattern| grant_schema_pattern_matches(pattern, schema))
-                    && grant.grants("TRIGGER")
-            })
+            let mut matching = database_grants
+                .iter()
+                .filter(|(_, pattern, _)| grant_schema_pattern_matches(pattern, schema));
+            let Some((first, _, rank)) = matching.next() else {
+                return true;
+            };
+            !first.grants("TRIGGER")
+                || matching
+                    .take_while(|(_, _, other)| other == rank)
+                    .any(|(grant, _, _)| !grant.grants("TRIGGER"))
         })
         .collect();
     if !hidden.is_empty() {
@@ -3190,6 +3206,25 @@ fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult
         )));
     }
     Ok(())
+}
+
+/// Sort key MySQL 5.5 uses for a database pattern (`get_sort` in sql_acl.cc): a literal name
+/// ranks highest; otherwise the later the first unescaped wildcard, the more specific.
+fn grant_pattern_specificity(pattern: &str) -> u32 {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut seen = false;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+        } else if chars[i] == '%' || chars[i] == '_' {
+            return u32::try_from(i + 1).unwrap_or(127).min(127);
+        } else {
+            i += 1;
+        }
+        seen = true;
+    }
+    if seen { 128 } else { 0 }
 }
 
 /// One `SHOW GRANTS` line that applies to every table of a scope: `ON *.*` (database `None`)
@@ -4595,6 +4630,72 @@ mod tests {
         assert!(grant_schema_pattern_matches("%", ""));
         assert!(grant_schema_pattern_matches(r"a\%b", "a%b"));
         assert!(!grant_schema_pattern_matches(r"a\%b", "axyb"));
+    }
+
+    #[test]
+    fn database_acl_uses_the_first_most_specific_match_and_exact_global_scope() {
+        let grants = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let schemas = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let show = "GRANT SHOW DATABASES ON *.* TO 'i'@'%'";
+        // Patterns that match any sentinel name (`%`, `#bifrost%`) are still not global.
+        for pattern in ["%", "#bifrost%", "#bifrost no schema#"] {
+            let line = format!("GRANT ALL PRIVILEGES ON `{pattern}`.* TO 'i'@'%'");
+            assert!(matches!(
+                check_trigger_visibility(&grants(&[&line]), &schemas(&["app"])),
+                Err(SyncError::AuthenticationError(_))
+            ));
+        }
+        // The specific entry has no TRIGGER, the broader one does: the specific one decides.
+        assert!(
+            check_trigger_visibility(
+                &grants(&[
+                    show,
+                    "GRANT SELECT ON `app`.* TO 'i'@'%'",
+                    "GRANT TRIGGER ON `ap%`.* TO 'i'@'%'",
+                ]),
+                &schemas(&["app"])
+            )
+            .is_err()
+        );
+        assert!(
+            check_trigger_visibility(
+                &grants(&[
+                    show,
+                    "GRANT SELECT ON `ap%`.* TO 'i'@'%'",
+                    "GRANT TRIGGER ON `%`.* TO 'i'@'%'",
+                ]),
+                &schemas(&["app"])
+            )
+            .is_err()
+        );
+        // The specific entry has TRIGGER: visible regardless of a broader entry without it.
+        check_trigger_visibility(
+            &grants(&[
+                show,
+                "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
+                "GRANT SELECT ON `%`.* TO 'i'@'%'",
+            ]),
+            &schemas(&["app"]),
+        )
+        .unwrap();
+        // Equally specific matches have no defined order: all must carry TRIGGER.
+        assert!(
+            check_trigger_visibility(
+                &grants(&[
+                    show,
+                    "GRANT TRIGGER ON `a_c`.* TO 'i'@'%'",
+                    "GRANT SELECT ON `a%`.* TO 'i'@'%'",
+                ]),
+                &schemas(&["abc"])
+            )
+            .is_err()
+        );
+        // MySQL sort keys: literal > later wildcard > earlier wildcard; escapes are literal.
+        assert_eq!(grant_pattern_specificity("app"), 128);
+        assert_eq!(grant_pattern_specificity("ap%"), 3);
+        assert_eq!(grant_pattern_specificity("%"), 1);
+        assert_eq!(grant_pattern_specificity(r"db\_%"), 5);
+        assert_eq!(grant_pattern_specificity(r"db\_x"), 128);
     }
 
     #[test]
