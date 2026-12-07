@@ -1,14 +1,14 @@
 //! Milestone 3 PostgreSQL 18.7 connector & system-table real-DB acceptance tests
 //! (`PLAN.md` §§3.1–3.2, `SPEC.md` §§3.8.3, 7.4, 8.1, 8.1.1, 11.1).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use bifrost::config::{
-    DbDriver, InstallCredentialsConfig, NodeConfig, PoolConfig, SecretString, SyncConfig, SyncMode,
-    TimeoutConfig, TlsConfig, TlsMode,
+    ColumnMappingConfig, DbDriver, InstallCredentialsConfig, NodeConfig, PoolConfig, SecretString,
+    SyncConfig, SyncMode, TableConfig, TimeoutConfig, TlsConfig, TlsMode,
 };
 use bifrost::connectors::postgres::metadata::{
     PgPreflightOptions, StringPkEquivalenceOptions, check_string_pk_equivalence,
@@ -18,9 +18,11 @@ use bifrost::connectors::postgres::schema::{
     ALL_PG_SYSTEM_TABLES, APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, OUTBOX_META_TABLE,
     OUTBOX_TABLE, PIPELINE_STATE_TABLE, U64_MAX_STR, quote_pg_identifier, quote_qualified_pg_table,
 };
-use bifrost::connectors::postgres::{PgDedicatedConnection, PostgresConnector};
+use bifrost::connectors::postgres::{
+    PgDedicatedConnection, PostgresConnector, pg_pipeline_advisory_lock_key,
+};
 use bifrost::core::errors::{SyncError, TransactionKind};
-use bifrost::core::metadata::{ColumnSchema, ReferentialAction, TriggerTiming};
+use bifrost::core::metadata::{ColumnSchema, ReferentialAction, TableSchema, TriggerTiming};
 use bifrost::core::models::{ApplyContext, EventScope, LeaseEpoch, OpType, SourceGeneration};
 use bifrost::core::traits::{DbConnector, SchemaInspector};
 use bifrost::poc::PocDbConfig;
@@ -276,6 +278,32 @@ async fn pg_pool_health_eviction_timeout_single_conn_and_dedicated() -> Result<(
             ensure!(after_sat_pid == held_pid);
         }
 
+        // Verify CreateFailure against an unreachable closed port is NOT misclassified as Wait LockConflict.
+        {
+            let closed_port = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                listener.local_addr()?.port()
+            };
+            let mut bad_cfg = pg_node_config(
+                &fixture.local,
+                &fixture.schema,
+                fixture.local.pg_user.clone(),
+                fixture.local.pg_password.clone(),
+                None,
+            );
+            bad_cfg.host = "127.0.0.1".into();
+            bad_cfg.port = closed_port;
+            bad_cfg.pool.min_connections = 0;
+            bad_cfg.timeouts.connect_timeout_ms = 250;
+            bad_cfg.pool.acquire_timeout_ms = 5_000;
+            let dead_conn = PostgresConnector::new(bad_cfg)?;
+            let create_err = dead_conn.connect().await;
+            ensure!(
+                matches!(create_err, Err(SyncError::ConnectionError(_))),
+                "closed-port connect failure must map to ConnectionError (not LockConflict saturation), got {create_err:?}"
+            );
+        }
+
         // Verify explicit pool reconnect increments epoch & reconnect_count.
         let epoch_before = connector.pool().pool_epoch();
         connector.reconnect().await?;
@@ -471,6 +499,33 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                  CREATE TABLE {s}.\"inh_leaf\" (
                      \"ref_id\" BIGINT REFERENCES {s}.\"part_ref_target\"(\"id\") ON UPDATE CASCADE
                  ) INHERITS ({s}.\"inh_base\");
+
+                 -- Partitioned table without cascading FKs, with a leaf-only standalone unique index (GAP-07 check)
+                 CREATE TABLE {s}.\"part_uq_parent\" (
+                     \"id\" BIGINT NOT NULL,
+                     \"bucket\" INTEGER NOT NULL,
+                     \"code\" VARCHAR(32) COLLATE \"C\" NOT NULL,
+                     PRIMARY KEY (\"id\", \"bucket\")
+                 ) PARTITION BY RANGE (\"bucket\");
+                 CREATE TABLE {s}.\"part_uq_p1\"
+                     PARTITION OF {s}.\"part_uq_parent\" FOR VALUES FROM (0) TO (10);
+                 CREATE UNIQUE INDEX \"uq_leaf_only_code\"
+                     ON {s}.\"part_uq_p1\" (\"code\");
+
+                 -- Standalone unique index backing an incoming FK (`contype = 'f'` must NOT hide it from GAP-07!)
+                 CREATE TABLE {s}.\"fk_uq_parent\" (
+                     \"id\" BIGINT PRIMARY KEY,
+                     \"code\" VARCHAR(32) COLLATE \"C\" NOT NULL
+                 );
+                 CREATE UNIQUE INDEX \"uq_fk_backing\"
+                     ON {s}.\"fk_uq_parent\" (\"code\");
+                 CREATE TABLE {s}.\"fk_uq_child\" (
+                     \"id\" BIGINT PRIMARY KEY,
+                     \"parent_code\" VARCHAR(32) COLLATE \"C\" NOT NULL,
+                     FOREIGN KEY (\"parent_code\")
+                         REFERENCES {s}.\"fk_uq_parent\" (\"code\")
+                         ON UPDATE RESTRICT ON DELETE NO ACTION
+                 );
 
                  -- Views, no-PK, deferrable PK
                  CREATE TABLE {s}.\"no_pk\" (\"v\" TEXT);
@@ -711,6 +766,33 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
             .await?;
         ensure!(swap_ok.unique_details.len() == 1 && swap_ok.unique_details[0].deferrable);
 
+        // GAP-07 must also discover & reject non-deferrable unique indexes on leaf partitions
+        // (`part_uq_p1`) and standalone unique indexes that back incoming FKs (`fk_uq_parent`).
+        for gap07_leaf_or_fk_tbl in ["part_uq_parent", "fk_uq_parent"] {
+            let meta = inspector
+                .inspect_table_detail(schema, gap07_leaf_or_fk_tbl)
+                .await?;
+            ensure!(
+                !meta.unique_details.is_empty(),
+                "expected unique_details populated for {gap07_leaf_or_fk_tbl}"
+            );
+            let gap_err = inspector
+                .preflight_table(
+                    schema,
+                    gap07_leaf_or_fk_tbl,
+                    PgPreflightOptions {
+                        allow_secondary_unique_swap: true,
+                        strict_string_pk_collation: false,
+                        allowed_nonstandard_unique_indexes: BTreeSet::new(),
+                    },
+                )
+                .await;
+            ensure!(
+                matches!(gap_err, Err(SyncError::SchemaMismatch(_))),
+                "GAP-07 must inspect and reject non-deferrable unique index on {gap07_leaf_or_fk_tbl}, got {gap_err:?}"
+            );
+        }
+
         {
             let mut c = fixture.admin.get_client().await?;
             c.batch_execute(&format!(
@@ -727,9 +809,11 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
             tx.commit().await?;
         }
 
-        // 4. Cross-engine string PK collation equivalence: MySQL PAD SPACE (`utf8mb4_bin`, `*_ci`)
-        // MUST fail by default against PG NO PAD (`C`, `POSIX`), succeeding only on explicit opt-in
-        // or matching NO PAD source (`C.UTF-8` / `VARBINARY`).
+        // 4. Cross-engine string PK collation equivalence:
+        //    - MySQL PAD SPACE (`utf8mb4_bin`) and `*_ci` collations MUST fail ALWAYS (even with opt-in).
+        //    - Distinct compatible NO PAD byte-order aliases (`C` <-> `C.UTF-8`) require opt-in
+        //      (`allow_compatible_no_pad_aliases = true`); matching NO PAD (`C` <-> `C` or `POSIX`)
+        //      succeeds by default subject to length bounds.
         let mut sync_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
         sync_cfg.pipeline.mode = SyncMode::Bidirectional;
         for ok_tbl in ["pk_c_ok", "pk_posix_ok"] {
@@ -748,30 +832,27 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                 collation: Some("utf8mb4_bin".into()),
                 default_expression: None,
             };
-            // Default MUST reject PAD SPACE utf8mb4_bin vs PG NO PAD!
-            ensure!(
-                matches!(
-                    check_string_pk_equivalence(
-                        &mysql_pad_space_src,
-                        &ok_meta.column_details[0],
-                        StringPkEquivalenceOptions::default()
-                    ),
-                    Err(SyncError::SchemaMismatch(_))
-                ),
-                "MySQL PAD SPACE utf8mb4_bin must be rejected by default against PG NO PAD"
-            );
-
-            // Explicit opt-in permits aligned length
-            check_string_pk_equivalence(
-                &mysql_pad_space_src,
-                &ok_meta.column_details[0],
+            // Reject PAD SPACE utf8mb4_bin vs PG NO PAD even when opt-in is enabled!
+            for opts in [
+                StringPkEquivalenceOptions::default(),
                 StringPkEquivalenceOptions {
-                    allow_pad_space_source: true,
-                    allow_case_insensitive_source: false,
+                    allow_compatible_no_pad_aliases: true,
                 },
-            )?;
+            ] {
+                ensure!(
+                    matches!(
+                        check_string_pk_equivalence(
+                            &mysql_pad_space_src,
+                            &ok_meta.column_details[0],
+                            opts,
+                        ),
+                        Err(SyncError::SchemaMismatch(_))
+                    ),
+                    "MySQL PAD SPACE utf8mb4_bin must be rejected even under opt-in {opts:?}"
+                );
+            }
 
-            // Case-insensitive source still rejected unless explicitly opted in
+            // Case-insensitive source rejected even under opt-in
             let ci_src = ColumnSchema {
                 collation: Some("utf8mb4_general_ci".into()),
                 ..mysql_pad_space_src.clone()
@@ -781,33 +862,44 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                     &ci_src,
                     &ok_meta.column_details[0],
                     StringPkEquivalenceOptions {
-                        allow_pad_space_source: true,
-                        allow_case_insensitive_source: false,
+                        allow_compatible_no_pad_aliases: true,
                     }
                 ),
                 Err(SyncError::SchemaMismatch(_))
             ));
 
-            // Matching NO PAD source (C.UTF-8) passes strictly with default options, subject to max_length
-            let exact_no_pad_src = ColumnSchema {
+            // Cross-alias NO PAD (`C.UTF-8` vs `C`/`POSIX`) rejected without opt-in, allowed with opt-in!
+            let alias_no_pad_src = ColumnSchema {
                 collation: Some("C.UTF-8".into()),
                 ..mysql_pad_space_src
             };
+            ensure!(matches!(
+                check_string_pk_equivalence(
+                    &alias_no_pad_src,
+                    &ok_meta.column_details[0],
+                    StringPkEquivalenceOptions::default(),
+                ),
+                Err(SyncError::SchemaMismatch(_))
+            ));
             check_string_pk_equivalence(
-                &exact_no_pad_src,
+                &alias_no_pad_src,
                 &ok_meta.column_details[0],
-                StringPkEquivalenceOptions::default(),
+                StringPkEquivalenceOptions {
+                    allow_compatible_no_pad_aliases: true,
+                },
             )?;
             let too_long_src = ColumnSchema {
                 max_length: Some(64),
-                ..exact_no_pad_src
+                ..alias_no_pad_src
             };
             if ok_tbl == "pk_c_ok" {
                 ensure!(matches!(
                     check_string_pk_equivalence(
                         &too_long_src,
                         &ok_meta.column_details[0],
-                        StringPkEquivalenceOptions::default()
+                        StringPkEquivalenceOptions {
+                            allow_compatible_no_pad_aliases: true,
+                        },
                     ),
                     Err(SyncError::SchemaMismatch(_))
                 ));
@@ -815,9 +907,101 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                 check_string_pk_equivalence(
                     &too_long_src,
                     &ok_meta.column_details[0],
-                    StringPkEquivalenceOptions::default(),
+                    StringPkEquivalenceOptions {
+                        allow_compatible_no_pad_aliases: true,
+                    },
                 )?;
             }
+        }
+
+        // preflight_config must enforce string-PK equivalence across every configured table in SyncConfig.
+        {
+            let mut pk_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+            pk_cfg.tables.clear();
+            let mut cols = indexmap::IndexMap::new();
+            cols.insert(
+                "id".into(),
+                ColumnMappingConfig {
+                    target: None,
+                    source_type: Some("varchar(32)".into()),
+                    target_type: "varchar(32)".into(),
+                    nullable: Some(false),
+                    default_value: None,
+                    tinyint_as_bool: None,
+                    zero_date_policy: None,
+                    charset_policy: None,
+                    decimal_overflow_policy: None,
+                    timezone: None,
+                },
+            );
+            pk_cfg.tables.insert(
+                "pk_c_ok".into(),
+                TableConfig {
+                    source_schema: None,
+                    source: "pk_c_ok".into(),
+                    target_schema: Some(schema.to_owned()),
+                    target: "pk_c_ok".into(),
+                    primary_key: vec!["id".into()],
+                    conflict_key: None,
+                    columns: cols,
+                    ignore_columns: vec![],
+                    depends_on: vec![],
+                    deferrable_fk: false,
+                    require_explicit_columns: false,
+                    type_policy: None,
+                    conflict: Default::default(),
+                },
+            );
+            // Source mysql55 uses PAD SPACE utf8mb4_general_ci -> MUST reject in preflight_config!
+            let bad_cfg_res = inspector
+                .preflight_config(
+                    &pk_cfg,
+                    None,
+                    &PgPreflightOptions::default(),
+                    StringPkEquivalenceOptions::default(),
+                )
+                .await;
+            ensure!(
+                matches!(bad_cfg_res, Err(SyncError::SchemaMismatch(_))),
+                "preflight_config must reject MySQL string PK mapped to PG varchar PK, got {bad_cfg_res:?}"
+            );
+
+            // Supplying inspected source NO PAD schema (`C.UTF-8`) with opt-in succeeds!
+            let mut src_schemas = BTreeMap::new();
+            src_schemas.insert(
+                "pk_c_ok".into(),
+                TableSchema {
+                    schema_name: "src".into(),
+                    table_name: "pk_c_ok".into(),
+                    storage_engine: Some("postgresql".into()),
+                    columns: vec![ColumnSchema {
+                        name: "id".into(),
+                        data_type: "varchar".into(),
+                        nullable: false,
+                        unsigned: false,
+                        max_length: Some(32),
+                        precision: None,
+                        scale: None,
+                        character_set: Some("UTF8".into()),
+                        collation: Some("C.UTF-8".into()),
+                        default_expression: None,
+                    }],
+                    primary_key: vec!["id".into()],
+                    unique_constraints: vec![],
+                    foreign_keys: vec![],
+                },
+            );
+            let ok_cfg_res = inspector
+                .preflight_config(
+                    &pk_cfg,
+                    Some(&src_schemas),
+                    &PgPreflightOptions::default(),
+                    StringPkEquivalenceOptions {
+                        allow_compatible_no_pad_aliases: true,
+                    },
+                )
+                .await?;
+            ensure!(ok_cfg_res.contains_key("pk_c_ok"));
         }
 
         for bad_coll_tbl in ["pk_locale", "pk_icu_locale", "pk_nondet", "pk_bpchar"] {
@@ -1044,10 +1228,21 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
         };
         let cleanup = fixture.admin.cleanup();
 
+        // Acquire a real advisory lease on a dedicated PG connection, plus keep an unlocked
+        // dedicated connection to prove pg_locks verification rejects non-lease connections.
+        let mut lease_conn = fixture.admin.connect_dedicated().await?;
+        let mut unlocked_conn = fixture.admin.connect_dedicated().await?;
+        let lock_key = pg_pipeline_advisory_lock_key(&pipeline_id, source_node);
+        let acquired_lease: bool = lease_conn
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+            .await?
+            .get(0);
+        ensure!(acquired_lease, "expected dedicated connection to acquire pipeline advisory lock");
+
         // 3. Before sync_outbox_meta exists, source candidate selection MUST fail closed (`LeaseLost`).
         ensure!(matches!(
             cleanup
-                .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
+                .select_pg_outbox_purge_candidates(&mut lease_conn, &valid_ctx, holder_id, 7, 100)
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
@@ -1067,7 +1262,7 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
         }
         ensure!(matches!(
             cleanup
-                .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
+                .select_pg_outbox_purge_candidates(&mut lease_conn, &valid_ctx, holder_id, 7, 100)
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
@@ -1082,12 +1277,12 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
         };
         ensure!(matches!(
             cleanup
-                .select_pg_outbox_purge_candidates(&zero_gen_ctx, holder_id, 7, 100)
+                .select_pg_outbox_purge_candidates(&mut lease_conn, &zero_gen_ctx, holder_id, 7, 100)
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
 
-        // Update sync_outbox_meta to active_gen = 2; wrong holder or stale epoch MUST still reject.
+        // Update sync_outbox_meta to active_gen = 2; wrong holder, stale epoch, OR unlocked connection MUST reject.
         {
             let client = fixture.admin.get_client().await?;
             client
@@ -1099,7 +1294,7 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
         }
         ensure!(matches!(
             cleanup
-                .select_pg_outbox_purge_candidates(&valid_ctx, "wrong-holder", 7, 100)
+                .select_pg_outbox_purge_candidates(&mut lease_conn, &valid_ctx, "wrong-holder", 7, 100)
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
@@ -1109,15 +1304,21 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
         };
         ensure!(matches!(
             cleanup
-                .select_pg_outbox_purge_candidates(&stale_epoch_ctx, holder_id, 7, 100)
+                .select_pg_outbox_purge_candidates(&mut lease_conn, &stale_epoch_ctx, holder_id, 7, 100)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(&mut unlocked_conn, &valid_ctx, holder_id, 7, 100)
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
 
-        // 4. Real locked source transaction generates unforgeable PgPurgeCandidates + PgSourceAckProof.
+        // 4. Real locked source transaction on lease_conn generates unforgeable PgPurgeCandidates + PgSourceAckProof.
         // External callers have NO constructor for PgSourceAckProof or PgTargetCleanupReceipt!
         let candidates = cleanup
-            .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
+            .select_pg_outbox_purge_candidates(&mut lease_conn, &valid_ctx, holder_id, 7, 100)
             .await?;
         ensure!(candidates.protected_max_id() == Some(seeded_outbox_ids[5]));
         ensure!(
@@ -1128,11 +1329,18 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
             candidates.event_ids()
         );
 
-        // Wrong holder on target cleanup fails closed.
+        // Wrong holder OR wrong target node on target cleanup fails closed.
         ensure!(matches!(
             fixture
                 .admin
-                .purge_applied_events(&valid_ctx, "other-holder", candidates.proof())
+                .purge_applied_events(&valid_ctx, target_node, "other-holder", candidates.proof())
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            fixture
+                .admin
+                .purge_applied_events(&valid_ctx, "wrong-target-node", holder_id, candidates.proof())
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
@@ -1141,7 +1349,7 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
         // deletes proven applied rows, preserves gaps + u64::MAX + high_watermark, and returns real PgTargetCleanupReceipt.
         let receipt = fixture
             .admin
-            .purge_applied_events(&valid_ctx, holder_id, candidates.proof())
+            .purge_applied_events(&valid_ctx, target_node, holder_id, candidates.proof())
             .await?;
         ensure!(receipt.deleted_applied_rows() == 2);
         ensure!(receipt.event_ids() == candidates.event_ids());
@@ -1178,6 +1386,82 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
                 == 105
         );
 
+        // Endpoint identity binding test: an impostor schema with identical scope/holder/epoch
+        // MUST be rejected when trying to consume a receipt minted by another endpoint!
+        {
+            let impostor = IsolatedPgFixture::new("impostor").await?;
+            let impostor_res: Result<()> = async {
+                let imp_mgr = impostor.admin.schema_manager();
+                imp_mgr.ensure_system_tables().await?;
+                imp_mgr
+                    .ensure_pipeline_state_row(
+                        &pipeline_id,
+                        source_node,
+                        target_node,
+                        active_gen,
+                        lease_epoch,
+                        holder_id,
+                    )
+                    .await?;
+                let imp_meta_q = quote_qualified_pg_table(&impostor.schema, OUTBOX_META_TABLE)?;
+                let imp_client = impostor.admin.get_client().await?;
+                imp_client
+                    .execute(
+                        &format!(
+                            "INSERT INTO {imp_meta_q} (\"id\", \"source_generation\", \"high_water_mark\") \
+                             VALUES (1, $1, 105)"
+                        ),
+                        &[&Decimal::from(active_gen)],
+                    )
+                    .await?;
+                let mut imp_lease_conn = impostor.admin.connect_dedicated().await?;
+                // Hand the advisory lease genuinely to the impostor endpoint connection so we isolate
+                // endpoint identity binding (even WITH a live advisory lock, wrong managed_schema fails closed!).
+                let unlocked: bool = lease_conn
+                    .query_one("SELECT pg_advisory_unlock($1)", &[&lock_key])
+                    .await?
+                    .get(0);
+                ensure!(unlocked);
+                let imp_got_lock: bool = imp_lease_conn
+                    .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+                    .await?
+                    .get(0);
+                ensure!(imp_got_lock);
+
+                let imp_err = impostor
+                    .admin
+                    .cleanup()
+                    .purge_pg_outbox_acked(&mut imp_lease_conn, &valid_ctx, holder_id, &receipt)
+                    .await;
+                ensure!(
+                    matches!(imp_err, Err(SyncError::LeaseLost(ref msg)) if msg.contains("endpoint")),
+                    "expected endpoint-identity LeaseLost when impostor holds live advisory lock, got {imp_err:?}"
+                );
+
+                let imp_unlocked: bool = imp_lease_conn
+                    .query_one("SELECT pg_advisory_unlock($1)", &[&lock_key])
+                    .await?
+                    .get(0);
+                ensure!(imp_unlocked);
+                let restored_lock: bool = lease_conn
+                    .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+                    .await?
+                    .get(0);
+                ensure!(restored_lock);
+                Ok(())
+            }
+            .await;
+            impostor.finish(impostor_res).await?;
+        }
+
+        // Consuming valid receipt on an unlocked dedicated connection MUST also fail closed (`LeaseLost`).
+        ensure!(matches!(
+            cleanup
+                .purge_pg_outbox_acked(&mut unlocked_conn, &valid_ctx, holder_id, &receipt)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
         // Simulate fence_seq rotation between target cleanup and source purge -> MUST reject!
         {
             let client = fixture.admin.get_client().await?;
@@ -1193,22 +1477,22 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
         }
         ensure!(matches!(
             cleanup
-                .purge_pg_outbox_acked(&valid_ctx, holder_id, &receipt)
+                .purge_pg_outbox_acked(&mut lease_conn, &valid_ctx, holder_id, &receipt)
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
 
         // Re-run clean candidate selection + idempotent target cleanup under the new fence_seq -> now succeeds!
         let fresh_candidates = cleanup
-            .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
+            .select_pg_outbox_purge_candidates(&mut lease_conn, &valid_ctx, holder_id, 7, 100)
             .await?;
         let fresh_receipt = fixture
             .admin
-            .purge_applied_events(&valid_ctx, holder_id, fresh_candidates.proof())
+            .purge_applied_events(&valid_ctx, target_node, holder_id, fresh_candidates.proof())
             .await?;
         ensure!(fresh_receipt.deleted_applied_rows() == 0); // already deleted on target (idempotent)
         let purged_outbox = cleanup
-            .purge_pg_outbox_acked(&valid_ctx, holder_id, &fresh_receipt)
+            .purge_pg_outbox_acked(&mut lease_conn, &valid_ctx, holder_id, &fresh_receipt)
             .await?;
         ensure!(purged_outbox == 2);
 
@@ -1232,7 +1516,66 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
             "must preserve pending, recent ACK, stale-gen row, and MAX(id) sentinel: {surviving_outbox:?}"
         );
 
-        // 5. Structural drift detection on pre-existing system tables: IF NOT EXISTS MUST NOT pass silently!
+        // 5. Structural & CHECK constraint drift detection on pre-existing system tables:
+        //    NOT VALID, NOT ENFORCED (PG 18), and weaker CHECK predicates MUST all fail closed!
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .batch_execute(&format!(
+                    "ALTER TABLE {applied_q} DROP CONSTRAINT \"sync_applied_events_event_id_check\"; \
+                     ALTER TABLE {applied_q} ADD CONSTRAINT \"sync_applied_events_event_id_check\" \
+                         CHECK (\"event_id\" > 0 AND \"event_id\" <= 18446744073709551615) NOT VALID;"
+                ))
+                .await?;
+        }
+        ensure!(matches!(
+            mgr.verify_system_tables().await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .batch_execute(&format!(
+                    "ALTER TABLE {applied_q} DROP CONSTRAINT \"sync_applied_events_event_id_check\"; \
+                     ALTER TABLE {applied_q} ADD CONSTRAINT \"sync_applied_events_event_id_check\" \
+                         CHECK (\"event_id\" > 0 AND \"event_id\" <= 18446744073709551615) NOT ENFORCED;"
+                ))
+                .await?;
+        }
+        ensure!(matches!(
+            mgr.verify_system_tables().await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .batch_execute(&format!(
+                    "ALTER TABLE {applied_q} DROP CONSTRAINT \"sync_applied_events_event_id_check\"; \
+                     ALTER TABLE {applied_q} ADD CONSTRAINT \"sync_applied_events_event_id_check\" \
+                         CHECK (\"event_id\" >= 0 AND \"event_id\" <= 18446744073709551615);"
+                ))
+                .await?;
+        }
+        ensure!(matches!(
+            mgr.ensure_system_tables().await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        // Restore canonical CHECK constraint -> verify_system_tables passes again.
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .batch_execute(&format!(
+                    "ALTER TABLE {applied_q} DROP CONSTRAINT \"sync_applied_events_event_id_check\"; \
+                     ALTER TABLE {applied_q} ADD CONSTRAINT \"sync_applied_events_event_id_check\" \
+                         CHECK (\"event_id\" > 0 AND \"event_id\" <= 18446744073709551615);"
+                ))
+                .await?;
+        }
+        mgr.verify_system_tables().await?;
+
         {
             let client = fixture.admin.get_client().await?;
             client

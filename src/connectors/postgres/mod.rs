@@ -15,7 +15,8 @@ use crate::core::models::ApplyContext;
 use crate::core::traits::DbConnector;
 
 pub use self::cleanup::{
-    PgCoordinatedCleanup, PgPurgeCandidates, PgSourceAckProof, PgTargetCleanupReceipt,
+    PgCoordinatedCleanup, PgEndpointIdentity, PgPurgeCandidates, PgSourceAckProof,
+    PgTargetCleanupReceipt, pg_pipeline_advisory_lock_key,
 };
 use self::metadata::PgMetadataInspector;
 pub use self::pool::{PgDedicatedConnection, PgPoolManager, PgServerInfo};
@@ -86,11 +87,12 @@ impl PostgresConnector {
     pub async fn purge_applied_events(
         &self,
         context: &ApplyContext,
+        target_node_id: &str,
         holder_id: &str,
         ack_proof: &PgSourceAckProof,
     ) -> SyncResult<PgTargetCleanupReceipt> {
         self.cleanup()
-            .purge_applied_events(context, holder_id, ack_proof)
+            .purge_applied_events(context, target_node_id, holder_id, ack_proof)
             .await
     }
 }

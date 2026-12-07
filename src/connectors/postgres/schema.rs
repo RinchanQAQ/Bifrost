@@ -268,11 +268,43 @@ struct ExpectedColumn {
     identity: Option<&'static str>,
 }
 
+enum ExpectedCheck {
+    PositiveU64(&'static str),
+    NonNegativeU64(&'static str),
+    OptionalPositiveU64(&'static str),
+    GreaterZero(&'static str),
+    GreaterEqualZero(&'static str),
+    SingletonId,
+    OpType,
+}
+
+impl ExpectedCheck {
+    fn canonical_pg18_def(&self) -> String {
+        match self {
+            Self::PositiveU64(c) => {
+                format!("CHECK ({c} > 0::numeric AND {c} <= '{U64_MAX_STR}'::numeric)")
+            }
+            Self::NonNegativeU64(c) => {
+                format!("CHECK ({c} >= 0::numeric AND {c} <= '{U64_MAX_STR}'::numeric)")
+            }
+            Self::OptionalPositiveU64(c) => format!(
+                "CHECK ({c} IS NULL OR {c} > 0::numeric AND {c} <= '{U64_MAX_STR}'::numeric)"
+            ),
+            Self::GreaterZero(c) => format!("CHECK ({c} > 0)"),
+            Self::GreaterEqualZero(c) => format!("CHECK ({c} >= 0)"),
+            Self::SingletonId => "CHECK (id = 1)".into(),
+            Self::OpType => {
+                "CHECK (op_type = ANY (ARRAY['I'::bpchar, 'U'::bpchar, 'D'::bpchar]))".into()
+            }
+        }
+    }
+}
+
 struct ExpectedSystemTable {
     name: &'static str,
     columns: &'static [ExpectedColumn],
     primary_key: &'static [&'static str],
-    required_checks: &'static [&'static [&'static str]],
+    required_checks: &'static [ExpectedCheck],
     required_indexes: &'static [&'static [&'static str]],
 }
 
@@ -312,8 +344,8 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
             "event_id",
         ],
         required_checks: &[
-            &["source_generation", U64_MAX_STR],
-            &["event_id", U64_MAX_STR],
+            ExpectedCheck::PositiveU64("source_generation"),
+            ExpectedCheck::PositiveU64("event_id"),
         ],
         required_indexes: &[],
     },
@@ -332,10 +364,10 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
         ],
         primary_key: &["pipeline_id", "source_node_id"],
         required_checks: &[
-            &["source_generation", U64_MAX_STR],
-            &["event_id_high_watermark", U64_MAX_STR],
-            &["lease_epoch >= 0"],
-            &["fence_seq > 0"],
+            ExpectedCheck::NonNegativeU64("source_generation"),
+            ExpectedCheck::NonNegativeU64("event_id_high_watermark"),
+            ExpectedCheck::GreaterEqualZero("lease_epoch"),
+            ExpectedCheck::GreaterZero("fence_seq"),
         ],
         required_indexes: &[],
     },
@@ -365,10 +397,10 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
             "event_id",
         ],
         required_checks: &[
-            &["source_generation", U64_MAX_STR],
-            &["event_id", U64_MAX_STR],
-            &["op_type"],
-            &["attempts > 0"],
+            ExpectedCheck::PositiveU64("source_generation"),
+            ExpectedCheck::PositiveU64("event_id"),
+            ExpectedCheck::OpType,
+            ExpectedCheck::GreaterZero("attempts"),
         ],
         required_indexes: &[],
     },
@@ -395,8 +427,8 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
             "table_name",
         ],
         required_checks: &[
-            &["source_generation", U64_MAX_STR],
-            &["rows_copied", U64_MAX_STR],
+            ExpectedCheck::NonNegativeU64("source_generation"),
+            ExpectedCheck::NonNegativeU64("rows_copied"),
         ],
         required_indexes: &[],
     },
@@ -428,11 +460,11 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
         ],
         primary_key: &["id"],
         required_checks: &[
-            &["id > 0"],
-            &["op_type"],
-            &["capture_generation", U64_MAX_STR],
-            &["old_base_version", U64_MAX_STR],
-            &["new_base_version", U64_MAX_STR],
+            ExpectedCheck::GreaterZero("id"),
+            ExpectedCheck::OpType,
+            ExpectedCheck::NonNegativeU64("capture_generation"),
+            ExpectedCheck::OptionalPositiveU64("old_base_version"),
+            ExpectedCheck::OptionalPositiveU64("new_base_version"),
         ],
         required_indexes: &[
             &["status", "next_attempt_at", "id"],
@@ -448,9 +480,9 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
         ],
         primary_key: &["id"],
         required_checks: &[
-            &["id = 1"],
-            &["source_generation", U64_MAX_STR],
-            &["high_water_mark", U64_MAX_STR],
+            ExpectedCheck::SingletonId,
+            ExpectedCheck::PositiveU64("source_generation"),
+            ExpectedCheck::NonNegativeU64("high_water_mark"),
         ],
         required_indexes: &[],
     },
@@ -501,11 +533,11 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
         ],
         primary_key: &["pipeline_id", "resolution_id"],
         required_checks: &[
-            &["source_generation", U64_MAX_STR],
-            &["source_event_id", U64_MAX_STR],
-            &["source_version", U64_MAX_STR],
-            &["peer_generation", U64_MAX_STR],
-            &["peer_version", U64_MAX_STR],
+            ExpectedCheck::PositiveU64("source_generation"),
+            ExpectedCheck::PositiveU64("source_event_id"),
+            ExpectedCheck::NonNegativeU64("source_version"),
+            ExpectedCheck::NonNegativeU64("peer_generation"),
+            ExpectedCheck::NonNegativeU64("peer_version"),
         ],
         required_indexes: &[&["pipeline_id", "audit_state", "updated_at"]],
     },
@@ -811,29 +843,41 @@ pub(crate) async fn verify_system_tables_on_client(
             )));
         }
 
-        // 3. Verify CHECK constraints (including u64::MAX bounds and singleton guards).
+        // 3. Verify CHECK constraints: all checks must be convalidated=true AND conenforced=true,
+        // and each required check must exactly match its canonical PG 18 pg_get_constraintdef().
         let check_rows = run_pg(
             deadline,
             "verify PostgreSQL system table CHECK constraints",
             client.query(
-                "SELECT pg_get_constraintdef(con.oid, true)
+                "SELECT con.conname, con.convalidated, con.conenforced, pg_get_constraintdef(con.oid, true)
                  FROM pg_constraint con
                  WHERE con.conrelid = $1 AND con.contype = 'c'",
                 &[&oid],
             ),
         )
         .await?;
-        let check_defs: Vec<String> = check_rows.into_iter().map(|r| r.get(0)).collect();
-        for required_tokens in spec.required_checks {
-            let found = check_defs.iter().any(|def| {
-                let compact = def.replace(['"', ' '], "");
-                required_tokens
-                    .iter()
-                    .all(|tok| compact.contains(&tok.replace(' ', "")))
-            });
-            if !found {
+        let mut normalized_checks: Vec<String> = Vec::with_capacity(check_rows.len());
+        for row in check_rows {
+            let conname: String = row.get(0);
+            let convalidated: bool = row.get(1);
+            let conenforced: bool = row.get(2);
+            let def: String = row.get(3);
+            if !convalidated || !conenforced {
                 return Err(SyncError::SchemaMismatch(format!(
-                    "system table {schema}.{} is missing required CHECK constraint matching {required_tokens:?}; observed {check_defs:?}",
+                    "system table {schema}.{} CHECK constraint {conname:?} is not valid/enforced (convalidated={convalidated}, conenforced={conenforced}): {def}",
+                    spec.name
+                )));
+            }
+            normalized_checks.push(normalize_pg_check_def(&def));
+        }
+        for required in spec.required_checks {
+            let expected_def = normalize_pg_check_def(&required.canonical_pg18_def());
+            if !normalized_checks
+                .iter()
+                .any(|actual| actual == &expected_def)
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "system table {schema}.{} lacks exact enforced CHECK constraint {expected_def:?}; observed {normalized_checks:?}",
                     spec.name
                 )));
             }
@@ -881,6 +925,11 @@ pub(crate) async fn verify_system_tables_on_client(
     Ok(())
 }
 
+fn normalize_pg_check_def(raw: &str) -> String {
+    let unquoted = raw.replace('"', "");
+    unquoted.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn parse_u64_numeric(text: &str, field: &str) -> SyncResult<u64> {
     text.trim().parse::<u64>().map_err(|_| {
         SyncError::DataConversionError(format!("invalid u64 NUMERIC value {text:?} for {field}"))
@@ -920,5 +969,36 @@ mod tests {
         assert!(joined.contains("\"resolution_id\" BYTEA NOT NULL"));
         assert!(joined.contains("\"redacted_pk_id\" BYTEA NOT NULL"));
         assert!(!joined.contains("BIGSERIAL"));
+    }
+
+    #[test]
+    fn canonical_check_matching_rejects_weaker_predicates() {
+        let expected =
+            normalize_pg_check_def(&ExpectedCheck::PositiveU64("event_id").canonical_pg18_def());
+        assert_eq!(
+            normalize_pg_check_def(
+                "CHECK (\"event_id\" > 0::numeric AND \"event_id\" <= '18446744073709551615'::numeric)"
+            ),
+            expected
+        );
+        // Weaker predicates MUST never match under exact canonical comparison.
+        assert_ne!(
+            normalize_pg_check_def(
+                "CHECK (event_id >= 0::numeric AND event_id <= '18446744073709551615'::numeric)"
+            ),
+            expected
+        );
+        assert_ne!(
+            normalize_pg_check_def(
+                "CHECK (event_id > 0::numeric AND event_id <= '18446744073709551616'::numeric)"
+            ),
+            expected
+        );
+        assert_ne!(
+            normalize_pg_check_def(
+                "CHECK (event_id > 0::numeric AND event_id <= '18446744073709551615'::numeric OR event_id = 0::numeric)"
+            ),
+            expected
+        );
     }
 }

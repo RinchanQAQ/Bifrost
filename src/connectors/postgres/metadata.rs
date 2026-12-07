@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use crate::config::{SyncConfig, SyncMode};
+use crate::config::{DbDriver, NodeConfig, SyncConfig, SyncMode, TableConfig};
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::{
     ColumnSchema, ForeignKeySchema, PrimaryKeyGeneration, ReferentialAction, SchemaFingerprint,
@@ -35,6 +35,8 @@ pub struct PgColumnDetail {
 /// Detailed PG unique constraint/index metadata used for GAP-07 deferrable validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgUniqueConstraintDetail {
+    pub relation_schema: String,
+    pub relation_table: String,
     pub name: String,
     pub columns: Vec<String>,
     pub deferrable: bool,
@@ -103,10 +105,10 @@ pub struct PgPreflightOptions {
 /// Explicit cross-engine string primary-key collation equivalence policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StringPkEquivalenceOptions {
-    /// Explicitly acknowledge MySQL `PAD SPACE` (e.g. `utf8mb4_bin`) vs PostgreSQL `NO PAD` trailing-space difference.
-    pub allow_pad_space_source: bool,
-    /// Explicitly acknowledge case-insensitive source collation (`*_ci`) vs PostgreSQL byte-order collation.
-    pub allow_case_insensitive_source: bool,
+    /// Explicitly permits equivalent `NO PAD` byte-order aliases within the exact byte-comparison
+    /// family (for example `"C"` <-> `"C.UTF-8"` or `"POSIX"`). Never overrides incompatible
+    /// semantics such as MySQL `PAD SPACE` (`utf8mb4_bin`) or case-insensitive (`*_ci` / `citext`).
+    pub allow_compatible_no_pad_aliases: bool,
 }
 
 /// Metadata inspector for PostgreSQL 18.7 endpoints.
@@ -255,24 +257,42 @@ impl PgMetadataInspector {
             columns.push(col);
         }
 
-        // Primary key & constraint-backed unique constraints (with deferrable status).
+        // Primary key & constraint-backed unique constraints across root + leaf partitions/children.
         let constraint_rows = run_pg(
             deadline,
-            "inspect PostgreSQL PK and unique constraints",
+            "inspect PostgreSQL PK and unique constraints across inheritance tree",
             client.query(
-                "SELECT
+                "WITH RECURSIVE inh_desc(oid) AS (
+                    SELECT $1::oid
+                    UNION
+                    SELECT i.inhrelid
+                    FROM pg_inherits i
+                    JOIN inh_desc d ON d.oid = i.inhparent
+                 )
+                 SELECT
+                    rn.nspname AS rel_schema,
+                    rc.relname AS rel_table,
                     con.conname,
                     con.contype::text,
                     con.condeferrable,
                     con.condeferred,
                     a.attname,
-                    k.ord::int4
+                    k.ord::int4,
+                    (con.conrelid = $1) AS is_root_table
                  FROM pg_constraint con
+                 JOIN pg_class rc ON rc.oid = con.conrelid
+                 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
                  CROSS JOIN LATERAL UNNEST(con.conkey) WITH ORDINALITY AS k(attnum, ord)
                  JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
-                 WHERE con.conrelid = $1
-                   AND con.contype IN ('p', 'u')
-                 ORDER BY con.contype, con.conname, k.ord",
+                 WHERE (
+                     (con.conrelid = $1 AND con.contype IN ('p', 'u'))
+                     OR (
+                         con.conrelid IN (SELECT oid FROM inh_desc WHERE oid <> $1)
+                         AND con.contype = 'u'
+                         AND con.conparentid = 0
+                     )
+                 )
+                 ORDER BY (con.conrelid = $1) DESC, con.contype, rn.nspname, rc.relname, con.conname, k.ord",
                 &[&oid],
             ),
         )
@@ -282,45 +302,60 @@ impl PgMetadataInspector {
         let mut pk_deferrable = false;
         let mut pk_initially_deferred = false;
         let mut primary_key = Vec::new();
-        let mut unique_map: BTreeMap<String, PgUniqueConstraintDetail> = BTreeMap::new();
+        let mut unique_map: BTreeMap<(String, String, String), PgUniqueConstraintDetail> =
+            BTreeMap::new();
 
         for row in constraint_rows {
-            let conname: String = row.get(0);
-            let contype: String = row.get(1);
-            let deferrable: bool = row.get(2);
-            let initially_deferred: bool = row.get(3);
-            let colname: String = row.get(4);
-            if contype == "p" {
+            let rel_schema: String = row.get(0);
+            let rel_table: String = row.get(1);
+            let conname: String = row.get(2);
+            let contype: String = row.get(3);
+            let deferrable: bool = row.get(4);
+            let initially_deferred: bool = row.get(5);
+            let colname: String = row.get(6);
+            let is_root: bool = row.get(8);
+            if contype == "p" && is_root {
                 pk_constraint_name = Some(conname);
                 pk_deferrable = deferrable;
                 pk_initially_deferred = initially_deferred;
                 primary_key.push(colname);
             } else {
-                let entry =
-                    unique_map
-                        .entry(conname.clone())
-                        .or_insert_with(|| PgUniqueConstraintDetail {
-                            name: conname,
-                            columns: Vec::new(),
-                            deferrable,
-                            initially_deferred,
-                            is_constraint_backed: true,
-                            is_partial: false,
-                            is_expression: false,
-                            predicate: None,
-                            expression: None,
-                        });
+                let key = (rel_schema.clone(), rel_table.clone(), conname.clone());
+                let entry = unique_map
+                    .entry(key)
+                    .or_insert_with(|| PgUniqueConstraintDetail {
+                        relation_schema: rel_schema,
+                        relation_table: rel_table,
+                        name: conname,
+                        columns: Vec::new(),
+                        deferrable,
+                        initially_deferred,
+                        is_constraint_backed: true,
+                        is_partial: false,
+                        is_expression: false,
+                        predicate: None,
+                        expression: None,
+                    });
                 entry.columns.push(colname);
             }
         }
 
-        // Capture ALL standalone UNIQUE indexes (standard, partial `WHERE`, and expression indexes)
-        // not backed by a `pg_constraint` entry so GAP-07 never silently skips them.
+        // Capture ALL standalone UNIQUE indexes (standard, partial `WHERE`, expression, AND
+        // foreign-key-backing indexes where `con.contype = 'f'`) across root + leaf partitions.
         let idx_rows = run_pg(
             deadline,
-            "inspect PostgreSQL unique indexes",
+            "inspect PostgreSQL unique indexes across inheritance tree",
             client.query(
-                "SELECT
+                "WITH RECURSIVE inh_desc(oid) AS (
+                    SELECT $1::oid
+                    UNION
+                    SELECT i.inhrelid
+                    FROM pg_inherits i
+                    JOIN inh_desc d ON d.oid = i.inhparent
+                 )
+                 SELECT
+                    rn.nspname AS rel_schema,
+                    rc.relname AS rel_table,
                     ic.relname AS index_name,
                     COALESCE(a.attname, '<expr>') AS col_name,
                     (i.indpred IS NOT NULL) AS is_partial,
@@ -329,47 +364,58 @@ impl PgMetadataInspector {
                     pg_get_expr(i.indexprs, i.indrelid) AS expression,
                     k.ord::int4
                  FROM pg_index i
+                 JOIN pg_class rc ON rc.oid = i.indrelid
+                 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
                  JOIN pg_class ic ON ic.oid = i.indexrelid
                  CROSS JOIN LATERAL UNNEST(i.indkey) WITH ORDINALITY AS k(attnum, ord)
                  LEFT JOIN pg_attribute a
                    ON a.attrelid = i.indrelid
                   AND a.attnum = k.attnum
                   AND k.attnum > 0
-                 WHERE i.indrelid = $1
+                 WHERE i.indrelid IN (SELECT oid FROM inh_desc)
                    AND i.indisunique
                    AND NOT i.indisprimary
                    AND NOT EXISTS (
                        SELECT 1 FROM pg_constraint con
                        WHERE con.conindid = i.indexrelid
+                         AND con.contype IN ('p', 'u')
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_inherits pi
+                       WHERE pi.inhrelid = i.indexrelid
                    )
                    AND k.ord <= i.indnkeyatts
-                 ORDER BY ic.relname, k.ord",
+                 ORDER BY (i.indrelid = $1) DESC, rn.nspname, rc.relname, ic.relname, k.ord",
                 &[&oid],
             ),
         )
         .await?;
 
         for row in idx_rows {
-            let index_name: String = row.get(0);
-            let colname: String = row.get(1);
-            let is_partial: bool = row.get(2);
-            let is_expression: bool = row.get(3);
-            let predicate: Option<String> = row.get(4);
-            let expression: Option<String> = row.get(5);
-            let entry =
-                unique_map
-                    .entry(index_name.clone())
-                    .or_insert_with(|| PgUniqueConstraintDetail {
-                        name: index_name,
-                        columns: Vec::new(),
-                        deferrable: false,
-                        initially_deferred: false,
-                        is_constraint_backed: false,
-                        is_partial,
-                        is_expression,
-                        predicate,
-                        expression,
-                    });
+            let rel_schema: String = row.get(0);
+            let rel_table: String = row.get(1);
+            let index_name: String = row.get(2);
+            let colname: String = row.get(3);
+            let is_partial: bool = row.get(4);
+            let is_expression: bool = row.get(5);
+            let predicate: Option<String> = row.get(6);
+            let expression: Option<String> = row.get(7);
+            let key = (rel_schema.clone(), rel_table.clone(), index_name.clone());
+            let entry = unique_map
+                .entry(key)
+                .or_insert_with(|| PgUniqueConstraintDetail {
+                    relation_schema: rel_schema,
+                    relation_table: rel_table,
+                    name: index_name,
+                    columns: Vec::new(),
+                    deferrable: false,
+                    initially_deferred: false,
+                    is_constraint_backed: false,
+                    is_partial,
+                    is_expression,
+                    predicate,
+                    expression,
+                });
             entry.columns.push(colname);
         }
 
@@ -632,13 +678,35 @@ impl PgMetadataInspector {
         Ok(meta)
     }
 
-    /// Preflights a PostgreSQL table against a loaded `SyncConfig`, validating mode-aware constraints.
+    /// Preflights a PostgreSQL table against a loaded `SyncConfig`, validating mode-aware constraints
+    /// AND string primary-key collation equivalence against the configured peer/source node.
     pub async fn preflight_table_for_config(
         &self,
         config: &SyncConfig,
         schema_name: &str,
         table_name: &str,
         allow_secondary_unique_swap: bool,
+    ) -> SyncResult<PgTableMetadata> {
+        self.preflight_table_for_config_with_sources(
+            config,
+            schema_name,
+            table_name,
+            allow_secondary_unique_swap,
+            None,
+            StringPkEquivalenceOptions::default(),
+        )
+        .await
+    }
+
+    /// Preflights one configured table with optional inspected peer schemas and explicit string-PK alias policy.
+    pub async fn preflight_table_for_config_with_sources(
+        &self,
+        config: &SyncConfig,
+        schema_name: &str,
+        table_name: &str,
+        allow_secondary_unique_swap: bool,
+        source_schemas: Option<&BTreeMap<String, TableSchema>>,
+        equivalence_options: StringPkEquivalenceOptions,
     ) -> SyncResult<PgTableMetadata> {
         let meta = self.inspect_table_detail(schema_name, table_name).await?;
         let options = PgPreflightOptions {
@@ -651,7 +719,67 @@ impl PgMetadataInspector {
             allowed_nonstandard_unique_indexes: BTreeSet::new(),
         };
         validate_pg_table_preflight(&meta, &options)?;
+
+        // Check every configured mapping referencing this target table for cross-engine string PK equivalence.
+        let peer_node = config.source_node();
+        for (logical_key, table_cfg) in &config.tables {
+            let cfg_schema = table_cfg
+                .target_schema
+                .as_deref()
+                .or_else(|| self.pool.node_config().schema.as_deref())
+                .unwrap_or("public");
+            if cfg_schema == schema_name && table_cfg.target == table_name {
+                let src_table = source_schemas
+                    .and_then(|map| map.get(&table_cfg.source).or_else(|| map.get(logical_key)));
+                validate_configured_table_string_pks(
+                    config,
+                    peer_node,
+                    table_cfg,
+                    &meta,
+                    src_table,
+                    equivalence_options,
+                )?;
+            }
+        }
         Ok(meta)
+    }
+
+    /// Runs startup preflight across EVERY table in `SyncConfig`, including cross-engine string
+    /// primary-key collation equivalence checks for every table with string primary keys.
+    pub async fn preflight_config(
+        &self,
+        config: &SyncConfig,
+        source_schemas: Option<&BTreeMap<String, TableSchema>>,
+        table_options: &PgPreflightOptions,
+        equivalence_options: StringPkEquivalenceOptions,
+    ) -> SyncResult<BTreeMap<String, PgTableMetadata>> {
+        let pg_node_schema = self
+            .pool
+            .node_config()
+            .schema
+            .as_deref()
+            .unwrap_or("public");
+        let peer_node = config.source_node();
+        let mut results = BTreeMap::new();
+        for (logical_key, table_cfg) in &config.tables {
+            let schema_name = table_cfg.target_schema.as_deref().unwrap_or(pg_node_schema);
+            let meta = self
+                .inspect_table_detail(schema_name, &table_cfg.target)
+                .await?;
+            validate_pg_table_preflight(&meta, table_options)?;
+            let src_table = source_schemas
+                .and_then(|map| map.get(&table_cfg.source).or_else(|| map.get(logical_key)));
+            validate_configured_table_string_pks(
+                config,
+                peer_node,
+                table_cfg,
+                &meta,
+                src_table,
+                equivalence_options,
+            )?;
+            results.insert(logical_key.clone(), meta);
+        }
+        Ok(results)
     }
 
     /// Checks runtime and/or installation privileges on the target schema and business tables.
@@ -970,9 +1098,13 @@ pub fn validate_string_pk_collation(detail: &PgColumnDetail, strict: bool) -> Sy
     Ok(())
 }
 
-/// Verifies cross-engine equivalence between a mapped source string column and a PG string PK column,
-/// explicitly rejecting MySQL `PAD SPACE` / case-insensitive vs PostgreSQL `NO PAD` mismatches
-/// unless explicitly permitted via [`StringPkEquivalenceOptions`].
+/// Verifies cross-engine equivalence between a mapped source string column and a PG string PK column.
+///
+/// Known incompatible rules (`PAD SPACE` collations such as MySQL `utf8mb4_bin` or locale collations
+/// against PG `NO PAD`, and case-insensitive `*_ci`/`citext` collations against PG byte-order
+/// collations) are ALWAYS rejected even if `options.allow_compatible_no_pad_aliases` is enabled.
+/// Only genuinely equivalent `NO PAD` byte-order collations (`C`, `POSIX`, `C.UTF-8`, `C.utf8`,
+/// `ucs_basic`) or raw binary columns are accepted.
 pub fn check_string_pk_equivalence(
     source_pk: &ColumnSchema,
     pg_pk: &PgColumnDetail,
@@ -998,29 +1130,142 @@ pub fn check_string_pk_equivalence(
         return Ok(());
     }
 
-    if let Some(src_coll) = source_pk.collation.as_deref() {
-        let lower = src_coll.to_ascii_lowercase();
-        if (lower.ends_with("_ci") || lower == "citext") && !options.allow_case_insensitive_source {
-            return Err(SyncError::SchemaMismatch(format!(
-                "source PK {} uses case-insensitive collation {src_coll:?}, incompatible with PostgreSQL byte-order collation {:?}",
-                source_pk.name, pg_pk.effective_collation
-            )));
-        }
-        // MySQL character collations (including *_bin such as utf8mb4_bin) use PAD SPACE semantics
-        // where `'a' = 'a '`, unlike PG NO PAD (`C`, `POSIX`, `C.UTF-8`). Reject unless explicit opt-in.
-        if !is_binary_byte_order_collation(src_coll) && !options.allow_pad_space_source {
-            return Err(SyncError::SchemaMismatch(format!(
-                "source PK {} uses PAD SPACE/locale collation {src_coll:?}, incompatible with PostgreSQL NO PAD collation {:?} unless explicitly configured",
-                source_pk.name, pg_pk.effective_collation
-            )));
-        }
-    } else if source_pk.character_set.is_some() && !options.allow_pad_space_source {
+    let Some(src_coll) = source_pk.collation.as_deref() else {
         return Err(SyncError::SchemaMismatch(format!(
             "source string PK {} lacks explicit NO PAD collation metadata",
             source_pk.name
         )));
+    };
+    let lower = src_coll.to_ascii_lowercase();
+    if lower.ends_with("_ci") || lower == "citext" {
+        return Err(SyncError::SchemaMismatch(format!(
+            "source PK {} uses case-insensitive collation {src_coll:?}, permanently incompatible with PostgreSQL byte-order collation {:?}",
+            source_pk.name, pg_pk.effective_collation
+        )));
+    }
+    if !is_binary_byte_order_collation(src_coll) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "source PK {} uses PAD SPACE/locale collation {src_coll:?}, permanently incompatible with PostgreSQL NO PAD collation {:?}",
+            source_pk.name, pg_pk.effective_collation
+        )));
+    }
+
+    let pg_coll = pg_pk.effective_collation.as_deref().unwrap_or("unknown");
+    if canonical_no_pad_collation(src_coll) != canonical_no_pad_collation(pg_coll)
+        && !options.allow_compatible_no_pad_aliases
+    {
+        return Err(SyncError::SchemaMismatch(format!(
+            "source PK {} NO PAD collation {src_coll:?} differs from PostgreSQL collation {pg_coll:?}; enable explicit alias opt-in if both use pure byte equality",
+            source_pk.name
+        )));
     }
     Ok(())
+}
+
+fn validate_configured_table_string_pks(
+    config: &SyncConfig,
+    peer_node: Option<&NodeConfig>,
+    table_cfg: &TableConfig,
+    pg_meta: &PgTableMetadata,
+    source_schema: Option<&TableSchema>,
+    equivalence_options: StringPkEquivalenceOptions,
+) -> SyncResult<()> {
+    let mapped_pks = table_cfg.mapped_primary_key();
+    for (idx, target_pk_col) in mapped_pks.iter().enumerate() {
+        let Some(pg_detail) = pg_meta
+            .column_details
+            .iter()
+            .find(|c| &c.column.name == target_pk_col)
+        else {
+            return Err(SyncError::SchemaMismatch(format!(
+                "configured primary key column {target_pk_col:?} missing on PostgreSQL table {}.{}",
+                pg_meta.schema.schema_name, pg_meta.schema.table_name
+            )));
+        };
+        if !is_pg_string_type(&pg_detail.udt_name, &pg_detail.column.data_type) {
+            continue;
+        }
+        let Some(src_pk_name) = table_cfg.primary_key.get(idx) else {
+            continue;
+        };
+        let derived_src_col;
+        let src_col = if let Some(src_tbl) = source_schema {
+            src_tbl
+                .columns
+                .iter()
+                .find(|c| &c.name == src_pk_name)
+                .ok_or_else(|| {
+                    SyncError::SchemaMismatch(format!(
+                        "configured source PK column {src_pk_name:?} missing in source table {}",
+                        src_tbl.table_name
+                    ))
+                })?
+        } else {
+            derived_src_col = synthesize_source_pk_from_config(
+                config,
+                peer_node,
+                table_cfg,
+                src_pk_name,
+                pg_detail,
+            );
+            &derived_src_col
+        };
+        check_string_pk_equivalence(src_col, pg_detail, equivalence_options)?;
+    }
+    Ok(())
+}
+
+fn synthesize_source_pk_from_config(
+    config: &SyncConfig,
+    peer_node: Option<&NodeConfig>,
+    table_cfg: &TableConfig,
+    src_pk_name: &str,
+    pg_detail: &PgColumnDetail,
+) -> ColumnSchema {
+    let col_cfg = table_cfg.columns.get(src_pk_name);
+    let src_type = col_cfg
+        .and_then(|c| c.source_type.as_deref())
+        .unwrap_or(pg_detail.column.data_type.as_str())
+        .to_owned();
+    let lower_type = src_type.to_ascii_lowercase();
+    let is_raw_binary = lower_type.starts_with("varbinary")
+        || lower_type.starts_with("binary")
+        || lower_type.contains("blob")
+        || lower_type == "bytea";
+
+    let is_mysql_source = peer_node.is_some_and(|n| n.driver == DbDriver::Mysql55);
+    let src_charset = peer_node
+        .and_then(|n| n.charset.as_deref())
+        .or(Some(config.type_policy.source_charset.as_str()));
+    let (character_set, collation) = if is_raw_binary {
+        (None, None)
+    } else if is_mysql_source {
+        let cs = src_charset.unwrap_or("utf8mb4").to_owned();
+        let coll = format!("{cs}_bin");
+        (Some(cs), Some(coll))
+    } else {
+        (Some("UTF8".into()), pg_detail.effective_collation.clone())
+    };
+
+    ColumnSchema {
+        name: src_pk_name.to_owned(),
+        data_type: src_type,
+        nullable: false,
+        unsigned: false,
+        max_length: None,
+        precision: None,
+        scale: None,
+        character_set,
+        collation,
+        default_expression: None,
+    }
+}
+
+fn canonical_no_pad_collation(collation: &str) -> &str {
+    match collation.trim().trim_matches('"') {
+        "C.utf8" | "C.UTF-8" => "C.UTF-8",
+        other => other,
+    }
 }
 
 pub fn compute_pg_schema_fingerprint(meta: &PgTableMetadata) -> SyncResult<SchemaFingerprint> {
@@ -1286,6 +1531,8 @@ mod tests {
             pk_deferrable: false,
             pk_initially_deferred: false,
             unique_details: vec![PgUniqueConstraintDetail {
+                relation_schema: "mirror".into(),
+                relation_table: "orders".into(),
                 name: "uq_orders_code".into(),
                 columns: vec!["code".into()],
                 deferrable: false,

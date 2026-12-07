@@ -314,13 +314,12 @@ impl PgPoolManager {
                     // Pool saturation / wait timeout is NOT a broken connection: do not evict or rebuild.
                     return Err(err);
                 }
-                Err(PoolAcquireError::BrokenConnection(_)) => {
-                    self.reconnect_if_epoch(epoch_before).await?;
-                    let client = self
-                        .acquire_attempt()
-                        .await
-                        .map_err(PoolAcquireError::into_sync_error)?;
-                    return self.verify_client_or_evict(client).await;
+                Err(PoolAcquireError::BrokenRecycle(_)) => {
+                    // Recycle timeout/failure indicates a stale broken backend connection evicted by recycle.
+                    self.evicted_count.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(PoolAcquireError::CreateFailure(err)) => {
+                    return Err(err);
                 }
                 Err(PoolAcquireError::Fatal(err)) => return Err(err),
             }
@@ -367,7 +366,7 @@ impl PgPoolManager {
                 PoolState::Connected(pool) => pool.clone(),
             }
         };
-        acquire_from_pool(&pool, self.session.acquire_timeout).await
+        acquire_from_pool(&pool).await
     }
 
     /// Closes the current pool, creates a fresh pool, validates health, and bumps `pool_epoch`.
@@ -465,7 +464,7 @@ impl PgPoolManager {
             .min(self.session.max_connections);
         let mut warmed = Vec::with_capacity(warm_count);
         for _ in 0..warm_count.max(1) {
-            let client = acquire_from_pool(&pool, self.session.acquire_timeout)
+            let client = acquire_from_pool(&pool)
                 .await
                 .map_err(PoolAcquireError::into_sync_error)?;
             let info = query_server_info(&client, self.session.query_timeout).await?;
@@ -589,22 +588,27 @@ fn map_pg_error_for(operation: &str, err: &tokio_postgres::Error) -> SyncError {
     SyncError::ConnectionError(format!("{operation}: {sanitized}"))
 }
 
+#[derive(Debug)]
 enum PoolAcquireError {
     Saturated(SyncError),
-    BrokenConnection(SyncError),
+    CreateFailure(SyncError),
+    BrokenRecycle(SyncError),
     Fatal(SyncError),
 }
 
 impl PoolAcquireError {
     fn into_sync_error(self) -> SyncError {
         match self {
-            Self::Saturated(err) | Self::BrokenConnection(err) | Self::Fatal(err) => err,
+            Self::Saturated(err)
+            | Self::CreateFailure(err)
+            | Self::BrokenRecycle(err)
+            | Self::Fatal(err) => err,
         }
     }
 }
 
-/// Maps a [`deadpool_postgres::PoolError`] to [`SyncError`], distinguishing pool wait saturation
-/// from broken backend/recycling connections.
+/// Maps a [`deadpool_postgres::PoolError`] to [`SyncError`], distinguishing pool wait saturation,
+/// connection creation timeouts/failures, and broken recycle evictions.
 pub fn map_pool_error(err: PoolError) -> SyncError {
     classify_pool_error(err).into_sync_error()
 }
@@ -618,9 +622,16 @@ fn classify_pool_error(err: PoolError) -> PoolAcquireError {
                     .into(),
             })
         }
-        PoolError::Timeout(kind) => PoolAcquireError::BrokenConnection(SyncError::ConnectionError(
-            format!("timed out during PostgreSQL pool {kind:?}"),
-        )),
+        PoolError::Timeout(TimeoutType::Create) => {
+            PoolAcquireError::CreateFailure(SyncError::ConnectionError(
+                "timed out establishing new PostgreSQL connection (create timeout)".into(),
+            ))
+        }
+        PoolError::Timeout(TimeoutType::Recycle) => {
+            PoolAcquireError::BrokenRecycle(SyncError::ConnectionError(
+                "timed out verifying idle PostgreSQL connection during recycle".into(),
+            ))
+        }
         PoolError::Closed => PoolAcquireError::Fatal(SyncError::ConnectionError(
             "PostgreSQL pool is closed".into(),
         )),
@@ -629,30 +640,22 @@ fn classify_pool_error(err: PoolError) -> PoolAcquireError {
         )),
         PoolError::Backend(pg_err) => {
             let mapped = map_pg_error_for("PostgreSQL pool backend", &pg_err);
-            if matches!(mapped, SyncError::ConnectionError(_)) {
-                PoolAcquireError::BrokenConnection(mapped)
-            } else {
-                PoolAcquireError::Fatal(mapped)
+            match &mapped {
+                SyncError::AuthenticationError(_) => PoolAcquireError::Fatal(mapped),
+                SyncError::ConnectionError(_) => PoolAcquireError::CreateFailure(mapped),
+                _ => PoolAcquireError::Fatal(mapped),
             }
         }
-        PoolError::PostCreateHook(hook_err) => PoolAcquireError::BrokenConnection(
+        PoolError::PostCreateHook(hook_err) => PoolAcquireError::CreateFailure(
             SyncError::ConnectionError(format!("PostgreSQL pool session setup failed: {hook_err}")),
         ),
     }
 }
 
-async fn acquire_from_pool(
-    pool: &Pool,
-    acquire_timeout: Duration,
-) -> Result<Object, PoolAcquireError> {
-    match timeout(acquire_timeout, pool.get()).await {
-        Ok(Ok(client)) => Ok(client),
-        Ok(Err(err)) => Err(classify_pool_error(err)),
-        Err(_) => Err(PoolAcquireError::Saturated(SyncError::TransactionError {
-            kind: TransactionKind::LockConflict,
-            message: "PostgreSQL connection pool saturated; acquire wait timed out".into(),
-        })),
-    }
+async fn acquire_from_pool(pool: &Pool) -> Result<Object, PoolAcquireError> {
+    // Rely on deadpool's granular Timeouts { wait, create, recycle } instead of a single outer
+    // timeout wrapper so slow connection creation or recycle never gets mislabeled as Wait saturation.
+    pool.get().await.map_err(classify_pool_error)
 }
 
 async fn open_dedicated(
@@ -1019,6 +1022,32 @@ mod tests {
         assert!(matches!(
             validate_server_info(&old),
             Err(SyncError::UnsupportedOperation(_))
+        ));
+    }
+
+    #[test]
+    fn pool_error_classification_separates_wait_create_and_recycle() {
+        let wait = classify_pool_error(PoolError::Timeout(TimeoutType::Wait));
+        assert!(matches!(
+            wait,
+            PoolAcquireError::Saturated(SyncError::TransactionError {
+                kind: TransactionKind::LockConflict,
+                ..
+            })
+        ));
+
+        let create = classify_pool_error(PoolError::Timeout(TimeoutType::Create));
+        assert!(matches!(
+            create,
+            PoolAcquireError::CreateFailure(SyncError::ConnectionError(ref msg))
+                if msg.contains("create timeout")
+        ));
+
+        let recycle = classify_pool_error(PoolError::Timeout(TimeoutType::Recycle));
+        assert!(matches!(
+            recycle,
+            PoolAcquireError::BrokenRecycle(SyncError::ConnectionError(ref msg))
+                if msg.contains("recycle")
         ));
     }
 }
