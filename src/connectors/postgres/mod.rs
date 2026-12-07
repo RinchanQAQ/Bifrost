@@ -18,7 +18,7 @@ pub use self::cleanup::{
     PgCoordinatedCleanup, PgEndpointIdentity, PgPurgeCandidates, PgSourceAckProof,
     PgTargetCleanupReceipt, pg_pipeline_advisory_lock_key,
 };
-use self::metadata::PgMetadataInspector;
+pub use self::metadata::{PgMetadataInspector, VerifiedSourceTableSchema};
 pub use self::pool::{PgDedicatedConnection, PgPoolManager, PgServerInfo};
 use self::schema::PgSchemaManager;
 
