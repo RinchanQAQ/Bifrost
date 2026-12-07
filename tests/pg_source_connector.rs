@@ -1,5 +1,6 @@
 //! PostgreSQL 18.7 source connector acceptance tests against an isolated database and roles.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,11 +15,12 @@ use bifrost::connectors::postgres::lease::PgLease;
 use bifrost::connectors::postgres::outbox::{PgCaptureTable, PgMappedColumn, PgSourceScope};
 use bifrost::connectors::postgres::reader::PgReader;
 use bifrost::connectors::postgres::trigger::{PgTriggerManager, PgTriggerStatus};
+use bifrost::core::conflict::RowVersion;
 use bifrost::core::errors::SyncError;
 use bifrost::core::metadata::MappingFingerprint;
 use bifrost::core::models::{EventIdentity, OpType, PkComponent, PkPayload, SyncValue};
 use bifrost::core::row_payload::{
-    RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
+    ExternalColumnRead, RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
 };
 use bifrost::core::traits::DbConnector;
 use bifrost::poc::PocDbConfig;
@@ -79,6 +81,17 @@ async fn lease_heartbeat_fails_closed_and_takeover_advances_mysql_epoch() -> Res
         let watermark = new.source_watermark().await?;
         ensure!(watermark.max_event_id.is_none() && watermark.next_event_id == Some(1));
         drop(new);
+        mysql.query_drop("UPDATE sync_pipeline_state SET event_id_high_watermark = 1").await?;
+        ensure!(matches!(
+            PgLease::acquire(&f.source, &target, f.scope()).await,
+            Err(SyncError::LeaseLost(message)) if message.contains("below the MySQL committed high watermark")
+        ));
+        mysql.query_drop("UPDATE sync_pipeline_state SET event_id_high_watermark = 0, source_generation = 8").await?;
+        ensure!(matches!(
+            PgLease::acquire(&f.source, &target, f.scope()).await,
+            Err(SyncError::LeaseLost(message)) if message.contains("different generations")
+        ));
+        mysql.query_drop("UPDATE sync_pipeline_state SET source_generation = 7").await?;
         db.batch_execute(&format!(
             "INSERT INTO public.item (id) VALUES (1); ALTER TABLE {}.sync_outbox ALTER COLUMN id RESTART WITH 1",
             f.schema,
@@ -737,6 +750,28 @@ async fn reader_verifies_external_bytes_and_rejects_replacement_or_corrupt_evide
         let events = reader.poll_pending(&mut lease, 1).await?;
         let changes = reader.resolve_event(&mut lease, &events[0]).await?;
         ensure!(changes[0].change.values["data"] == SyncValue::Bytes(bytes.clone()));
+        let mut request = ExternalColumnRead {
+            scope: lease.context().scope.clone(),
+            event: events[0].identity(),
+            key: changes[0].source_key.clone(),
+            mapping_fingerprint: events[0].new_row_payload.as_ref().unwrap().mapping_fingerprint(),
+            column_ordinal: 1,
+            expected_version: RowVersion { generation: 7, version: 1 },
+            byte_len: bytes.len() as u64,
+            sha256: Sha256::digest(&bytes).into(),
+            chunk_bytes: NonZeroUsize::new(17_000).unwrap(),
+        };
+        let mut staging = Vec::new();
+        reader.read_external_column(&mut lease, &request, &mut staging).await?;
+        ensure!(staging == bytes);
+        staging.clear();
+        let digest = request.sha256;
+        request.sha256[0] ^= 1;
+        ensure!(reader.read_external_column(&mut lease, &request, &mut staging).await.is_err());
+        request.sha256 = digest;
+        request.chunk_bytes = NonZeroUsize::new(65_537).unwrap();
+        ensure!(reader.read_external_column(&mut lease, &request, &mut staging).await.is_err());
+        ensure!(staging.is_empty());
         let mut writer = f.app_connector(&f.apply_role)?.connect_dedicated().await?;
         let tx = writer.transaction().await?;
         tx.batch_execute(APPLY_CONTEXT).await?;
