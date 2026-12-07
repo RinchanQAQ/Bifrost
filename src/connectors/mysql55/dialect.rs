@@ -4,7 +4,9 @@ use std::fmt::Write;
 
 use crate::config::{LargeColumns, PayloadConfig};
 use crate::core::errors::{SyncError, SyncResult};
-use crate::core::metadata::{ColumnSchema, MappingFingerprint, MysqlPacketLimits, TableSchema};
+use crate::core::metadata::{
+    ColumnSchema, MappingFingerprint, TableSchema, VerifiedMysqlPacketBudget,
+};
 use crate::core::models::{MAX_PK_COMPONENTS, PK_PAYLOAD_VERSION, PkTypeTag};
 use crate::core::row_payload::{
     COLUMN_HEADER_BYTES, EXTERNAL_DIGEST_BYTES, ROW_HEADER_BYTES, ROW_PAYLOAD_VERSION,
@@ -37,8 +39,8 @@ pub struct MySql55RowLayout {
     pub(crate) columns: Vec<(ColumnSchema, RowTypeTag)>,
     pub(crate) fingerprint: MappingFingerprint,
     pub(crate) payload: PayloadConfig,
-    /// Minimum of queried read-session and write-session `max_allowed_packet` bounds, when supplied.
-    pub(crate) paired_packet_limit: Option<u64>,
+    /// Preflight-verified `min(read, write)` packet budget required for capture and read bounds.
+    pub(crate) verified_packet_budget: VerifiedMysqlPacketBudget,
 }
 
 impl MySql55RowLayout {
@@ -47,6 +49,7 @@ impl MySql55RowLayout {
         mapped_columns: &[&str],
         fingerprint: MappingFingerprint,
         payload: PayloadConfig,
+        verified_packet_budget: VerifiedMysqlPacketBudget,
     ) -> SyncResult<Self> {
         if mapped_columns.is_empty()
             || mapped_columns.len() > usize::from(u16::MAX)
@@ -91,29 +94,31 @@ impl MySql55RowLayout {
             columns,
             fingerprint,
             payload,
-            paired_packet_limit: None,
+            verified_packet_budget,
         })
     }
 
-    /// Binds the layout's packet budget to the minimum of the queried read and write session limits.
-    pub fn with_paired_packet_limit(mut self, limits: MysqlPacketLimits) -> Self {
-        let shared = limits
-            .source_max_allowed_packet
-            .min(limits.target_max_allowed_packet);
-        self.paired_packet_limit = Some(shared);
+    pub const fn verified_packet_budget(&self) -> VerifiedMysqlPacketBudget {
+        self.verified_packet_budget
+    }
+
+    /// Binds the layout's packet budget to a stricter preflight-verified packet budget.
+    pub fn with_verified_packet_budget(
+        mut self,
+        verified_packet_budget: VerifiedMysqlPacketBudget,
+    ) -> Self {
+        self.verified_packet_budget = verified_packet_budget;
         self
     }
 
     pub(crate) fn effective_packet_sql(&self) -> String {
         let session = "CAST(@@SESSION.max_allowed_packet AS SIGNED)";
         let global = "CAST(@@GLOBAL.max_allowed_packet AS SIGNED)";
-        match self.paired_packet_limit {
-            Some(paired) => {
-                let capped = paired.min(i64::MAX as u64);
-                format!("LEAST({capped}, {session}, {global})")
-            }
-            None => format!("LEAST({session}, {global})"),
-        }
+        let capped = self
+            .verified_packet_budget
+            .shared_max_allowed_packet()
+            .min(i64::MAX as u64);
+        format!("LEAST({capped}, {session}, {global})")
     }
 
     pub(crate) fn limits(&self) -> RowPayloadLimits {
@@ -538,22 +543,42 @@ mod tests {
             foreign_keys: vec![],
             storage_engine: Some("InnoDB".into()),
         };
+        let baseline_budget = crate::core::metadata::VerifiedMysqlPacketBudget::new(
+            crate::core::metadata::MysqlPacketLimits {
+                source_max_allowed_packet: 4_194_304,
+                target_max_allowed_packet: 4_194_304,
+            },
+            crate::core::metadata::MysqlPayloadBudget {
+                encoded_row_bytes: 256,
+                trigger_intermediate_bytes: 4096,
+                outbox_packet_bytes: 8192,
+                external_read_packet_bytes: None,
+                target_write_packet_bytes: 4096,
+            },
+        )
+        .unwrap();
         let default_layout = MySql55RowLayout::new(
             &table,
             &["id"],
             MappingFingerprint([0x11; 32]),
             PayloadConfig::default(),
+            baseline_budget,
         )
         .unwrap();
         let default_sql = MySql55Dialect
             .row_payload_sql(TriggerRow::New, &default_layout)
             .unwrap();
-        assert!(default_sql.contains("LEAST(CAST(@@SESSION.max_allowed_packet AS SIGNED), CAST(@@GLOBAL.max_allowed_packet AS SIGNED))"));
+        assert!(default_sql.contains("LEAST(4194304, CAST(@@SESSION.max_allowed_packet AS SIGNED), CAST(@@GLOBAL.max_allowed_packet AS SIGNED))"));
 
-        let paired_layout = default_layout.with_paired_packet_limit(MysqlPacketLimits {
-            source_max_allowed_packet: 1_048_576,
-            target_max_allowed_packet: 8_388_608,
-        });
+        let asymmetric_budget = crate::core::metadata::VerifiedMysqlPacketBudget::new(
+            crate::core::metadata::MysqlPacketLimits {
+                source_max_allowed_packet: 1_048_576,
+                target_max_allowed_packet: 8_388_608,
+            },
+            baseline_budget.budget(),
+        )
+        .unwrap();
+        let paired_layout = default_layout.with_verified_packet_budget(asymmetric_budget);
         let paired_sql = MySql55Dialect
             .row_payload_sql(TriggerRow::New, &paired_layout)
             .unwrap();

@@ -15,9 +15,9 @@ use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::{
     ColumnSchema, ForeignKeySchema, MysqlPacketLimits, MysqlPayloadBudget, PrimaryKeyGeneration,
     ReferentialAction, SchemaFingerprint, TableSchema, TriggerInfo, TriggerTiming,
-    UniqueConstraint,
+    UniqueConstraint, VerifiedMysqlPacketBudget,
 };
-use crate::core::models::{MAX_PK_COMPONENTS, OpType};
+use crate::core::models::{EventScope, MAX_PK_COMPONENTS, OpType, SourceGeneration};
 use crate::core::traits::SchemaInspector;
 
 use super::{MySql55Connector, run};
@@ -30,7 +30,9 @@ pub(crate) const EXTERNAL_PACKET_OVERHEAD: u64 = 64;
 pub struct BidirectionalPreflightOptions<'a> {
     pub outbox_schema: &'a str,
     pub allowed_side_effect_tables: &'a BTreeSet<(String, String)>,
+    pub allowed_routines: &'a BTreeSet<(String, String)>,
     pub write_connector: Option<&'a MySql55Connector>,
+    pub source_generation: Option<SourceGeneration>,
 }
 
 #[derive(Clone)]
@@ -119,15 +121,17 @@ impl MySql55MetadataInspector {
     }
 
     /// The peer supplies generated-key evidence from its own schema inspector, including
-    /// PostgreSQL identity/sequence defaults. Packet budget sizes include protocol overhead.
+    /// PostgreSQL identity/sequence defaults. Returns a verified paired packet budget bound by
+    /// `min(read, write)` limits.
     pub async fn check_bidirectional_preflight(
         &self,
         config: &SyncConfig,
         table: &TableSchema,
         peer_key: &PrimaryKeyGeneration,
         budget: MysqlPayloadBudget,
-    ) -> SyncResult<()> {
+    ) -> SyncResult<VerifiedMysqlPacketBudget> {
         let allowed = BTreeSet::new();
+        let allowed_routines = BTreeSet::new();
         self.check_bidirectional_preflight_with_side_effects(
             config,
             table,
@@ -136,14 +140,16 @@ impl MySql55MetadataInspector {
             BidirectionalPreflightOptions {
                 outbox_schema: &table.schema_name,
                 allowed_side_effect_tables: &allowed,
+                allowed_routines: &allowed_routines,
                 write_connector: None,
+                source_generation: None,
             },
         )
         .await
     }
 
     /// Runs bidirectional preflight with an explicit outbox schema, explicitly registered
-    /// cross-table side-effect targets (M3), and an optional separate write connector (M6).
+    /// cross-table side-effect targets/routines (M3), and an optional separate write connector (M6).
     pub async fn check_bidirectional_preflight_with_side_effects(
         &self,
         config: &SyncConfig,
@@ -151,7 +157,7 @@ impl MySql55MetadataInspector {
         peer_key: &PrimaryKeyGeneration,
         budget: MysqlPayloadBudget,
         options: BidirectionalPreflightOptions<'_>,
-    ) -> SyncResult<()> {
+    ) -> SyncResult<VerifiedMysqlPacketBudget> {
         if self
             .preflight_table(&table.schema_name, &table.table_name)
             .await?
@@ -162,12 +168,22 @@ impl MySql55MetadataInspector {
             ));
         }
         let mut conn = self.connector.installation_conn().await?;
+        let preflight_scope = resolve_preflight_scope(
+            &mut conn,
+            self.connector.query_timeout(),
+            config,
+            options.outbox_schema,
+            options.source_generation,
+        )
+        .await?;
         super::trigger::check_cross_table_trigger_side_effects(
             &mut conn,
             options.outbox_schema,
             table,
             options.allowed_side_effect_tables,
-            None,
+            options.allowed_routines,
+            &[&preflight_scope],
+            false,
         )
         .await?;
         drop(conn);
@@ -189,16 +205,19 @@ impl MySql55MetadataInspector {
         if images > shared {
             return Err(SyncError::PayloadLimitExceeded("MySQL local and peer image pairs plus the protocol envelope exceed max_allowed_packet; configure external digests or a larger packet budget".into()));
         }
-        config.payload.check_mysql_packet_budget(limits, budget)
+        config.payload.check_mysql_packet_budget(limits, budget)?;
+        VerifiedMysqlPacketBudget::new(limits, budget)
     }
 
-    /// Verifies that no non-Bifrost trigger on `table` mutates an unguarded table without explicit
-    /// registration in `allowed_side_effect_tables`.
+    /// Verifies that no non-Bifrost trigger on `table` mutates an unguarded table or calls an
+    /// unverified routine without explicit registration, verifying any Bifrost triggers against `scope`.
     pub async fn check_trigger_side_effects(
         &self,
         outbox_schema: &str,
         table: &TableSchema,
         allowed_side_effect_tables: &BTreeSet<(String, String)>,
+        allowed_routines: &BTreeSet<(String, String)>,
+        scope: &EventScope,
     ) -> SyncResult<()> {
         let mut conn = self.connector.installation_conn().await?;
         super::trigger::check_cross_table_trigger_side_effects(
@@ -206,7 +225,9 @@ impl MySql55MetadataInspector {
             outbox_schema,
             table,
             allowed_side_effect_tables,
-            None,
+            allowed_routines,
+            &[scope],
+            false,
         )
         .await
     }
@@ -279,6 +300,86 @@ impl MySql55MetadataInspector {
             target_max_allowed_packet: shared,
         })
     }
+}
+
+async fn resolve_preflight_scope(
+    conn: &mut Conn,
+    timeout: Duration,
+    config: &SyncConfig,
+    outbox_schema: &str,
+    explicit_generation: Option<SourceGeneration>,
+) -> SyncResult<EventScope> {
+    use super::dialect::{MySql55Dialect, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE};
+
+    let meta_exists: Option<u8> = run(
+        timeout,
+        "check MySQL outbox metadata table",
+        conn.exec_first(
+            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+             WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+            (outbox_schema, OUTBOX_META_TABLE),
+        ),
+    )
+    .await?;
+    let live_gen = if meta_exists.is_some() {
+        let meta = MySql55Dialect.qualified_name(outbox_schema, OUTBOX_META_TABLE)?;
+        run(
+            timeout,
+            "read MySQL outbox source generation",
+            conn.query_first(format!(
+                "SELECT `source_generation` FROM {meta} WHERE `id` = 1"
+            )),
+        )
+        .await?
+    } else {
+        None
+    };
+    let source_generation = match live_gen {
+        Some(active_gen) => {
+            if let Some(expected) = explicit_generation
+                && expected != active_gen
+            {
+                return Err(SyncError::LeaseLost(format!(
+                    "preflight generation {expected} does not match active MySQL outbox generation {active_gen}"
+                )));
+            }
+            active_gen
+        }
+        None => {
+            let registry_exists: Option<u8> = run(
+                timeout,
+                "check MySQL trigger registry existence during preflight",
+                conn.exec_first(
+                    "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+                     WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+                    (outbox_schema, TRIGGER_REGISTRY_TABLE),
+                ),
+            )
+            .await?;
+            if registry_exists.is_some() {
+                let registry =
+                    MySql55Dialect.qualified_name(outbox_schema, TRIGGER_REGISTRY_TABLE)?;
+                let has_rows: Option<u8> = run(
+                    timeout,
+                    "check populated MySQL trigger registry during preflight",
+                    conn.query_first(format!("SELECT 1 FROM {registry} LIMIT 1")),
+                )
+                .await?;
+                if has_rows.is_some() {
+                    return Err(SyncError::SchemaMismatch(
+                        "trigger registry is populated without an authoritative sync_outbox_meta control row"
+                            .into(),
+                    ));
+                }
+            }
+            explicit_generation.unwrap_or(1)
+        }
+    };
+    Ok(EventScope {
+        pipeline_id: config.pipeline.id.clone(),
+        source_node_id: config.pipeline.source.clone(),
+        source_generation,
+    })
 }
 
 #[async_trait]

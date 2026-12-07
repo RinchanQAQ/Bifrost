@@ -73,6 +73,8 @@ pub struct MySql55ReaderConfig {
     /// Explicit MySQL session timezone offset used to interpret `TIMESTAMP` columns and
     /// `sync_outbox.created_at` (`SPEC.md` Section 10). Defaults to UTC (`+00:00`).
     pub session_offset: FixedOffset,
+    /// Preflight-verified paired packet budget required in bidirectional mode (`min(read, write)`).
+    pub verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
     /// Optional paired writer session `max_allowed_packet` ceiling so asymmetric read/write
     /// sessions enforce `min(read, write)` during polling and external reads.
     pub write_max_allowed_packet: Option<u64>,
@@ -90,6 +92,7 @@ impl MySql55ReaderConfig {
             row_layouts: HashMap::new(),
             bool_columns: HashMap::new(),
             session_offset: FixedOffset::east_opt(0).expect("UTC offset +00:00 is always valid"),
+            verified_packet_budget: None,
             write_max_allowed_packet: None,
         }
     }
@@ -101,9 +104,28 @@ impl MySql55ReaderConfig {
     }
 
     pub fn with_row_layout(mut self, layout: MySql55RowLayout) -> Self {
+        let layout_budget = layout.verified_packet_budget();
         let key = layout.table.table_name.clone();
         self.table_schemas.insert(key.clone(), layout.table.clone());
         self.row_layouts.insert(key, layout);
+        self.verified_packet_budget = Some(match self.verified_packet_budget {
+            Some(existing)
+                if existing.shared_max_allowed_packet()
+                    <= layout_budget.shared_max_allowed_packet() =>
+            {
+                existing
+            }
+            _ => layout_budget,
+        });
+        self
+    }
+
+    /// Explicitly binds a preflight-verified paired packet budget.
+    pub fn with_verified_packet_budget(
+        mut self,
+        budget: crate::core::metadata::VerifiedMysqlPacketBudget,
+    ) -> Self {
+        self.verified_packet_budget = Some(budget);
         self
     }
 
@@ -211,6 +233,7 @@ pub struct MySql55Reader {
     row_layouts: HashMap<String, MySql55RowLayout>,
     bool_columns: HashMap<String, HashSet<String>>,
     session_offset: FixedOffset,
+    verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
     write_max_allowed_packet: Option<u64>,
 }
 
@@ -271,10 +294,11 @@ impl MySql55Reader {
                     .row_layouts
                     .iter()
                     .any(|(name, layout)| config.table_schemas.get(name) != Some(&layout.table))
+                || config.verified_packet_budget.is_none()
                 || config.outbox_table != DEFAULT_OUTBOX_TABLE
                 || config.outbox_meta_table != DEFAULT_OUTBOX_META_TABLE)
         {
-            return Err(SyncError::ConfigurationError("bidirectional reader requires a capture layout for each mapped table and the standard Outbox tables".into()));
+            return Err(SyncError::ConfigurationError("bidirectional reader requires a capture layout with preflight-verified packet budget for each mapped table and the standard Outbox tables".into()));
         }
 
         Ok(Self {
@@ -287,6 +311,7 @@ impl MySql55Reader {
             row_layouts: config.row_layouts,
             bool_columns: config.bool_columns,
             session_offset: config.session_offset,
+            verified_packet_budget: config.verified_packet_budget,
             write_max_allowed_packet: config.write_max_allowed_packet,
         })
     }
@@ -720,6 +745,21 @@ impl MySql55Reader {
     }
 
     async fn effective_packet_limit(&self, conn: &mut impl Queryable) -> SyncResult<u64> {
+        let verified_budget = if self.is_bidirectional() {
+            Some(
+                self.verified_packet_budget
+                    .ok_or_else(|| {
+                        SyncError::ConfigurationError(
+                            "bidirectional MySQL reader requires a preflight-verified packet budget"
+                                .into(),
+                        )
+                    })?
+                    .shared_max_allowed_packet(),
+            )
+        } else {
+            self.verified_packet_budget
+                .map(|budget| budget.shared_max_allowed_packet())
+        };
         let (session_packet, global_packet): (u64, u64) = conn
             .query_first("SELECT @@SESSION.max_allowed_packet, @@GLOBAL.max_allowed_packet")
             .await
@@ -727,6 +767,7 @@ impl MySql55Reader {
             .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL packet limit".into()))?;
         Ok(session_packet
             .min(global_packet)
+            .min(verified_budget.unwrap_or(u64::MAX))
             .min(self.write_max_allowed_packet.unwrap_or(u64::MAX)))
     }
 

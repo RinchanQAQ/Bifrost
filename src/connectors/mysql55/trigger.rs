@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use mysql_async::{Conn, prelude::Queryable};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::core::errors::{SyncError, SyncResult, TransactionKind};
@@ -595,6 +596,7 @@ pub struct TriggerManager {
     outbox_schema: String,
     capture: Option<BidirectionalCapture>,
     allowed_side_effects: BTreeSet<(String, String)>,
+    allowed_routines: BTreeSet<(String, String)>,
 }
 
 pub use TriggerManager as MySql55TriggerManager;
@@ -606,6 +608,7 @@ impl TriggerManager {
             outbox_schema: outbox_schema.into(),
             capture: None,
             allowed_side_effects: BTreeSet::new(),
+            allowed_routines: BTreeSet::new(),
         })
     }
 
@@ -623,6 +626,18 @@ impl TriggerManager {
     ) -> Self {
         self.allowed_side_effects
             .insert((schema_name.into(), table_name.into()));
+        self
+    }
+
+    /// Explicitly acknowledges a stored function or procedure `(schema_name, routine_name)`
+    /// invoked by a non-Bifrost trigger on a managed table.
+    pub fn with_allowed_routine(
+        mut self,
+        schema_name: impl Into<String>,
+        routine_name: impl Into<String>,
+    ) -> Self {
+        self.allowed_routines
+            .insert((schema_name.into(), routine_name.into()));
         self
     }
 
@@ -801,6 +816,12 @@ impl TriggerManager {
         let mut seen_tables = HashSet::new();
         let mut batch_targets = BTreeSet::new();
         for (table, _) in tables {
+            if table.table_name == UPGRADE_PIPELINE_SENTINEL {
+                return Err(SyncError::ConfigurationError(
+                    "upgrade table name conflicts with pipeline manifest sentinel".into(),
+                )
+                .into());
+            }
             if !seen_tables.insert((&table.schema_name, &table.table_name)) {
                 return Err(SyncError::ConfigurationError(format!(
                     "duplicate table `{}`.`{}` in bidirectional pipeline upgrade",
@@ -834,7 +855,9 @@ impl TriggerManager {
                 &self.outbox_schema,
                 table,
                 &allowed_for_upgrade,
-                None,
+                &self.allowed_routines,
+                &[&plan.old_scope, &plan.new_scope],
+                true,
             )
             .await?;
             let old_generated = legacy.generate(table, &plan.old_scope)?;
@@ -843,6 +866,12 @@ impl TriggerManager {
             definers.push(definer);
         }
 
+        let manifest = build_upgrade_manifest(
+            tables,
+            plan,
+            &self.allowed_side_effects,
+            &self.allowed_routines,
+        )?;
         self.ensure_upgrade_state_table(conn).await?;
         let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
         let pipeline_key = (
@@ -850,10 +879,13 @@ impl TriggerManager {
             &self.outbox_schema,
             UPGRADE_PIPELINE_SENTINEL,
         );
-        let existing_state: Option<(u64, u64, String)> = conn
+        type UpgradeStateRow = (u64, u64, String, Vec<u8>, u32, Vec<u8>);
+        let existing_state: Option<UpgradeStateRow> = conn
             .exec_first(
                 format!(
-                    "SELECT `from_generation`, `to_generation`, `phase` FROM {upgrade_state} \
+                    "SELECT `from_generation`, `to_generation`, `phase`, \
+                     `manifest_digest`, `manifest_table_count`, `manifest_spec` \
+                     FROM {upgrade_state} \
                      WHERE `pipeline_id` = ? AND `table_schema` = ? AND `table_name` = ?"
                 ),
                 pipeline_key,
@@ -861,35 +893,73 @@ impl TriggerManager {
             .await
             .map_err(|e| database("read capture upgrade state", e))?;
         let mut phase = match existing_state {
-            Some((from_gen, to_gen, ref saved_phase)) => {
+            Some((
+                from_gen,
+                to_gen,
+                ref saved_phase,
+                ref saved_digest,
+                saved_count,
+                ref saved_spec,
+            )) => {
                 if saved_phase != "COMPLETED"
-                    && (from_gen != plan.old_scope.source_generation
-                        || to_gen != plan.new_scope.source_generation)
+                    || (from_gen == plan.old_scope.source_generation
+                        && to_gen == plan.new_scope.source_generation)
                 {
-                    return Err(SyncError::SchemaMismatch(format!(
-                        "interrupted upgrade exists for generations {from_gen}->{to_gen}, cannot start {0}->{1}",
-                        plan.old_scope.source_generation, plan.new_scope.source_generation
-                    ))
-                    .into());
+                    if from_gen != plan.old_scope.source_generation
+                        || to_gen != plan.new_scope.source_generation
+                    {
+                        return Err(SyncError::SchemaMismatch(format!(
+                            "interrupted upgrade exists for generations {from_gen}->{to_gen}, cannot start {0}->{1}",
+                            plan.old_scope.source_generation, plan.new_scope.source_generation
+                        ))
+                        .into());
+                    }
+                    if saved_digest.as_slice() != manifest.digest
+                        || saved_count != manifest.table_count
+                        || saved_spec != &manifest.spec_bytes
+                    {
+                        return Err(SyncError::SchemaMismatch(
+                            "persisted capture upgrade manifest or policy does not match resume arguments; refusing partial or modified upgrade".into(),
+                        )
+                        .into());
+                    }
+                    self.verify_persisted_manifest_rows(conn, plan, &manifest)
+                        .await?;
                 }
                 if saved_phase == "COMPLETED"
                     && from_gen == plan.old_scope.source_generation
                     && to_gen == plan.new_scope.source_generation
                 {
+                    let verified_rows = self
+                        .count_verified_manifest_rows(conn, plan, &manifest)
+                        .await?;
+                    if verified_rows != u64::from(manifest.table_count) {
+                        return Err(SyncError::SchemaMismatch(
+                            "persisted capture upgrade is marked COMPLETED without every manifest table VERIFIED".into(),
+                        )
+                        .into());
+                    }
                     let mut names = Vec::new();
                     for (table, mgr, _, new_generated) in &table_plans {
-                        mgr.verify(conn, table, &plan.new_scope).await?;
+                        mgr.verify_with_extra_allowed(conn, table, &plan.new_scope, &batch_targets)
+                            .await?;
                         names.extend(new_generated.iter().map(|t| t.name.clone()));
                     }
                     return Ok(names);
                 }
                 if saved_phase == "COMPLETED" {
+                    self.initialize_pipeline_upgrade_manifest(conn, plan, &manifest)
+                        .await?;
                     "INITIAL".to_owned()
                 } else {
                     saved_phase.clone()
                 }
             }
-            None => "INITIAL".to_owned(),
+            None => {
+                self.initialize_pipeline_upgrade_manifest(conn, plan, &manifest)
+                    .await?;
+                "INITIAL".to_owned()
+            }
         };
 
         // Shared pipeline generation changes ONLY once, at the end of Stage 3.
@@ -1018,6 +1088,8 @@ impl TriggerManager {
                 &batch_targets,
             )
             .await?;
+            self.set_table_upgrade_phase(conn, plan, table, "TRIGGERS_INSTALLED", &manifest)
+                .await?;
         }
         self.set_pipeline_upgrade_phase(conn, plan, "TRIGGERS_INSTALLED")
             .await?;
@@ -1029,8 +1101,10 @@ impl TriggerManager {
         for (table, mgr, _, _) in &table_plans {
             mgr.verify_with_extra_allowed(conn, table, &plan.new_scope, &batch_targets)
                 .await?;
+            self.set_table_upgrade_phase(conn, plan, table, "VERIFIED", &manifest)
+                .await?;
         }
-        self.set_pipeline_upgrade_phase(conn, plan, "COMPLETED")
+        self.mark_pipeline_upgrade_completed(conn, plan, &manifest)
             .await?;
         Ok(installed)
     }
@@ -1107,12 +1181,264 @@ impl TriggerManager {
                 `from_generation` BIGINT UNSIGNED NOT NULL,
                 `to_generation` BIGINT UNSIGNED NOT NULL,
                 `phase` VARCHAR(32) NOT NULL,
+                `manifest_digest` BINARY(32) NOT NULL,
+                `manifest_table_count` INT UNSIGNED NOT NULL,
+                `manifest_spec` MEDIUMBLOB NOT NULL,
                 `updated_at` DATETIME NOT NULL,
                 PRIMARY KEY (`pipeline_id`, `table_schema`, `table_name`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
         ))
         .await
-        .map_err(|e| database("create capture upgrade state table", e))
+        .map_err(|e| database("create capture upgrade state table", e))?;
+        let cols: Vec<String> = conn
+            .exec(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+                (&self.outbox_schema, UPGRADE_STATE_TABLE),
+            )
+            .await
+            .map_err(|e| database("inspect capture upgrade state columns", e))?;
+        let mut adds = Vec::new();
+        if !cols.iter().any(|c| c == "manifest_digest") {
+            adds.push("ADD COLUMN `manifest_digest` BINARY(32) NOT NULL".to_owned());
+        }
+        if !cols.iter().any(|c| c == "manifest_table_count") {
+            adds.push(
+                "ADD COLUMN `manifest_table_count` INT UNSIGNED NOT NULL DEFAULT 0".to_owned(),
+            );
+        }
+        if !cols.iter().any(|c| c == "manifest_spec") {
+            adds.push("ADD COLUMN `manifest_spec` MEDIUMBLOB NOT NULL".to_owned());
+        }
+        if !adds.is_empty() {
+            conn.query_drop(format!("ALTER TABLE {upgrade_state} {}", adds.join(", ")))
+                .await
+                .map_err(|e| database("upgrade capture upgrade state schema", e))?;
+        }
+        Ok(())
+    }
+
+    async fn initialize_pipeline_upgrade_manifest(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        manifest: &UpgradeManifest,
+    ) -> TriggerResult<()> {
+        let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(|e| database("start capture upgrade manifest transaction", e))?;
+        let tx_res: TriggerResult<()> = async {
+            conn.exec_drop(
+                format!(
+                    "DELETE FROM {upgrade_state} WHERE `pipeline_id` = ? AND `table_name` <> ?"
+                ),
+                (&plan.new_scope.pipeline_id, UPGRADE_PIPELINE_SENTINEL),
+            )
+            .await
+            .map_err(|e| database("clear stale per-table upgrade manifest rows", e))?;
+            conn.exec_drop(
+                format!(
+                    "INSERT INTO {upgrade_state} \
+                     (`pipeline_id`, `table_schema`, `table_name`, `from_generation`, `to_generation`, `phase`, `manifest_digest`, `manifest_table_count`, `manifest_spec`, `updated_at`) \
+                     VALUES (?, ?, ?, ?, ?, 'INITIAL', ?, ?, ?, UTC_TIMESTAMP()) \
+                     ON DUPLICATE KEY UPDATE \
+                     `from_generation` = VALUES(`from_generation`), `to_generation` = VALUES(`to_generation`), \
+                     `phase` = 'INITIAL', `manifest_digest` = VALUES(`manifest_digest`), \
+                     `manifest_table_count` = VALUES(`manifest_table_count`), `manifest_spec` = VALUES(`manifest_spec`), \
+                     `updated_at` = VALUES(`updated_at`)"
+                ),
+                (
+                    &plan.new_scope.pipeline_id,
+                    &self.outbox_schema,
+                    UPGRADE_PIPELINE_SENTINEL,
+                    plan.old_scope.source_generation,
+                    plan.new_scope.source_generation,
+                    manifest.digest.as_slice(),
+                    manifest.table_count,
+                    manifest.spec_bytes.as_slice(),
+                ),
+            )
+            .await
+            .map_err(|e| database("persist capture upgrade manifest sentinel", e))?;
+            for (schema_name, table_name) in &manifest.table_keys {
+                conn.exec_drop(
+                    format!(
+                        "INSERT INTO {upgrade_state} \
+                         (`pipeline_id`, `table_schema`, `table_name`, `from_generation`, `to_generation`, `phase`, `manifest_digest`, `manifest_table_count`, `manifest_spec`, `updated_at`) \
+                         VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, UTC_TIMESTAMP())"
+                    ),
+                    (
+                        &plan.new_scope.pipeline_id,
+                        schema_name,
+                        table_name,
+                        plan.old_scope.source_generation,
+                        plan.new_scope.source_generation,
+                        manifest.digest.as_slice(),
+                        manifest.table_count,
+                        &[][..],
+                    ),
+                )
+                .await
+                .map_err(|e| database("persist per-table capture upgrade manifest entry", e))?;
+            }
+            Ok(())
+        }
+        .await;
+        match tx_res {
+            Ok(()) => conn
+                .query_drop("COMMIT")
+                .await
+                .map_err(|e| database("commit capture upgrade manifest transaction", e)),
+            Err(err) => {
+                let _ = conn.query_drop("ROLLBACK").await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn verify_persisted_manifest_rows(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        manifest: &UpgradeManifest,
+    ) -> TriggerResult<()> {
+        let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        let rows: Vec<(String, String, u64, u64, Vec<u8>)> = conn
+            .exec(
+                format!(
+                    "SELECT `table_schema`, `table_name`, `from_generation`, `to_generation`, `manifest_digest` \
+                     FROM {upgrade_state} WHERE `pipeline_id` = ? AND `table_name` <> ?"
+                ),
+                (&plan.new_scope.pipeline_id, UPGRADE_PIPELINE_SENTINEL),
+            )
+            .await
+            .map_err(|e| database("read persisted upgrade manifest rows", e))?;
+        let mut persisted = BTreeSet::new();
+        for (schema_name, table_name, from_gen, to_gen, row_digest) in rows {
+            if from_gen != plan.old_scope.source_generation
+                || to_gen != plan.new_scope.source_generation
+                || row_digest.as_slice() != manifest.digest
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "upgrade manifest entry `{schema_name}`.`{table_name}` does not match persisted pipeline manifest"
+                ))
+                .into());
+            }
+            persisted.insert((schema_name, table_name));
+        }
+        if persisted != manifest.table_keys {
+            return Err(SyncError::SchemaMismatch(format!(
+                "upgrade table manifest mismatch: expected {:?}, resume provided {:?}",
+                persisted, manifest.table_keys
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn count_verified_manifest_rows(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        manifest: &UpgradeManifest,
+    ) -> TriggerResult<u64> {
+        let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        let count: Option<u64> = conn
+            .exec_first(
+                format!(
+                    "SELECT COUNT(*) FROM {upgrade_state} \
+                     WHERE `pipeline_id` = ? AND `table_name` <> ? \
+                     AND `from_generation` = ? AND `to_generation` = ? \
+                     AND `manifest_digest` = ? AND `phase` = 'VERIFIED'"
+                ),
+                (
+                    &plan.new_scope.pipeline_id,
+                    UPGRADE_PIPELINE_SENTINEL,
+                    plan.old_scope.source_generation,
+                    plan.new_scope.source_generation,
+                    manifest.digest.as_slice(),
+                ),
+            )
+            .await
+            .map_err(|e| database("count verified manifest tables", e))?;
+        Ok(count.unwrap_or(0))
+    }
+
+    async fn set_table_upgrade_phase(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        table: &TableSchema,
+        phase: &str,
+        manifest: &UpgradeManifest,
+    ) -> TriggerResult<()> {
+        let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        conn.exec_drop(
+            format!(
+                "UPDATE {upgrade_state} SET `phase` = ?, `updated_at` = UTC_TIMESTAMP() \
+                 WHERE `pipeline_id` = ? AND `table_schema` = ? AND `table_name` = ? \
+                 AND `from_generation` = ? AND `to_generation` = ? AND `manifest_digest` = ?"
+            ),
+            (
+                phase,
+                &plan.new_scope.pipeline_id,
+                &table.schema_name,
+                &table.table_name,
+                plan.old_scope.source_generation,
+                plan.new_scope.source_generation,
+                manifest.digest.as_slice(),
+            ),
+        )
+        .await
+        .map_err(|e| database("update per-table capture upgrade phase", e))?;
+        let persisted_phase: Option<String> = conn
+            .exec_first(
+                format!(
+                    "SELECT `phase` FROM {upgrade_state} \
+                     WHERE `pipeline_id` = ? AND `table_schema` = ? AND `table_name` = ? \
+                     AND `from_generation` = ? AND `to_generation` = ? AND `manifest_digest` = ?"
+                ),
+                (
+                    &plan.new_scope.pipeline_id,
+                    &table.schema_name,
+                    &table.table_name,
+                    plan.old_scope.source_generation,
+                    plan.new_scope.source_generation,
+                    manifest.digest.as_slice(),
+                ),
+            )
+            .await
+            .map_err(|e| database("verify updated per-table capture upgrade phase", e))?;
+        if persisted_phase.as_deref() != Some(phase) {
+            return Err(SyncError::SchemaMismatch(format!(
+                "missing persisted manifest entry for `{}`.`{}`",
+                table.schema_name, table.table_name
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn mark_pipeline_upgrade_completed(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        manifest: &UpgradeManifest,
+    ) -> TriggerResult<()> {
+        self.verify_persisted_manifest_rows(conn, plan, manifest)
+            .await?;
+        let verified_count = self
+            .count_verified_manifest_rows(conn, plan, manifest)
+            .await?;
+        if verified_count != u64::from(manifest.table_count) {
+            return Err(SyncError::SchemaMismatch(format!(
+                "cannot mark capture upgrade COMPLETED: only {verified_count} of {} manifest table(s) reached VERIFIED",
+                manifest.table_count
+            ))
+            .into());
+        }
+        self.set_pipeline_upgrade_phase(conn, plan, "COMPLETED")
+            .await
     }
 
     async fn set_pipeline_upgrade_phase(
@@ -1124,23 +1450,45 @@ impl TriggerManager {
         let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
         conn.exec_drop(
             format!(
-                "INSERT INTO {upgrade_state} \
-                 (`pipeline_id`, `table_schema`, `table_name`, `from_generation`, `to_generation`, `phase`, `updated_at`) \
-                 VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP()) \
-                 ON DUPLICATE KEY UPDATE `from_generation` = VALUES(`from_generation`), \
-                 `to_generation` = VALUES(`to_generation`), `phase` = VALUES(`phase`), `updated_at` = VALUES(`updated_at`)"
+                "UPDATE {upgrade_state} SET `phase` = ?, `updated_at` = UTC_TIMESTAMP() \
+                 WHERE `pipeline_id` = ? AND `table_schema` = ? AND `table_name` = ? \
+                 AND `from_generation` = ? AND `to_generation` = ?"
             ),
             (
+                phase,
                 &plan.new_scope.pipeline_id,
                 &self.outbox_schema,
                 UPGRADE_PIPELINE_SENTINEL,
                 plan.old_scope.source_generation,
                 plan.new_scope.source_generation,
-                phase,
             ),
         )
         .await
-        .map_err(|e| database("persist capture upgrade phase", e))
+        .map_err(|e| database("persist capture upgrade phase", e))?;
+        let persisted_phase: Option<String> = conn
+            .exec_first(
+                format!(
+                    "SELECT `phase` FROM {upgrade_state} \
+                     WHERE `pipeline_id` = ? AND `table_schema` = ? AND `table_name` = ? \
+                     AND `from_generation` = ? AND `to_generation` = ?"
+                ),
+                (
+                    &plan.new_scope.pipeline_id,
+                    &self.outbox_schema,
+                    UPGRADE_PIPELINE_SENTINEL,
+                    plan.old_scope.source_generation,
+                    plan.new_scope.source_generation,
+                ),
+            )
+            .await
+            .map_err(|e| database("verify updated capture upgrade sentinel phase", e))?;
+        if persisted_phase.as_deref() != Some(phase) {
+            return Err(SyncError::SchemaMismatch(
+                "persisted capture upgrade manifest sentinel disappeared mid-upgrade".into(),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     async fn isolate_legacy_generation_tx(
@@ -1382,7 +1730,9 @@ impl TriggerManager {
                 &self.outbox_schema,
                 table,
                 &allowed_targets,
-                Some(scope),
+                &self.allowed_routines,
+                &[scope],
+                true,
             )
             .await?;
         }
@@ -1536,7 +1886,9 @@ impl TriggerManager {
                 &self.outbox_schema,
                 table,
                 &allowed,
-                Some(scope),
+                &self.allowed_routines,
+                &[scope],
+                false,
             )
             .await?;
         }
@@ -2324,6 +2676,95 @@ fn is_sql_word(c: char) -> bool {
 pub(crate) enum TriggerSideEffectTarget {
     Table { schema: String, table: String },
     Procedure { schema: String, name: String },
+    Function { schema: String, name: String },
+}
+
+struct UpgradeManifest {
+    table_keys: BTreeSet<(String, String)>,
+    table_count: u32,
+    spec_bytes: Vec<u8>,
+    digest: [u8; 32],
+}
+
+fn append_manifest_part(buf: &mut Vec<u8>, part: &[u8]) {
+    buf.extend_from_slice(&(part.len() as u64).to_be_bytes());
+    buf.extend_from_slice(part);
+}
+
+fn build_upgrade_manifest(
+    tables: &[(&TableSchema, &BidirectionalCapture)],
+    plan: &CaptureUpgradePlan,
+    allowed_side_effects: &BTreeSet<(String, String)>,
+    allowed_routines: &BTreeSet<(String, String)>,
+) -> TriggerResult<UpgradeManifest> {
+    let mut sorted: Vec<(&TableSchema, &BidirectionalCapture)> = tables.to_vec();
+    sorted.sort_by(|(a, _), (b, _)| {
+        (&a.schema_name, &a.table_name).cmp(&(&b.schema_name, &b.table_name))
+    });
+    let mut table_keys = BTreeSet::new();
+    let mut spec = Vec::new();
+    append_manifest_part(&mut spec, b"bifrost/capture-upgrade-manifest/v1");
+    append_manifest_part(&mut spec, plan.old_scope.pipeline_id.as_bytes());
+    append_manifest_part(&mut spec, plan.old_scope.source_node_id.as_bytes());
+    spec.extend_from_slice(&plan.old_scope.source_generation.to_be_bytes());
+    spec.extend_from_slice(&plan.new_scope.source_generation.to_be_bytes());
+    spec.push(match plan.outbox_policy {
+        LegacyOutboxPolicy::RequireDrained => 1,
+        LegacyOutboxPolicy::IsolateLegacyGeneration => 2,
+    });
+    spec.extend_from_slice(&(allowed_side_effects.len() as u64).to_be_bytes());
+    for (s, t) in allowed_side_effects {
+        append_manifest_part(&mut spec, s.as_bytes());
+        append_manifest_part(&mut spec, t.as_bytes());
+    }
+    spec.extend_from_slice(&(allowed_routines.len() as u64).to_be_bytes());
+    for (s, r) in allowed_routines {
+        append_manifest_part(&mut spec, s.as_bytes());
+        append_manifest_part(&mut spec, r.as_bytes());
+    }
+    let table_count = u32::try_from(sorted.len()).map_err(|_| {
+        SyncError::ConfigurationError("too many tables in bidirectional upgrade manifest".into())
+    })?;
+    spec.extend_from_slice(&table_count.to_be_bytes());
+    for (table, capture) in sorted {
+        table_keys.insert((table.schema_name.clone(), table.table_name.clone()));
+        append_manifest_part(&mut spec, table.schema_name.as_bytes());
+        append_manifest_part(&mut spec, table.table_name.as_bytes());
+        spec.extend_from_slice(&(table.primary_key.len() as u64).to_be_bytes());
+        for pk in &table.primary_key {
+            append_manifest_part(&mut spec, pk.as_bytes());
+        }
+        append_manifest_part(&mut spec, capture.peer_node_id.as_bytes());
+        append_manifest_part(&mut spec, capture.apply_username.as_bytes());
+        spec.extend_from_slice(&capture.layout.fingerprint.0);
+        spec.extend_from_slice(&(capture.layout.columns.len() as u64).to_be_bytes());
+        for (col, tag) in &capture.layout.columns {
+            append_manifest_part(&mut spec, col.name.as_bytes());
+            spec.push(*tag as u8);
+        }
+        spec.push(match capture.layout.payload.large_columns {
+            crate::config::LargeColumns::Inline => 0,
+            crate::config::LargeColumns::ExternalDigest => 1,
+        });
+        spec.extend_from_slice(&(capture.layout.payload.max_inline_row_bytes as u64).to_be_bytes());
+        spec.extend_from_slice(
+            &(capture.layout.payload.external_read_chunk_bytes as u64).to_be_bytes(),
+        );
+        spec.extend_from_slice(
+            &capture
+                .layout
+                .verified_packet_budget
+                .shared_max_allowed_packet()
+                .to_be_bytes(),
+        );
+    }
+    let digest: [u8; 32] = Sha256::digest(&spec).into();
+    Ok(UpgradeManifest {
+        table_keys,
+        table_count,
+        spec_bytes: spec,
+        digest,
+    })
 }
 
 fn strip_sql_comments(sql: &str) -> String {
@@ -2417,6 +2858,95 @@ fn is_stmt_boundary(prev: Option<&str>) -> bool {
     )
 }
 
+fn is_safe_mysql_builtin_call(upper_name: &str) -> bool {
+    matches!(
+        upper_name,
+        // SQL clauses, flow-control & syntax keywords followed by '('
+        "IN" | "NOT" | "AND" | "OR" | "XOR" | "EXISTS" | "VALUES" | "SET" | "SELECT"
+            | "FROM" | "INTO" | "WHERE" | "ON" | "USING" | "CASE" | "WHEN" | "IF"
+            | "CAST" | "CONVERT" | "BINARY" | "MOD" | "DIV" | "LIKE" | "RLIKE"
+            | "REGEXP" | "BETWEEN" | "IS" | "SIGNAL" | "RESIGNAL" | "WHILE"
+            | "REPEAT" | "RETURN" | "DECLARE" | "HANDLER" | "CONDITION" | "ROW"
+            | "DEFAULT" | "CHECK"
+            // SQL type constructors
+            | "CHAR" | "CHARACTER" | "VARCHAR" | "NVARCHAR" | "NCHAR" | "VARBINARY"
+            | "BLOB" | "TEXT" | "DECIMAL" | "DEC" | "NUMERIC" | "FIXED" | "FLOAT"
+            | "DOUBLE" | "REAL" | "INT" | "INTEGER" | "BIGINT" | "SMALLINT"
+            | "TINYINT" | "MEDIUMINT" | "BIT" | "DATE" | "DATETIME" | "TIMESTAMP"
+            | "TIME" | "YEAR" | "SIGNED" | "UNSIGNED" | "JSON"
+            // Pure / non-table-mutating built-in functions
+            | "COALESCE" | "IFNULL" | "NULLIF" | "ISNULL" | "CONCAT" | "CONCAT_WS"
+            | "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH"
+            | "BIT_LENGTH" | "LOWER" | "LCASE" | "UPPER" | "UCASE" | "TRIM"
+            | "LTRIM" | "RTRIM" | "SUBSTRING" | "SUBSTR" | "SUBSTRING_INDEX"
+            | "LEFT" | "RIGHT" | "MID" | "REVERSE" | "LOCATE" | "INSTR"
+            | "POSITION" | "LPAD" | "RPAD" | "SPACE" | "ELT" | "FIELD"
+            | "FIND_IN_SET" | "MAKE_SET" | "QUOTE" | "ASCII" | "ORD" | "BIN"
+            | "OCT" | "HEX" | "UNHEX" | "SHA" | "SHA1" | "SHA2" | "MD5"
+            | "CRC32" | "ABS" | "CEIL" | "CEILING" | "FLOOR" | "ROUND"
+            | "TRUNCATE" | "GREATEST" | "LEAST" | "POW" | "POWER" | "SQRT"
+            | "EXP" | "LN" | "LOG" | "LOG2" | "LOG10" | "SIN" | "COS" | "TAN"
+            | "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "RADIANS" | "DEGREES" | "PI"
+            | "RAND" | "SIGN" | "CONV" | "NOW" | "UTC_TIMESTAMP" | "UTC_DATE"
+            | "UTC_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME"
+            | "LOCALTIME" | "LOCALTIMESTAMP" | "SYSDATE" | "UNIX_TIMESTAMP"
+            | "FROM_UNIXTIME" | "MONTH" | "MONTHNAME" | "DAY" | "DAYOFMONTH"
+            | "DAYOFWEEK" | "DAYOFYEAR" | "DAYNAME" | "WEEK" | "WEEKDAY"
+            | "WEEKOFYEAR" | "QUARTER" | "HOUR" | "MINUTE" | "SECOND"
+            | "MICROSECOND" | "DATEDIFF" | "TIMEDIFF" | "TIMESTAMPDIFF"
+            | "TIMESTAMPADD" | "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE"
+            | "ADDTIME" | "SUBTIME" | "DATE_FORMAT" | "TIME_FORMAT"
+            | "STR_TO_DATE" | "FROM_DAYS" | "TO_DAYS" | "LAST_DAY" | "MAKEDATE"
+            | "MAKETIME" | "SEC_TO_TIME" | "TIME_TO_SEC" | "CONVERT_TZ" | "COUNT"
+            | "SUM" | "AVG" | "MIN" | "MAX" | "GROUP_CONCAT" | "USER"
+            | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE"
+            | "SCHEMA" | "VERSION" | "CONNECTION_ID" | "LAST_INSERT_ID"
+            | "ROW_COUNT" | "FOUND_ROWS" | "UUID" | "UUID_SHORT" | "INET_ATON"
+            | "INET_NTOA" | "CHARSET" | "COLLATION" | "COERCIBILITY" | "FORMAT"
+            | "EXTRACT"
+    )
+}
+
+fn try_consume_function_call(
+    tokens: &[String],
+    idx: &mut usize,
+    default_schema: &str,
+    targets: &mut Vec<TriggerSideEffectTarget>,
+) -> bool {
+    let i = *idx;
+    if i.checked_sub(1)
+        .and_then(|p| tokens.get(p).map(String::as_str))
+        == Some(".")
+    {
+        return false;
+    }
+    let Some(first) = tokens.get(i) else {
+        return false;
+    };
+    if tokens.get(i + 1).map(String::as_str) == Some(".")
+        && tokens.get(i + 3).map(String::as_str) == Some("(")
+        && let Some((schema, _)) = unquote_mysql_token(first)
+        && let Some(second) = tokens.get(i + 2)
+        && let Some((name, _)) = unquote_mysql_token(second)
+    {
+        targets.push(TriggerSideEffectTarget::Function { schema, name });
+        *idx += 3;
+        return true;
+    }
+    if tokens.get(i + 1).map(String::as_str) == Some("(")
+        && let Some((name, quoted)) = unquote_mysql_token(first)
+        && (quoted || !is_safe_mysql_builtin_call(first))
+    {
+        targets.push(TriggerSideEffectTarget::Function {
+            schema: default_schema.to_owned(),
+            name,
+        });
+        *idx += 1;
+        return true;
+    }
+    false
+}
+
 fn collect_joined_table_targets(
     tokens: &[String],
     i: &mut usize,
@@ -2457,7 +2987,9 @@ fn collect_joined_table_targets(
             continue;
         }
         if in_join_condition || paren_depth > 0 {
-            *i += 1;
+            if !try_consume_function_call(tokens, i, default_schema, targets) {
+                *i += 1;
+            }
             continue;
         }
         if let Some((schema, table)) = parse_qualified_target(tokens, i, default_schema) {
@@ -2487,7 +3019,8 @@ fn collect_joined_table_targets(
 }
 
 /// Inspects a MySQL trigger definition (`ACTION_STATEMENT`) for writes (`INSERT`, `REPLACE`,
-/// `UPDATE`, `DELETE`, or `CALL`) targeting tables/procedures other than its subject table.
+/// `UPDATE`, `DELETE`, `CALL`, or non-pure stored/UDF function calls) targeting other tables
+/// or routines.
 pub(crate) fn detect_trigger_side_effect_targets(
     default_schema: &str,
     sql: &str,
@@ -2589,7 +3122,9 @@ pub(crate) fn detect_trigger_side_effect_targets(
                 _ => {}
             }
         }
-        i += 1;
+        if !try_consume_function_call(&tokens, &mut i, default_schema, &mut targets) {
+            i += 1;
+        }
     }
     targets
 }
@@ -2608,8 +3143,11 @@ async fn is_table_bidirectionally_guarded(
     outbox_schema: &str,
     target_schema: &str,
     target_table: &str,
-    scope: Option<&EventScope>,
+    scopes: &[&EventScope],
 ) -> SyncResult<bool> {
+    if scopes.is_empty() {
+        return Ok(false);
+    }
     let registry_exists: Option<u8> = conn
         .exec_first(
             "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
@@ -2648,12 +3186,9 @@ async fn is_table_bidirectionally_guarded(
             )
             .await
             .map_err(|e| SyncError::SchemaMismatch(format!("read target trigger registry: {e}")))?;
-        let active_owned = match scope {
-            Some(sc) => matches_active_registration(sc, &trig, reg.as_deref()),
-            None => reg
-                .as_deref()
-                .is_some_and(|bytes| bytes.first() == Some(&TRIGGER_FINGERPRINT_ACTIVE_TAG)),
-        };
+        let active_owned = scopes
+            .iter()
+            .any(|sc| matches_active_registration(sc, &trig, reg.as_deref()));
         if active_owned {
             covered_ops.insert(trig.events[0]);
         }
@@ -2661,16 +3196,23 @@ async fn is_table_bidirectionally_guarded(
     Ok(covered_ops.len() == 3)
 }
 
-/// Checks every non-Bifrost business trigger on `(table.schema_name, table.table_name)` for
-/// cross-table writes (`INSERT`/`REPLACE`/`UPDATE`/`DELETE`/`CALL`). Writes to tables lacking an
-/// active Bifrost bidirectional guard fail closed unless explicitly registered in `allowed_targets`.
+/// Checks every non-Bifrost trigger on `(table.schema_name, table.table_name)` for cross-table
+/// writes or unanalyzed stored routine invocations. Only triggers whose full registered fingerprint
+/// matches one of `scopes` are treated as Bifrost-owned (never tag-only bytes).
 pub(crate) async fn check_cross_table_trigger_side_effects(
     conn: &mut Conn,
     outbox_schema: &str,
     table: &TableSchema,
     allowed_targets: &BTreeSet<(String, String)>,
-    scope: Option<&EventScope>,
+    allowed_routines: &BTreeSet<(String, String)>,
+    scopes: &[&EventScope],
+    allow_pending: bool,
 ) -> SyncResult<()> {
+    if scopes.is_empty() {
+        return Err(SyncError::ConfigurationError(
+            "trigger side-effect verification requires at least one pipeline scope".into(),
+        ));
+    }
     let sql = format!(
         "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
          WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? \
@@ -2717,13 +3259,13 @@ pub(crate) async fn check_cross_table_trigger_side_effects(
                 .await
                 .map_err(|e| SyncError::SchemaMismatch(format!("check trigger ownership: {e}")))?;
             if let Some(bytes) = reg {
-                let owned = match scope {
-                    Some(sc) => matches_owned_registration(sc, &trig, Some(&bytes)),
-                    None => matches!(
-                        bytes.first(),
-                        Some(&TRIGGER_FINGERPRINT_ACTIVE_TAG | &TRIGGER_FINGERPRINT_PENDING_TAG)
-                    ),
-                };
+                let owned = scopes.iter().any(|sc| {
+                    if allow_pending {
+                        matches_owned_registration(sc, &trig, Some(&bytes))
+                    } else {
+                        matches_active_registration(sc, &trig, Some(&bytes))
+                    }
+                });
                 if owned {
                     continue;
                 }
@@ -2749,7 +3291,7 @@ pub(crate) async fn check_cross_table_trigger_side_effects(
                         outbox_schema,
                         target_schema,
                         target_table,
-                        scope,
+                        scopes,
                     )
                     .await?
                     {
@@ -2761,8 +3303,20 @@ pub(crate) async fn check_cross_table_trigger_side_effects(
                     )));
                 }
                 TriggerSideEffectTarget::Procedure { schema, name } => {
+                    if target_matches_set(allowed_routines, &schema, &name) {
+                        continue;
+                    }
                     return Err(SyncError::SchemaMismatch(format!(
                         "business trigger `{}`.`{}` on `{}`.`{}` invokes stored procedure `{schema}`.`{name}`, whose cross-table side effects cannot be proven safe without an explicit trigger exemption",
+                        trig.schema_name, trig.name, table.schema_name, table.table_name
+                    )));
+                }
+                TriggerSideEffectTarget::Function { schema, name } => {
+                    if target_matches_set(allowed_routines, &schema, &name) {
+                        continue;
+                    }
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "business trigger `{}`.`{}` on `{}`.`{}` invokes stored function or UDF `{schema}`.`{name}`, whose side effects cannot be proven absent without an explicit routine exemption",
                         trig.schema_name, trig.name, table.schema_name, table.table_name
                     )));
                 }
@@ -3042,7 +3596,13 @@ mod tests {
 
     #[test]
     fn detects_cross_table_business_trigger_side_effects() {
-        assert!(detect_trigger_side_effect_targets("app", "SET NEW.id = NEW.id").is_empty());
+        assert!(
+            detect_trigger_side_effect_targets(
+                "app",
+                "SET NEW.id = CONCAT(COALESCE(NEW.name, ''), '_')"
+            )
+            .is_empty()
+        );
         assert!(
             detect_trigger_side_effect_targets(
                 "app",
@@ -3059,6 +3619,8 @@ mod tests {
                 UPDATE `other``db`.summary AS s JOIN `extra_tbl` e ON s.id = e.id SET s.n = NEW.id; \
                 DELETE FROM `archive_tbl` WHERE id = NEW.id; \
                 CALL app.sync_helper(NEW.id); \
+                SET NEW.tag = audit_write_fn(NEW.id); \
+                SET NEW.extra = `other_db`.`side_fn`(NEW.id); \
              END",
         );
         assert_eq!(
@@ -3084,8 +3646,94 @@ mod tests {
                     schema: "app".into(),
                     name: "sync_helper".into(),
                 },
+                TriggerSideEffectTarget::Function {
+                    schema: "app".into(),
+                    name: "audit_write_fn".into(),
+                },
+                TriggerSideEffectTarget::Function {
+                    schema: "other_db".into(),
+                    name: "side_fn".into(),
+                },
             ]
         );
+    }
+
+    #[test]
+    fn upgrade_manifest_binds_table_set_and_policy_deterministically() {
+        let verified = crate::core::metadata::VerifiedMysqlPacketBudget::new(
+            crate::core::metadata::MysqlPacketLimits {
+                source_max_allowed_packet: 1_048_576,
+                target_max_allowed_packet: 8_388_608,
+            },
+            crate::core::metadata::MysqlPayloadBudget {
+                encoded_row_bytes: 256,
+                trigger_intermediate_bytes: 4096,
+                outbox_packet_bytes: 8192,
+                external_read_packet_bytes: None,
+                target_write_packet_bytes: 4096,
+            },
+        )
+        .unwrap();
+        let tbl_a = table("app", "items", vec![column("id", "bigint", None, false)]);
+        let tbl_b = table("app", "items_b", vec![column("id", "bigint", None, false)]);
+        let layout_a = MySql55RowLayout::new(
+            &tbl_a,
+            &["id"],
+            crate::core::metadata::MappingFingerprint([0x11; 32]),
+            crate::config::PayloadConfig::default(),
+            verified,
+        )
+        .unwrap();
+        let layout_b = MySql55RowLayout::new(
+            &tbl_b,
+            &["id"],
+            crate::core::metadata::MappingFingerprint([0x22; 32]),
+            crate::config::PayloadConfig::default(),
+            verified,
+        )
+        .unwrap();
+        let cap_a = BidirectionalCapture {
+            layout: layout_a,
+            peer_node_id: "pg".into(),
+            apply_username: "writer".into(),
+        };
+        let cap_b = BidirectionalCapture {
+            layout: layout_b,
+            peer_node_id: "pg".into(),
+            apply_username: "writer".into(),
+        };
+        let plan_isolate = CaptureUpgradePlan {
+            old_scope: EventScope {
+                pipeline_id: "p".into(),
+                source_node_id: "mysql".into(),
+                source_generation: 1,
+            },
+            new_scope: EventScope {
+                pipeline_id: "p".into(),
+                source_node_id: "mysql".into(),
+                source_generation: 2,
+            },
+            outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
+        };
+        let empty = BTreeSet::new();
+        let m_ab = build_upgrade_manifest(
+            &[(&tbl_a, &cap_a), (&tbl_b, &cap_b)],
+            &plan_isolate,
+            &empty,
+            &empty,
+        )
+        .unwrap();
+        let m_ba = build_upgrade_manifest(
+            &[(&tbl_b, &cap_b), (&tbl_a, &cap_a)],
+            &plan_isolate,
+            &empty,
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(m_ab.digest, m_ba.digest);
+        let m_partial =
+            build_upgrade_manifest(&[(&tbl_a, &cap_a)], &plan_isolate, &empty, &empty).unwrap();
+        assert_ne!(m_ab.digest, m_partial.digest);
     }
 
     #[tokio::test]

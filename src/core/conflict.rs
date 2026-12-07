@@ -62,9 +62,69 @@ pub struct KeyVersionEvidence {
 }
 
 /// Proof constructed only after explicitly confirming against the target database that a key does
-/// not exist (`RowVersion { generation: 0, version: 0 }`). Distinct from unknown/NULL capture state.
+/// Guarded observation proving that zero rows exist for a key inside an active target fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfirmedAbsentProof([u8; 32]);
+pub struct GuardedAbsentObservation {
+    pub target_generation: SourceGeneration,
+    pub lease_epoch: u64,
+    pub target_fence_token: String,
+    pub observed_row_count: u64,
+}
+
+impl GuardedAbsentObservation {
+    pub fn new(
+        target_generation: SourceGeneration,
+        lease_epoch: u64,
+        target_fence_token: impl Into<String>,
+        observed_row_count: u64,
+    ) -> SyncResult<Self> {
+        let target_fence_token = target_fence_token.into();
+        if target_generation == 0
+            || lease_epoch == 0
+            || target_fence_token.trim().is_empty()
+            || target_fence_token.len() > 256
+        {
+            return Err(SyncError::LeaseLost(
+                "guarded absent observation requires active target generation, lease epoch, and fence token".into(),
+            ));
+        }
+        if observed_row_count != 0 {
+            return Err(SyncError::ConflictPending(format!(
+                "target key is not absent (observed {observed_row_count} matching row(s))"
+            )));
+        }
+        Ok(Self {
+            target_generation,
+            lease_epoch,
+            target_fence_token,
+            observed_row_count,
+        })
+    }
+}
+
+/// HMAC-authenticated proof constructed only after observing zero rows for a key under a fenced
+/// target transaction (`RowVersion { generation: 0, version: 0 }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedAbsentProof {
+    target_generation: SourceGeneration,
+    lease_epoch: u64,
+    target_fence_token: String,
+    hmac_tag: [u8; 32],
+}
+
+impl ConfirmedAbsentProof {
+    pub fn target_generation(&self) -> SourceGeneration {
+        self.target_generation
+    }
+
+    pub fn lease_epoch(&self) -> u64 {
+        self.lease_epoch
+    }
+
+    pub fn target_fence_token(&self) -> &str {
+        &self.target_fence_token
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerImageEvidence {
@@ -83,74 +143,111 @@ impl PeerImageEvidence {
         Sha256::digest(b"bifrost/absent/v1").into()
     }
 
-    /// Construct confirmed-absent peer baseline evidence for `(pipeline_id, target_node_id, table, key)`.
-    /// Callers must only build this after querying the target store and proving zero matching rows exist.
+    /// Construct HMAC-authenticated confirmed-absent peer baseline evidence bound to a guarded
+    /// target transaction's `target_generation`, `lease_epoch`, and lock/transaction fence token.
     pub fn confirmed_absent(
-        pipeline_id: &str,
+        proof_key: &AuditKey,
         target_node_id: &str,
         table: &str,
         key: &PkPayload,
         mapping_fingerprint: MappingFingerprint,
+        observation: GuardedAbsentObservation,
     ) -> SyncResult<Self> {
-        let proof_digest =
-            absent_proof_digest(pipeline_id, target_node_id, table, key, mapping_fingerprint)?;
+        let validated = GuardedAbsentObservation::new(
+            observation.target_generation,
+            observation.lease_epoch,
+            observation.target_fence_token,
+            observation.observed_row_count,
+        )?;
+        let encoded_pk = key.encode()?;
+        let gen_bytes = validated.target_generation.to_be_bytes();
+        let epoch_bytes = validated.lease_epoch.to_be_bytes();
+        let count_bytes = validated.observed_row_count.to_be_bytes();
+        let hmac_tag = proof_key.sign(
+            b"bifrost/absent-proof/v2",
+            &[
+                proof_key.pipeline().as_bytes(),
+                target_node_id.as_bytes(),
+                table.as_bytes(),
+                encoded_pk.as_slice(),
+                &mapping_fingerprint.0,
+                &gen_bytes,
+                &epoch_bytes,
+                validated.target_fence_token.as_bytes(),
+                &count_bytes,
+            ],
+        );
         Ok(Self {
             mapping_fingerprint,
             image_digest: Self::absent_digest(),
             row: None,
-            absent_proof: Some(ConfirmedAbsentProof(proof_digest)),
+            absent_proof: Some(ConfirmedAbsentProof {
+                target_generation: validated.target_generation,
+                lease_epoch: validated.lease_epoch,
+                target_fence_token: validated.target_fence_token,
+                hmac_tag,
+            }),
         })
     }
 
     pub fn verify_absent_proof(
         &self,
-        pipeline_id: &str,
+        proof_key: &AuditKey,
         target_node_id: &str,
         table: &str,
         key: &PkPayload,
+        expected_target_generation: SourceGeneration,
+        expected_lease_epoch: u64,
     ) -> SyncResult<()> {
         let Some(proof) = &self.absent_proof else {
             return Err(SyncError::ConflictPending(
                 "absent peer baseline lacks target-verified absence proof".into(),
             ));
         };
-        let expected = absent_proof_digest(
-            pipeline_id,
-            target_node_id,
-            table,
-            key,
-            self.mapping_fingerprint,
-        )?;
-        if proof.0 != expected {
+        if expected_target_generation == 0
+            || expected_lease_epoch == 0
+            || proof.target_generation != expected_target_generation
+            || proof.lease_epoch != expected_lease_epoch
+        {
+            return Err(SyncError::LeaseLost(format!(
+                "confirmed peer absence proof belongs to stale target generation {} or epoch {} (expected gen={}, epoch={})",
+                proof.target_generation,
+                proof.lease_epoch,
+                expected_target_generation,
+                expected_lease_epoch
+            )));
+        }
+        if proof.target_fence_token.trim().is_empty() || proof.target_fence_token.len() > 256 {
             return Err(SyncError::PayloadVerificationFailed(
-                "confirmed peer absence proof does not match the target key or mapping".into(),
+                "confirmed peer absence proof lacks a valid guard fence token".into(),
+            ));
+        }
+        let encoded_pk = key.encode()?;
+        let gen_bytes = proof.target_generation.to_be_bytes();
+        let epoch_bytes = proof.lease_epoch.to_be_bytes();
+        let zero_count = 0_u64.to_be_bytes();
+        let valid = proof_key.verify_signature(
+            b"bifrost/absent-proof/v2",
+            &[
+                proof_key.pipeline().as_bytes(),
+                target_node_id.as_bytes(),
+                table.as_bytes(),
+                encoded_pk.as_slice(),
+                &self.mapping_fingerprint.0,
+                &gen_bytes,
+                &epoch_bytes,
+                proof.target_fence_token.as_bytes(),
+                &zero_count,
+            ],
+            &proof.hmac_tag,
+        );
+        if !valid {
+            return Err(SyncError::PayloadVerificationFailed(
+                "confirmed peer absence proof failed HMAC authentication".into(),
             ));
         }
         Ok(())
     }
-}
-
-fn absent_proof_digest(
-    pipeline_id: &str,
-    target_node_id: &str,
-    table: &str,
-    key: &PkPayload,
-    mapping_fingerprint: MappingFingerprint,
-) -> SyncResult<[u8; 32]> {
-    let encoded_pk = key.encode()?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"bifrost/absent-proof/v1");
-    for part in [
-        pipeline_id.as_bytes(),
-        target_node_id.as_bytes(),
-        table.as_bytes(),
-        encoded_pk.as_slice(),
-        &mapping_fingerprint.0,
-    ] {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part);
-    }
-    Ok(hasher.finalize().into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +378,7 @@ pub struct ConflictAuditKey {
 /// Installations provision a private, stable master secret separately from their audit database.
 /// Each pipeline derives its own isolated HMAC subkey via HKDF-SHA256 so neither direction nor any
 /// unrelated pipeline shares raw HMAC key material while retries remain deterministic.
+#[derive(Clone)]
 pub struct AuditKey {
     pipeline: String,
     key: hmac::Key,
@@ -346,17 +444,27 @@ impl AuditKey {
         )
     }
 
-    fn sign(&self, domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-        let mut ctx = hmac::Context::with_key(&self.key);
-        ctx.update(domain);
+    fn build_hmac_message(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(domain);
         for part in parts {
-            ctx.update(&(part.len() as u64).to_be_bytes());
-            ctx.update(part);
+            msg.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            msg.extend_from_slice(part);
         }
-        ctx.sign()
+        msg
+    }
+
+    fn sign(&self, domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+        let msg = Self::build_hmac_message(domain, parts);
+        hmac::sign(&self.key, &msg)
             .as_ref()
             .try_into()
             .expect("SHA-256 tag is 32 bytes")
+    }
+
+    pub(crate) fn verify_signature(&self, domain: &[u8], parts: &[&[u8]], tag: &[u8; 32]) -> bool {
+        let msg = Self::build_hmac_message(domain, parts);
+        hmac::verify(&self.key, &msg, tag).is_ok()
     }
 }
 

@@ -524,10 +524,12 @@ pub struct ApplyContext {
 
 /// Direction and fence for transaction-local capture suppression. The connector must also
 /// authenticate the sync writer and confirm suppression on its target transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct BidirectionalApplyContext {
     apply: ApplyContext,
     target_node_id: String,
+    target_generation: Option<SourceGeneration>,
+    absent_proof_key: Option<crate::core::conflict::AuditKey>,
 }
 
 impl BidirectionalApplyContext {
@@ -544,7 +546,35 @@ impl BidirectionalApplyContext {
         Ok(Self {
             apply,
             target_node_id,
+            target_generation: None,
+            absent_proof_key: None,
         })
+    }
+
+    /// Configures target-side authority (`target_generation` + per-pipeline HMAC key) required to
+    /// issue and verify [`crate::core::conflict::ConfirmedAbsentProof`] tokens.
+    pub fn with_target_authority(
+        mut self,
+        target_generation: SourceGeneration,
+        proof_key: crate::core::conflict::AuditKey,
+    ) -> SyncResult<Self> {
+        if target_generation == 0 || proof_key.pipeline() != self.apply.scope.pipeline_id {
+            return Err(SyncError::ConfigurationError(
+                "bidirectional target authority requires active generation and matching pipeline key"
+                    .into(),
+            ));
+        }
+        self.target_generation = Some(target_generation);
+        self.absent_proof_key = Some(proof_key);
+        Ok(self)
+    }
+
+    pub fn target_generation(&self) -> Option<SourceGeneration> {
+        self.target_generation
+    }
+
+    pub fn absent_proof_key(&self) -> Option<&crate::core::conflict::AuditKey> {
+        self.absent_proof_key.as_ref()
     }
 
     pub fn apply_context(&self) -> &ApplyContext {
@@ -698,11 +728,21 @@ impl BidirectionalApplyContext {
                                 "absent peer baseline must carry the absent digest".into(),
                             ));
                         }
+                        let (Some(proof_key), Some(expected_target_gen)) =
+                            (self.absent_proof_key.as_ref(), self.target_generation)
+                        else {
+                            return Err(SyncError::ConflictPending(
+                                "absent peer baseline cannot be verified without target generation and HMAC proof key"
+                                    .into(),
+                            ));
+                        };
                         peer.verify_absent_proof(
-                            &self.apply.scope.pipeline_id,
+                            proof_key,
                             self.target_node_id(),
                             &event.table_name,
                             &evidence.key,
+                            expected_target_gen,
+                            self.apply.lease_epoch.0,
                         )?;
                     } else {
                         if peer.absent_proof.is_some() {
@@ -740,11 +780,21 @@ impl BidirectionalApplyContext {
                 "confirmed peer absence requires the absent digest and no row image".into(),
             ));
         }
+        let (Some(proof_key), Some(expected_target_gen)) =
+            (self.absent_proof_key.as_ref(), self.target_generation)
+        else {
+            return Err(SyncError::ConflictPending(
+                "cannot confirm peer absence without configured target generation and HMAC proof key"
+                    .into(),
+            ));
+        };
         proof.verify_absent_proof(
-            &self.apply.scope.pipeline_id,
+            proof_key,
             self.target_node_id(),
             &event.table_name,
             key,
+            expected_target_gen,
+            self.apply.lease_epoch.0,
         )?;
         let causality = event.causality.as_mut().ok_or_else(|| {
             SyncError::ConflictPending("event lacks causal metadata for absence proof".into())
@@ -1169,7 +1219,13 @@ mod tests {
             },
             lease_epoch: LeaseEpoch(1),
         };
-        let context = BidirectionalApplyContext::new(apply.clone(), "mysql".into()).unwrap();
+        let proof_secret = [0x5a_u8; 32];
+        let proof_key =
+            crate::core::conflict::AuditKey::for_pipeline(&proof_secret, "sync").unwrap();
+        let context = BidirectionalApplyContext::new(apply.clone(), "mysql".into())
+            .unwrap()
+            .with_target_authority(4, proof_key.clone())
+            .unwrap();
         let mut event = outbox_event(7, 1);
         let old_image = RowPayload::new(
             MappingFingerprint([0; 32]),
@@ -1290,12 +1346,30 @@ mod tests {
             Err(SyncError::ConflictPending(_))
         ));
 
+        let valid_obs = crate::core::conflict::GuardedAbsentObservation::new(
+            4,
+            apply.lease_epoch.0,
+            "mysql-tx-fence-1",
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::core::conflict::GuardedAbsentObservation::new(
+                4,
+                apply.lease_epoch.0,
+                "mysql-tx-fence-1",
+                1
+            ),
+            Err(SyncError::ConflictPending(_))
+        ));
+
         let wrong_table_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
-            "sync",
+            &proof_key,
             "mysql",
             "other_table",
             &unknown_key,
             MappingFingerprint([0; 32]),
+            valid_obs.clone(),
         )
         .unwrap();
         assert!(matches!(
@@ -1303,17 +1377,91 @@ mod tests {
             Err(SyncError::PayloadVerificationFailed(_))
         ));
 
-        let valid_absent_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
-            "sync",
+        let forged_key =
+            crate::core::conflict::AuditKey::for_pipeline(&[0x99_u8; 32], "sync").unwrap();
+        let forged_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
+            &forged_key,
             "mysql",
             "items",
             &unknown_key,
             MappingFingerprint([0; 32]),
+            valid_obs.clone(),
         )
         .unwrap();
+        assert!(matches!(
+            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, forged_proof),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+
+        let stale_gen_obs = crate::core::conflict::GuardedAbsentObservation::new(
+            3,
+            apply.lease_epoch.0,
+            "mysql-tx-fence-1",
+            0,
+        )
+        .unwrap();
+        let stale_gen_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
+            &proof_key,
+            "mysql",
+            "items",
+            &unknown_key,
+            MappingFingerprint([0; 32]),
+            stale_gen_obs,
+        )
+        .unwrap();
+        assert!(matches!(
+            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, stale_gen_proof),
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        let stale_epoch_obs = crate::core::conflict::GuardedAbsentObservation::new(
+            4,
+            apply.lease_epoch.0 + 1,
+            "mysql-tx-fence-1",
+            0,
+        )
+        .unwrap();
+        let stale_epoch_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
+            &proof_key,
+            "mysql",
+            "items",
+            &unknown_key,
+            MappingFingerprint([0; 32]),
+            stale_epoch_obs,
+        )
+        .unwrap();
+        assert!(matches!(
+            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, stale_epoch_proof),
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        let valid_absent_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
+            &proof_key,
+            "mysql",
+            "items",
+            &unknown_key,
+            MappingFingerprint([0; 32]),
+            valid_obs,
+        )
+        .unwrap();
+        let context_without_key =
+            BidirectionalApplyContext::new(apply.clone(), "mysql".into()).unwrap();
+        assert!(matches!(
+            context_without_key.confirm_absent_peer(
+                &mut unknown_peer.clone(),
+                &unknown_key,
+                valid_absent_proof.clone()
+            ),
+            Err(SyncError::ConflictPending(_))
+        ));
+
         context
             .confirm_absent_peer(&mut unknown_peer, &unknown_key, valid_absent_proof)
             .unwrap();
+        assert!(matches!(
+            context_without_key.validate_event(&unknown_peer),
+            Err(SyncError::ConflictPending(_))
+        ));
         context.validate_event(&unknown_peer).unwrap();
 
         let batch = ApplyBatch::new(

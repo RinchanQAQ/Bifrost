@@ -29,7 +29,7 @@ use bifrost::connectors::mysql55::{
     trigger::{BidirectionalCapture, TriggerManager},
 };
 use bifrost::core::conflict::AuditKey;
-use bifrost::core::metadata::MappingFingerprint;
+use bifrost::core::metadata::{MappingFingerprint, MysqlPayloadBudget, VerifiedMysqlPacketBudget};
 use bifrost::core::models::{EventScope, RowPayload};
 use bifrost::core::row_payload::{RowColumn, RowColumnValue, RowPayloadLimits, RowTypeTag};
 use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector};
@@ -50,6 +50,24 @@ const EXTERNAL_READ_CHUNK_BYTES: usize = 65_536;
 const CAPTURE_PACKET_BUDGET_BYTES: u64 = 1_048_576; // MySQL 5.5 default 1 MiB
 
 static POC_SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+async fn verified_poc_packet_budget(
+    connector: &MySql55Connector,
+    payload: &PayloadConfig,
+) -> Result<VerifiedMysqlPacketBudget> {
+    let limits = connector.metadata().inspect_mysql_packet_limits().await?;
+    Ok(VerifiedMysqlPacketBudget::new(
+        limits,
+        MysqlPayloadBudget {
+            encoded_row_bytes: payload.max_inline_row_bytes as u64,
+            trigger_intermediate_bytes: 4096,
+            outbox_packet_bytes: 8192,
+            external_read_packet_bytes: (payload.large_columns == LargeColumns::ExternalDigest)
+                .then_some(payload.external_read_chunk_bytes as u64 + 64),
+            target_write_packet_bytes: 4096,
+        },
+    )?)
+}
 
 #[derive(Debug, Clone)]
 struct IsolatedPocScope {
@@ -1691,6 +1709,8 @@ async fn poc_bi_2_inner(
         source_node_id: MYSQL_NODE_ID.into(),
         source_generation: 1,
     };
+    let regular_payload = PayloadConfig::default();
+    let regular_budget = verified_poc_packet_budget(&connector, &regular_payload).await?;
     let regular_layout = MySql55RowLayout::new(
         &regular_table,
         &[
@@ -1698,7 +1718,8 @@ async fn poc_bi_2_inner(
             "opt_bin",
         ],
         MappingFingerprint(regular_fp),
-        PayloadConfig::default(),
+        regular_payload,
+        regular_budget,
     )?;
     for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(schema)? {
         mysql_root.query_drop(ddl).await?;
@@ -2035,14 +2056,17 @@ async fn poc_bi_2_inner(
         .metadata()
         .inspect_table(schema, "poc_bi2_large")
         .await?;
+    let large_payload = PayloadConfig {
+        large_columns: LargeColumns::ExternalDigest,
+        ..PayloadConfig::default()
+    };
+    let large_budget = verified_poc_packet_budget(&connector, &large_payload).await?;
     let large_layout = MySql55RowLayout::new(
         &table,
         &large_cols,
         MappingFingerprint(large_fp),
-        PayloadConfig {
-            large_columns: LargeColumns::ExternalDigest,
-            ..PayloadConfig::default()
-        },
+        large_payload,
+        large_budget,
     )?;
     let new_expr = MySql55Dialect.row_payload_sql(TriggerRow::New, &large_layout)?;
     let old_expr = MySql55Dialect.row_payload_sql(TriggerRow::Old, &large_layout)?;
@@ -4088,11 +4112,14 @@ async fn poc_bi_3_inner(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()>
         .metadata()
         .inspect_table(schema, "poc_bi3_accounts")
         .await?;
+    let acct_payload = PayloadConfig::default();
+    let acct_budget = verified_poc_packet_budget(&connector, &acct_payload).await?;
     let layout = MySql55RowLayout::new(
         &table,
         &["id", "owner_name", "balance", "status", "note"],
         MappingFingerprint(acct_fp),
-        PayloadConfig::default(),
+        acct_payload,
+        acct_budget,
     )?;
     let m_old_sql = MySql55Dialect.row_payload_sql(TriggerRow::Old, &layout)?;
     let m_new_sql = MySql55Dialect.row_payload_sql(TriggerRow::New, &layout)?;

@@ -1,3 +1,4 @@
+use super::errors::{SyncError, SyncResult};
 use super::models::{EventScope, OpType};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,4 +123,44 @@ pub struct MysqlPayloadBudget {
     pub outbox_packet_bytes: u64,
     pub external_read_packet_bytes: Option<u64>,
     pub target_write_packet_bytes: u64,
+}
+
+/// Preflight-verified MySQL packet ceiling across both read and write connections, plus server
+/// global settings. Capture triggers and external readers require this object to bound payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedMysqlPacketBudget {
+    limits: MysqlPacketLimits,
+    shared_max_allowed_packet: u64,
+    budget: MysqlPayloadBudget,
+}
+
+impl VerifiedMysqlPacketBudget {
+    /// Construct a verified packet budget after checking live read and write packet ceilings.
+    pub fn new(limits: MysqlPacketLimits, budget: MysqlPayloadBudget) -> SyncResult<Self> {
+        let shared_max_allowed_packet = limits
+            .source_max_allowed_packet
+            .min(limits.target_max_allowed_packet);
+        if shared_max_allowed_packet == 0 {
+            return Err(SyncError::PayloadLimitExceeded(
+                "MySQL paired max_allowed_packet must be greater than zero".into(),
+            ));
+        }
+        Ok(Self {
+            limits,
+            shared_max_allowed_packet,
+            budget,
+        })
+    }
+
+    pub const fn limits(&self) -> MysqlPacketLimits {
+        self.limits
+    }
+
+    pub const fn shared_max_allowed_packet(&self) -> u64 {
+        self.shared_max_allowed_packet
+    }
+
+    pub const fn budget(&self) -> MysqlPayloadBudget {
+        self.budget
+    }
 }
