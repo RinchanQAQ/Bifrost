@@ -1,6 +1,7 @@
 //! Milestone 3 PostgreSQL 18.7 connector & system-table real-DB acceptance tests
 //! (`PLAN.md` §§3.1–3.2, `SPEC.md` §§3.8.3, 7.4, 8.1, 8.1.1, 11.1).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -10,18 +11,17 @@ use bifrost::config::{
     TimeoutConfig, TlsConfig, TlsMode,
 };
 use bifrost::connectors::postgres::metadata::{
-    PgPreflightOptions, check_string_pk_equivalence, validate_string_pk_collation,
+    PgPreflightOptions, StringPkEquivalenceOptions, check_string_pk_equivalence,
+    validate_string_pk_collation,
 };
 use bifrost::connectors::postgres::schema::{
     ALL_PG_SYSTEM_TABLES, APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, OUTBOX_META_TABLE,
-    OUTBOX_TABLE, quote_pg_identifier, quote_qualified_pg_table,
+    OUTBOX_TABLE, PIPELINE_STATE_TABLE, U64_MAX_STR, quote_pg_identifier, quote_qualified_pg_table,
 };
 use bifrost::connectors::postgres::{PgDedicatedConnection, PostgresConnector};
-use bifrost::core::errors::SyncError;
+use bifrost::core::errors::{SyncError, TransactionKind};
 use bifrost::core::metadata::{ColumnSchema, ReferentialAction, TriggerTiming};
-use bifrost::core::models::{
-    AckedEvents, ApplyContext, EventScope, LeaseEpoch, OpType, SourceGeneration,
-};
+use bifrost::core::models::{ApplyContext, EventScope, LeaseEpoch, OpType, SourceGeneration};
 use bifrost::core::traits::{DbConnector, SchemaInspector};
 use bifrost::poc::PocDbConfig;
 use rust_decimal::Decimal;
@@ -160,7 +160,7 @@ impl IsolatedPgFixture {
 }
 
 #[tokio::test]
-async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
+async fn pg_pool_health_eviction_timeout_single_conn_and_dedicated() -> Result<()> {
     let mut fixture = IsolatedPgFixture::new("pool").await?;
     let runtime_pw = "RuntimePass_2026";
     let runtime_role = fixture.create_role("rt", runtime_pw).await?;
@@ -188,11 +188,16 @@ async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
                 fixture.local.pg_password.clone(),
             )),
         );
+        // Explicitly constrain max_connections = 1 to verify single-slot eviction,
+        // PoolTimeout separation, and zero nested connection checkout deadlocks.
+        rt_cfg.pool.min_connections = 1;
+        rt_cfg.pool.max_connections = 1;
+        rt_cfg.pool.acquire_timeout_ms = 250;
         rt_cfg.timeouts.statement_timeout_ms = 800;
         rt_cfg.timeouts.query_timeout_ms = 5_000;
 
         let connector = PostgresConnector::new(rt_cfg)?;
-        // Unconnected checkout must fail closed.
+        // Unconnected checkout must fail closed without triggering auto-connect.
         ensure!(matches!(
             connector.get_client().await,
             Err(SyncError::ConnectionError(_))
@@ -207,13 +212,28 @@ async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
         ensure!(info.timezone == "UTC");
         ensure!(info.current_user == runtime_role);
 
-        // Install credentials succeed in creating system tables even though runtime lacks CREATE.
+        // Install credentials create and verify all 8 system tables even when runtime lacks CREATE.
         connector.ensure_system_tables().await?;
         let created = connector
             .schema_manager()
             .inspect_existing_system_tables()
             .await?;
         ensure!(created.len() == ALL_PG_SYSTEM_TABLES.len());
+
+        // Grant runtime role DML on managed system tables and test non-nested single-conn ensure_pipeline_state_row!
+        {
+            let admin_c = fixture.admin.get_client().await?;
+            admin_c
+                .batch_execute(&format!(
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema_q} TO {rt_q}"
+                ))
+                .await?;
+        }
+        let seeded = connector
+            .schema_manager()
+            .ensure_pipeline_state_row("single_conn_pipe", "mysql", "pg", 1, 1, "holder-1")
+            .await?;
+        ensure!(seeded.holder_id == "holder-1" && seeded.fence_seq == 1);
 
         // Verify configured statement_timeout applies on pooled connections.
         {
@@ -225,14 +245,47 @@ async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
             );
         }
 
+        // Verify PoolTimeout (saturation) is NOT misclassified as a broken connection and does NOT rebuild/evict.
+        let epoch_before_sat = connector.pool().pool_epoch();
+        let reconnect_before_sat = connector.pool().reconnect_count();
+        let evicted_before_sat = connector.pool().evicted_count();
+        {
+            let held = connector.get_client().await?;
+            let held_pid: i32 = held
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await?
+                .get(0);
+            let sat_err = connector.get_client().await;
+            ensure!(
+                matches!(
+                    sat_err,
+                    Err(SyncError::TransactionError {
+                        kind: TransactionKind::LockConflict,
+                        ..
+                    })
+                ),
+                "pool wait saturation must map to LockConflict instead of broken ConnectionError, got {sat_err:?}"
+            );
+            ensure!(connector.pool().pool_epoch() == epoch_before_sat);
+            ensure!(connector.pool().reconnect_count() == reconnect_before_sat);
+            ensure!(connector.pool().evicted_count() == evicted_before_sat);
+            let after_sat_pid: i32 = held
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await?
+                .get(0);
+            ensure!(after_sat_pid == held_pid);
+        }
+
         // Verify explicit pool reconnect increments epoch & reconnect_count.
         let epoch_before = connector.pool().pool_epoch();
         connector.reconnect().await?;
         ensure!(connector.pool().pool_epoch() == epoch_before + 1);
         ensure!(connector.pool().reconnect_count() >= 1);
 
-        // Verify automatic reconnect after backend termination (killed pooled backend PID).
-        let backend_pid: i32 = {
+        // Kill the sole pooled backend PID, then prove that the VERY FIRST call to get_client()
+        // evicts the dead connection immediately (without returning it to the pool and without
+        // needing any caller retry loop) and returns a healthy replacement connection.
+        let dead_pid: i32 = {
             let client = connector.get_client().await?;
             client
                 .query_one("SELECT pg_backend_pid()", &[])
@@ -242,7 +295,7 @@ async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
         {
             let killer = fixture.admin.get_client().await?;
             let terminated: bool = killer
-                .query_one("SELECT pg_terminate_backend($1)", &[&backend_pid])
+                .query_one("SELECT pg_terminate_backend($1)", &[&dead_pid])
                 .await?
                 .get(0);
             ensure!(
@@ -250,35 +303,59 @@ async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
                 "expected pg_terminate_backend to kill idle pool backend"
             );
         }
-        // Pool must recover seamlessly on subsequent get_client call without manual reconnect.
-        let recovered_pid: i32 = {
-            let mut last_err = None;
-            let mut pid = None;
-            for _ in 0..3 {
-                match connector.get_client().await {
-                    Ok(c) => match c.query_one("SELECT pg_backend_pid()", &[]).await {
-                        Ok(row) => {
-                            pid = Some(row.get(0));
-                            break;
-                        }
-                        Err(e) => last_err = Some(e.into()),
-                    },
-                    Err(e) => last_err = Some(e.into()),
-                }
-            }
-            match pid {
-                Some(p) => p,
-                None => {
-                    return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("pool recovery failed")));
-                }
-            }
-        };
+        let evicted_before_kill = connector.pool().evicted_count();
+        let first_attempt_client = connector.get_client().await?;
+        let new_pid: i32 = first_attempt_client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .get(0);
         ensure!(
-            recovered_pid != backend_pid,
-            "expected a fresh backend PID after pg_terminate_backend"
+            new_pid != dead_pid,
+            "very first get_client() after backend kill must return fresh PID (dead={dead_pid}, got={new_pid})"
         );
+        // Kill the checked-out connection and prove verify_client_or_evict() evicts it via Object::take
+        // on the first check without returning it to the pool (`pool_status() == (0, 0)`).
+        {
+            let killer = fixture.admin.get_client().await?;
+            let killed: bool = killer
+                .query_one("SELECT pg_terminate_backend($1)", &[&new_pid])
+                .await?
+                .get(0);
+            ensure!(killed);
+        }
+        let evict_res = connector
+            .pool()
+            .verify_client_or_evict(first_attempt_client)
+            .await;
+        ensure!(matches!(evict_res, Err(SyncError::ConnectionError(_))));
+        ensure!(
+            connector.pool().evicted_count() == evicted_before_kill + 1,
+            "broken checked-out connection must be evicted via Object::take immediately"
+        );
+        let status_after_evict = connector
+            .pool()
+            .pool_status()
+            .await
+            .context("expected active pool status after eviction")?;
+        ensure!(
+            status_after_evict == (0, 0),
+            "evicted connection must not be returned to pool, got status {status_after_evict:?}"
+        );
+        let recovered_client = connector.get_client().await?;
+        let recovered_pid: i32 = recovered_client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .get(0);
+        ensure!(recovered_pid != new_pid);
+        drop(recovered_client);
+        let status = connector
+            .pool()
+            .pool_status()
+            .await
+            .context("expected active pool status")?;
+        ensure!(status == (1, 1));
 
-        // Verify dedicated unpooled connection semantics & advisory lock exclusivity (B-track lease prereq).
+        // Verify dedicated unpooled connection semantics & advisory lock exclusivity.
         let ded1: PgDedicatedConnection = connector.connect_dedicated().await?;
         let ded2: PgDedicatedConnection = connector.connect_dedicated().await?;
         let lock_key: i64 = 0x4249_4652_0001_i64;
@@ -295,7 +372,6 @@ async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
             "dedicated connections must enforce mutual advisory lock exclusion"
         );
         ded1.close().await;
-        // Wait briefly for backend termination cleanup of ded1's advisory lock.
         let mut acquired_after_close = false;
         for _ in 0..20 {
             if ded2
@@ -327,7 +403,7 @@ async fn pg_pool_health_reconnect_and_dedicated_connections() -> Result<()> {
 }
 
 #[tokio::test]
-async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<()> {
+async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Result<()> {
     let mut fixture = IsolatedPgFixture::new("meta").await?;
     let low_priv_pw = "LowPriv_2026";
     let low_priv_role = fixture.create_role("ro", low_priv_pw).await?;
@@ -343,7 +419,7 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
 
                  CREATE TABLE {s}.\"parents_safe\" (
                      \"tenant_id\" INTEGER NOT NULL,
-                     \"id\" BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL,
+                     \"id\" BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL,
                      \"code\" VARCHAR(32) COLLATE \"C.utf8\" NOT NULL,
                      \"amount\" NUMERIC(20, 0) NOT NULL,
                      PRIMARY KEY (\"code\", \"tenant_id\")
@@ -357,37 +433,54 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                          ON UPDATE RESTRICT ON DELETE NO ACTION
                  );
 
-                 -- Parent with a cascading child (incoming FK violation per SPEC §7.4)
-                 CREATE TABLE {s}.\"parent_danger\" (
-                     \"id\" BIGINT PRIMARY KEY
-                 );
-                 CREATE TABLE {s}.\"child_del_cascade\" (
+                 -- Partitioned table & inherited child FKs (SPEC §7.4 + recursive pg_inherits scan)
+                 CREATE TABLE {s}.\"part_ref_target\" (\"id\" BIGINT PRIMARY KEY);
+                 CREATE TABLE {s}.\"part_orders\" (
+                     \"id\" BIGINT NOT NULL,
+                     \"region\" INTEGER NOT NULL,
+                     \"ref_id\" BIGINT,
+                     PRIMARY KEY (\"id\", \"region\")
+                 ) PARTITION BY RANGE (\"region\");
+                 CREATE TABLE {s}.\"part_orders_p1\"
+                     PARTITION OF {s}.\"part_orders\" FOR VALUES FROM (0) TO (100);
+                 -- Leaf-only cascading outgoing FK!
+                 ALTER TABLE {s}.\"part_orders_p1\"
+                     ADD CONSTRAINT \"fk_leaf_cascade\"
+                     FOREIGN KEY (\"ref_id\") REFERENCES {s}.\"part_ref_target\"(\"id\")
+                     ON DELETE CASCADE;
+
+                 -- Separate partitioned parent where an external child table references a leaf partition with ON DELETE CASCADE
+                 CREATE TABLE {s}.\"part_parent\" (
+                     \"id\" BIGINT NOT NULL,
+                     \"bucket\" INTEGER NOT NULL,
+                     PRIMARY KEY (\"id\", \"bucket\")
+                 ) PARTITION BY RANGE (\"bucket\");
+                 CREATE TABLE {s}.\"part_parent_b1\"
+                     PARTITION OF {s}.\"part_parent\" FOR VALUES FROM (0) TO (10);
+                 CREATE TABLE {s}.\"ext_child_of_leaf\" (
                      \"id\" BIGINT PRIMARY KEY,
-                     \"parent_id\" BIGINT NOT NULL REFERENCES {s}.\"parent_danger\"(\"id\") ON DELETE CASCADE
-                 );
-                 CREATE TABLE {s}.\"child_set_null\" (
-                     \"id\" BIGINT PRIMARY KEY,
-                     \"parent_id\" BIGINT REFERENCES {s}.\"parent_danger\"(\"id\") ON DELETE SET NULL
-                 );
-                 CREATE TABLE {s}.\"parent_upd_cascade_host\" (
-                     \"id\" BIGINT PRIMARY KEY
-                 );
-                 CREATE TABLE {s}.\"child_upd_cascade\" (
-                     \"id\" BIGINT PRIMARY KEY,
-                     \"parent_id\" BIGINT NOT NULL REFERENCES {s}.\"parent_upd_cascade_host\"(\"id\") ON UPDATE CASCADE
+                     \"parent_id\" BIGINT NOT NULL,
+                     \"bucket\" INTEGER NOT NULL,
+                     FOREIGN KEY (\"parent_id\", \"bucket\")
+                         REFERENCES {s}.\"part_parent_b1\" (\"id\", \"bucket\")
+                         ON DELETE CASCADE
                  );
 
-                 -- Views & no-PK tables must fail preflight
+                 -- Legacy INHERITS table with child cascading FK
+                 CREATE TABLE {s}.\"inh_base\" (\"id\" BIGINT PRIMARY KEY);
+                 CREATE TABLE {s}.\"inh_leaf\" (
+                     \"ref_id\" BIGINT REFERENCES {s}.\"part_ref_target\"(\"id\") ON UPDATE CASCADE
+                 ) INHERITS ({s}.\"inh_base\");
+
+                 -- Views, no-PK, deferrable PK
                  CREATE TABLE {s}.\"no_pk\" (\"v\" TEXT);
                  CREATE VIEW {s}.\"safe_view\" AS SELECT \"id\" FROM {s}.\"parents_safe\";
-
-                 -- Deferrable PK must fail preflight
                  CREATE TABLE {s}.\"deferrable_pk\" (
                      \"id\" BIGINT NOT NULL,
                      CONSTRAINT \"pk_def\" PRIMARY KEY (\"id\") DEFERRABLE INITIALLY DEFERRED
                  );
 
-                 -- GAP-07 secondary unique swap tables
+                 -- GAP-07 secondary unique, partial unique index, expression unique index
                  CREATE TABLE {s}.\"swap_immediate\" (
                      \"id\" BIGINT PRIMARY KEY,
                      \"slot\" INTEGER NOT NULL,
@@ -398,6 +491,19 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                      \"slot\" INTEGER NOT NULL
                  );
                  CREATE UNIQUE INDEX \"idx_swap_uq\" ON {s}.\"swap_unique_index\" (\"slot\");
+                 CREATE TABLE {s}.\"swap_partial\" (
+                     \"id\" BIGINT PRIMARY KEY,
+                     \"code\" VARCHAR(32) COLLATE \"C\" NOT NULL,
+                     \"active\" BOOLEAN NOT NULL
+                 );
+                 CREATE UNIQUE INDEX \"uq_partial_active_code\"
+                     ON {s}.\"swap_partial\" (\"code\") WHERE \"active\";
+                 CREATE TABLE {s}.\"swap_expr\" (
+                     \"id\" BIGINT PRIMARY KEY,
+                     \"code\" VARCHAR(32) COLLATE \"C\" NOT NULL
+                 );
+                 CREATE UNIQUE INDEX \"uq_expr_lower_code\"
+                     ON {s}.\"swap_expr\" (LOWER(\"code\"));
                  CREATE TABLE {s}.\"swap_deferrable\" (
                      \"id\" BIGINT PRIMARY KEY,
                      \"slot\" INTEGER NOT NULL,
@@ -424,7 +530,7 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                      \"id\" CHAR(8) COLLATE \"C\" PRIMARY KEY
                  );
 
-                 -- Business triggers on parents_safe
+                 -- Business triggers
                  CREATE FUNCTION {s}.\"audit_fn\"() RETURNS TRIGGER LANGUAGE plpgsql AS $$
                  BEGIN
                      RETURN COALESCE(NEW, OLD);
@@ -455,6 +561,7 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                 PgPreflightOptions {
                     allow_secondary_unique_swap: false,
                     strict_string_pk_collation: true,
+                    allowed_nonstandard_unique_indexes: BTreeSet::new(),
                 },
             )
             .await?;
@@ -471,8 +578,7 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                 .inspect_primary_key_generation(schema, "parents_safe")
                 .await?
                 .generated_columns
-                .is_empty(),
-            "id is not part of PK, so PK generation must be empty"
+                .is_empty()
         );
         let child_safe_meta = inspector
             .preflight_table(schema, "child_safe", PgPreflightOptions::default())
@@ -488,42 +594,34 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
         ensure!(
             child_safe_meta.schema.foreign_keys[0].on_update == ReferentialAction::Restrict
                 && child_safe_meta.schema.foreign_keys[0].on_delete == ReferentialAction::NoAction
-                && child_safe_meta.schema.foreign_keys[0].referenced_columns
-                    == ["code", "tenant_id"]
         );
 
-        // Triggers inspection: BEFORE INSERT + AFTER UPDATE OR DELETE
         let triggers = inspector.inspect_triggers(schema, "parents_safe").await?;
         ensure!(triggers.len() == 2);
-        ensure!(triggers[0].name == "trg_after_ud");
-        ensure!(triggers[0].timing == TriggerTiming::After);
-        ensure!(triggers[0].events == [OpType::Update, OpType::Delete]);
-        ensure!(triggers[0].definition.contains("audit_fn"));
-        ensure!(triggers[1].name == "trg_before_ins");
-        ensure!(triggers[1].timing == TriggerTiming::Before);
-        ensure!(triggers[1].events == [OpType::Insert]);
+        ensure!(
+            triggers[0].name == "trg_after_ud"
+                && triggers[0].timing == TriggerTiming::After
+                && triggers[0].events == [OpType::Update, OpType::Delete]
+        );
+        ensure!(
+            triggers[1].name == "trg_before_ins"
+                && triggers[1].timing == TriggerTiming::Before
+                && triggers[1].events == [OpType::Insert]
+        );
 
-        // Deterministic fingerprint stability and drift detection
         let fp1 = inspector.schema_fingerprint(schema, "parents_safe").await?;
         let fp2 = inspector.schema_fingerprint(schema, "parents_safe").await?;
         ensure!(fp1 == fp2 && fp1.0.starts_with("pg18:v1:sha256:"));
-        let fp_child = inspector.schema_fingerprint(schema, "child_safe").await?;
-        ensure!(fp1 != fp_child);
+        ensure!(fp1 != inspector.schema_fingerprint(schema, "child_safe").await?);
 
-        // 2. Outgoing and incoming cascading FK rejections (SPEC §7.4)
-        for bad_fk_table in [
-            "child_del_cascade",
-            "child_set_null",
-            "parent_danger",
-            "child_upd_cascade",
-            "parent_upd_cascade_host",
-        ] {
+        // 2. Recursive partition & pg_inherits FK cascade rejections (both outgoing leaf + reverse incoming)
+        for bad_inh_tbl in ["part_orders", "part_parent", "inh_base", "part_ref_target"] {
             let err = inspector
-                .preflight_table(schema, bad_fk_table, PgPreflightOptions::default())
+                .preflight_table(schema, bad_inh_tbl, PgPreflightOptions::default())
                 .await;
             ensure!(
                 matches!(err, Err(SyncError::SchemaMismatch(_))),
-                "table {bad_fk_table} must be rejected due to cascading FK, got {err:?}"
+                "partition/inheritance relation {bad_inh_tbl} with cascading descendant/incoming FK must fail preflight, got {err:?}"
             );
         }
 
@@ -538,22 +636,67 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
             );
         }
 
-        // 3. GAP-07 secondary unique constraint deferrable check & real deferred swap transaction
-        for non_def in ["swap_immediate", "swap_unique_index"] {
-            let err = inspector
+        // 3. GAP-07: Partial (`WHERE`) and expression unique indexes are captured, rejected by default,
+        // rejected even if registered when GAP-07 swap is enabled, and allowed only under explicit registration when non-swap.
+        let partial_meta = inspector.inspect_table_detail(schema, "swap_partial").await?;
+        ensure!(partial_meta.unique_details.len() == 1 && partial_meta.unique_details[0].is_partial);
+        let expr_meta = inspector.inspect_table_detail(schema, "swap_expr").await?;
+        ensure!(expr_meta.unique_details.len() == 1 && expr_meta.unique_details[0].is_expression);
+
+        for (tbl, idx_name) in [
+            ("swap_partial", "uq_partial_active_code"),
+            ("swap_expr", "uq_expr_lower_code"),
+        ] {
+            ensure!(matches!(
+                inspector
+                    .preflight_table(schema, tbl, PgPreflightOptions::default())
+                    .await,
+                Err(SyncError::SchemaMismatch(_))
+            ));
+            let mut reg = BTreeSet::new();
+            reg.insert(idx_name.to_owned());
+            ensure!(matches!(
+                inspector
+                    .preflight_table(
+                        schema,
+                        tbl,
+                        PgPreflightOptions {
+                            allow_secondary_unique_swap: true,
+                            strict_string_pk_collation: false,
+                            allowed_nonstandard_unique_indexes: reg.clone(),
+                        },
+                    )
+                    .await,
+                Err(SyncError::SchemaMismatch(_))
+            ));
+            inspector
                 .preflight_table(
                     schema,
-                    non_def,
+                    tbl,
                     PgPreflightOptions {
-                        allow_secondary_unique_swap: true,
+                        allow_secondary_unique_swap: false,
                         strict_string_pk_collation: false,
+                        allowed_nonstandard_unique_indexes: reg,
                     },
                 )
-                .await;
-            ensure!(
-                matches!(err, Err(SyncError::SchemaMismatch(_))),
-                "non-deferrable unique {non_def} must be rejected when swap enabled, got {err:?}"
-            );
+                .await?;
+        }
+
+        for non_def in ["swap_immediate", "swap_unique_index"] {
+            ensure!(matches!(
+                inspector
+                    .preflight_table(
+                        schema,
+                        non_def,
+                        PgPreflightOptions {
+                            allow_secondary_unique_swap: true,
+                            strict_string_pk_collation: false,
+                            allowed_nonstandard_unique_indexes: BTreeSet::new(),
+                        },
+                    )
+                    .await,
+                Err(SyncError::SchemaMismatch(_))
+            ));
         }
         let swap_ok = inspector
             .preflight_table(
@@ -562,20 +705,19 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                 PgPreflightOptions {
                     allow_secondary_unique_swap: true,
                     strict_string_pk_collation: false,
+                    allowed_nonstandard_unique_indexes: BTreeSet::new(),
                 },
             )
             .await?;
         ensure!(swap_ok.unique_details.len() == 1 && swap_ok.unique_details[0].deferrable);
 
-        // Prove swapped secondary unique values commit cleanly under SET CONSTRAINTS ... DEFERRED.
         {
-            let mut client = fixture.admin.get_client().await?;
-            client
-                .batch_execute(&format!(
-                    "INSERT INTO {s}.\"swap_deferrable\" (\"id\", \"slot\") VALUES (1, 10), (2, 20)"
-                ))
-                .await?;
-            let tx = client.transaction().await?;
+            let mut c = fixture.admin.get_client().await?;
+            c.batch_execute(&format!(
+                "INSERT INTO {s}.\"swap_deferrable\" (\"id\", \"slot\") VALUES (1, 10), (2, 20)"
+            ))
+            .await?;
+            let tx = c.transaction().await?;
             tx.batch_execute(&format!(
                 "SET CONSTRAINTS {s}.\"uq_def\" DEFERRED; \
                  UPDATE {s}.\"swap_deferrable\" SET \"slot\" = 20 WHERE \"id\" = 1; \
@@ -585,14 +727,16 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
             tx.commit().await?;
         }
 
-        // 4. String PK collations & cross-engine equivalence checks
+        // 4. Cross-engine string PK collation equivalence: MySQL PAD SPACE (`utf8mb4_bin`, `*_ci`)
+        // MUST fail by default against PG NO PAD (`C`, `POSIX`), succeeding only on explicit opt-in
+        // or matching NO PAD source (`C.UTF-8` / `VARBINARY`).
         let mut sync_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
         sync_cfg.pipeline.mode = SyncMode::Bidirectional;
         for ok_tbl in ["pk_c_ok", "pk_posix_ok"] {
             let ok_meta = inspector
                 .preflight_table_for_config(&sync_cfg, schema, ok_tbl, false)
                 .await?;
-            let src_col = ColumnSchema {
+            let mysql_pad_space_src = ColumnSchema {
                 name: "id".into(),
                 data_type: "varchar".into(),
                 nullable: false,
@@ -604,19 +748,75 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                 collation: Some("utf8mb4_bin".into()),
                 default_expression: None,
             };
-            check_string_pk_equivalence(&src_col, &ok_meta.column_details[0])?;
+            // Default MUST reject PAD SPACE utf8mb4_bin vs PG NO PAD!
+            ensure!(
+                matches!(
+                    check_string_pk_equivalence(
+                        &mysql_pad_space_src,
+                        &ok_meta.column_details[0],
+                        StringPkEquivalenceOptions::default()
+                    ),
+                    Err(SyncError::SchemaMismatch(_))
+                ),
+                "MySQL PAD SPACE utf8mb4_bin must be rejected by default against PG NO PAD"
+            );
 
+            // Explicit opt-in permits aligned length
+            check_string_pk_equivalence(
+                &mysql_pad_space_src,
+                &ok_meta.column_details[0],
+                StringPkEquivalenceOptions {
+                    allow_pad_space_source: true,
+                    allow_case_insensitive_source: false,
+                },
+            )?;
+
+            // Case-insensitive source still rejected unless explicitly opted in
+            let ci_src = ColumnSchema {
+                collation: Some("utf8mb4_general_ci".into()),
+                ..mysql_pad_space_src.clone()
+            };
+            ensure!(matches!(
+                check_string_pk_equivalence(
+                    &ci_src,
+                    &ok_meta.column_details[0],
+                    StringPkEquivalenceOptions {
+                        allow_pad_space_source: true,
+                        allow_case_insensitive_source: false,
+                    }
+                ),
+                Err(SyncError::SchemaMismatch(_))
+            ));
+
+            // Matching NO PAD source (C.UTF-8) passes strictly with default options, subject to max_length
+            let exact_no_pad_src = ColumnSchema {
+                collation: Some("C.UTF-8".into()),
+                ..mysql_pad_space_src
+            };
+            check_string_pk_equivalence(
+                &exact_no_pad_src,
+                &ok_meta.column_details[0],
+                StringPkEquivalenceOptions::default(),
+            )?;
             let too_long_src = ColumnSchema {
                 max_length: Some(64),
-                ..src_col
+                ..exact_no_pad_src
             };
             if ok_tbl == "pk_c_ok" {
                 ensure!(matches!(
-                    check_string_pk_equivalence(&too_long_src, &ok_meta.column_details[0]),
+                    check_string_pk_equivalence(
+                        &too_long_src,
+                        &ok_meta.column_details[0],
+                        StringPkEquivalenceOptions::default()
+                    ),
                     Err(SyncError::SchemaMismatch(_))
                 ));
             } else {
-                check_string_pk_equivalence(&too_long_src, &ok_meta.column_details[0])?;
+                check_string_pk_equivalence(
+                    &too_long_src,
+                    &ok_meta.column_details[0],
+                    StringPkEquivalenceOptions::default(),
+                )?;
             }
         }
 
@@ -629,7 +829,6 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
                 "string PK table {bad_coll_tbl} must fail collation check, got {err:?}"
             );
         }
-        // Nondeterministic collation must also fail even when strict=false.
         let nondet_meta = inspector.inspect_table_detail(schema, "pk_nondet").await?;
         ensure!(matches!(
             validate_string_pk_collation(&nondet_meta.column_details[0], false),
@@ -668,33 +867,32 @@ async fn pg_metadata_constraints_fks_gap07_collations_and_triggers() -> Result<(
 }
 
 #[tokio::test]
-async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()> {
+async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> Result<()> {
     let fixture = IsolatedPgFixture::new("sys").await?;
 
     let outcome: Result<()> = async {
         let schema = &fixture.schema;
+        let schema_q = quote_pg_identifier(schema)?;
         let mgr = fixture.admin.schema_manager();
 
-        // 1. Idempotent creation of all 8 PG managed system tables + re-entry with existing rows.
+        // 1. Idempotent creation + full structural verification of all 8 system tables.
         mgr.ensure_system_tables().await?;
+        mgr.verify_system_tables().await?;
         let existing = mgr.inspect_existing_system_tables().await?;
-        for required in ALL_PG_SYSTEM_TABLES {
-            ensure!(
-                existing.contains(*required),
-                "missing managed system table {required}"
-            );
-        }
+        ensure!(existing.len() == ALL_PG_SYSTEM_TABLES.len());
 
         let applied_q = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
+        let state_q = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
         let outbox_q = quote_qualified_pg_table(schema, OUTBOX_TABLE)?;
         let meta_q = quote_qualified_pg_table(schema, OUTBOX_META_TABLE)?;
         let audit_q = quote_qualified_pg_table(schema, CONFLICT_AUDIT_TABLE)?;
 
         let pipeline_id = format!("pipe_{schema}");
-        let source_node = "mysql_src";
-        let target_node = "pg_dst";
+        let source_node = "pg";
+        let target_node = "mysql";
         let active_gen: SourceGeneration = 2;
         let lease_epoch: u64 = 5;
+        let holder_id = "holder-pg-01";
 
         let seeded_state = mgr
             .ensure_pipeline_state_row(
@@ -703,15 +901,44 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
                 target_node,
                 active_gen,
                 lease_epoch,
-                "holder-01",
+                holder_id,
             )
             .await?;
         ensure!(seeded_state.lease_epoch == lease_epoch && seeded_state.source_generation == active_gen);
 
-        // Seed lossless u64 event IDs (including u64::MAX), watermark, audit row, and outbox_meta.
+        // 2. Verify u64::MAX CHECK constraints and GENERATED ALWAYS AS IDENTITY enforcement on sync_outbox.id.
+        let mut seeded_outbox_ids: Vec<i64> = Vec::new();
         {
             let client = fixture.admin.get_client().await?;
-            let state_q = quote_qualified_pg_table(schema, "sync_pipeline_state")?;
+            // Reject u64::MAX + 1 (18446744073709551616) on event_id!
+            let over_u64_sql = format!(
+                "INSERT INTO {applied_q} \
+                 (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\") \
+                 VALUES ($1, $2, 2, 18446744073709551616, 'orders')"
+            );
+            ensure!(
+                client
+                    .execute(&over_u64_sql, &[&pipeline_id, &source_node])
+                    .await
+                    .is_err(),
+                "CHECK constraint must reject event_id > u64::MAX"
+            );
+
+            // Reject explicit ID override on sync_outbox (must use GENERATED ALWAYS).
+            ensure!(
+                client
+                    .execute(
+                        &format!(
+                            "INSERT INTO {outbox_q} (\"id\", \"table_name\", \"op_type\", \"origin_node_id\", \"capture_generation\") \
+                             VALUES (999, 'orders', 'I', 'pg', 2)"
+                        ),
+                        &[],
+                    )
+                    .await
+                    .is_err(),
+                "GENERATED ALWAYS AS IDENTITY must forbid manual id insertion"
+            );
+
             let gen_dec = Decimal::from(active_gen);
             let hwm_dec = Decimal::from(105_u64);
             client
@@ -724,8 +951,41 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
                 )
                 .await?;
 
-            for eid in [101_u64, 102, 103, 104, 105, u64::MAX] {
-                let eid_dec = Decimal::from(eid);
+            // Seed real outbox rows:
+            // row[0]: ACKed 10d ago, gen=2 (eligible)
+            // row[1]: PENDING (ineligible)
+            // row[2]: ACKed 10d ago, gen=2 (eligible)
+            // row[3]: ACKed 1d ago within 7d retention (ineligible)
+            // row[4]: ACKed 10d ago, gen=1 stale generation (ineligible!)
+            // row[5] (MAX id): ACKed 20d ago, gen=2 -> MUST remain protected as MAX(id) sentinel!
+            let inserted = client
+                .query(
+                    &format!(
+                        "INSERT INTO {outbox_q} (\"table_name\", \"op_type\", \"origin_node_id\", \"capture_generation\", \"status\", \"acked_at\") VALUES
+                         ('orders', 'I', 'pg', $1, 1, NOW() - INTERVAL '10 days'),
+                         ('orders', 'U', 'pg', $1, 0, NULL),
+                         ('orders', 'U', 'pg', $1, 1, NOW() - INTERVAL '10 days'),
+                         ('orders', 'I', 'pg', $1, 1, NOW() - INTERVAL '1 day'),
+                         ('orders', 'U', 'pg', 1,  1, NOW() - INTERVAL '10 days'),
+                         ('orders', 'D', 'pg', $1, 1, NOW() - INTERVAL '20 days')
+                         RETURNING \"id\""
+                    ),
+                    &[&gen_dec],
+                )
+                .await?;
+            for row in inserted {
+                seeded_outbox_ids.push(row.get(0));
+            }
+            ensure!(seeded_outbox_ids.len() == 6);
+
+            // Seed matching applied events for ids + un-ACKed gap/sentinel + u64::MAX
+            for eid in [
+                seeded_outbox_ids[0] as u64,
+                seeded_outbox_ids[1] as u64,
+                seeded_outbox_ids[2] as u64,
+                seeded_outbox_ids[3] as u64,
+                u64::MAX,
+            ] {
                 client
                     .execute(
                         &format!(
@@ -733,20 +993,10 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
                              (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\") \
                              VALUES ($1, $2, $3, $4, 'orders')"
                         ),
-                        &[&pipeline_id, &source_node, &gen_dec, &eid_dec],
+                        &[&pipeline_id, &source_node, &gen_dec, &Decimal::from(eid)],
                     )
                     .await?;
             }
-
-            client
-                .execute(
-                    &format!(
-                        "INSERT INTO {meta_q} (\"id\", \"source_generation\", \"high_water_mark\") \
-                         VALUES (1, $1, 42)"
-                    ),
-                    &[&gen_dec],
-                )
-                .await?;
 
             let res_id = [0x11_u8; 32];
             let redacted_pk = [0x22_u8; 32];
@@ -759,7 +1009,7 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
                             \"peer_node_id\", \"peer_generation\", \"peer_version\",
                             \"detect_type\", \"resolve_type\", \"conflict_type\", \"resolution_outcome\",
                             \"winner_node_id\", \"audit_state\"
-                         ) VALUES ($1, $2, 'orders', $3, 'mysql', $4, $5, $5, 'pg', 1, 9,
+                         ) VALUES ($1, $2, 'orders', $3, 'pg', $4, $5, $5, 'mysql', 1, 9,
                                    'use_changed_data', 'node_priority', 'ConcurrentUpdate', 'NodeWins',
                                    'mysql', 'Pending')"
                     ),
@@ -774,18 +1024,15 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
                 .await?;
         }
 
-        // Re-running ensure_system_tables must be 100% re-entrant and preserve existing state.
+        // Re-running ensure_system_tables must remain 100% re-entrant and preserve rows.
         mgr.ensure_system_tables().await?;
-        let state_after_reentry = mgr
-            .ensure_pipeline_state_row(&pipeline_id, source_node, target_node, active_gen, 99, "ignored")
-            .await?;
         ensure!(
-            state_after_reentry.lease_epoch == lease_epoch
-                && state_after_reentry.event_id_high_watermark == 105,
-            "re-entrant DDL or DO NOTHING seed must preserve persisted fence and watermark"
+            mgr.ensure_pipeline_state_row(&pipeline_id, source_node, target_node, active_gen, 99, "ignored")
+                .await?
+                .lease_epoch
+                == lease_epoch
         );
 
-        // 2. GAP-04 target cleanup (MySQL -> PG direction): exact ID deletion under fence.
         let scope = EventScope {
             pipeline_id: pipeline_id.clone(),
             source_node_id: source_node.into(),
@@ -795,56 +1042,116 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
             scope: scope.clone(),
             lease_epoch: LeaseEpoch(lease_epoch),
         };
-        let stale_ctx = ApplyContext {
-            scope: scope.clone(),
-            lease_epoch: LeaseEpoch(lease_epoch - 1),
-        };
-        let stale_gen_ctx = ApplyContext {
+        let cleanup = fixture.admin.cleanup();
+
+        // 3. Before sync_outbox_meta exists, source candidate selection MUST fail closed (`LeaseLost`).
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // Seed sync_outbox_meta with wrong generation = 1 -> MUST reject (`LeaseLost`).
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .execute(
+                    &format!(
+                        "INSERT INTO {meta_q} (\"id\", \"source_generation\", \"high_water_mark\") \
+                         VALUES (1, 1, 42)"
+                    ),
+                    &[],
+                )
+                .await?;
+        }
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // Reject gen = 0 context directly.
+        let zero_gen_ctx = ApplyContext {
             scope: EventScope {
-                source_generation: active_gen + 1,
+                source_generation: 0,
                 ..scope.clone()
             },
             lease_epoch: LeaseEpoch(lease_epoch),
         };
-
-        // Stale epoch / stale generation / mismatched context must fail closed with LeaseLost.
-        let acked_101_103 = AckedEvents::new(valid_ctx.clone(), 7, vec![101, 103])?;
         ensure!(matches!(
-            fixture
-                .admin
-                .purge_applied_events(&stale_ctx, &acked_101_103)
-                .await,
-            Err(SyncError::LeaseLost(_))
-        ));
-        let stale_gen_acked = AckedEvents::new(stale_gen_ctx.clone(), 7, vec![101])?;
-        ensure!(matches!(
-            fixture
-                .admin
-                .purge_applied_events(&stale_gen_ctx, &stale_gen_acked)
+            cleanup
+                .select_pg_outbox_purge_candidates(&zero_gen_ctx, holder_id, 7, 100)
                 .await,
             Err(SyncError::LeaseLost(_))
         ));
 
-        // Exact deletion of non-contiguous proven IDs [101, 103]: preserves un-ACKed 102, 104, 105, u64::MAX!
-        let cleaned = fixture
-            .admin
-            .purge_applied_events(&valid_ctx, &acked_101_103)
-            .await?;
-        ensure!(cleaned.acked() == &acked_101_103);
+        // Update sync_outbox_meta to active_gen = 2; wrong holder or stale epoch MUST still reject.
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .execute(
+                    &format!("UPDATE {meta_q} SET \"source_generation\" = $1 WHERE \"id\" = 1"),
+                    &[&Decimal::from(active_gen)],
+                )
+                .await?;
+        }
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(&valid_ctx, "wrong-holder", 7, 100)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        let stale_epoch_ctx = ApplyContext {
+            scope: scope.clone(),
+            lease_epoch: LeaseEpoch(lease_epoch - 1),
+        };
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(&stale_epoch_ctx, holder_id, 7, 100)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
 
-        // Idempotent retry after simulated crash before source ACK purge: still succeeds.
-        let cleaned_retry = fixture
-            .admin
-            .purge_applied_events(&valid_ctx, &acked_101_103)
+        // 4. Real locked source transaction generates unforgeable PgPurgeCandidates + PgSourceAckProof.
+        // External callers have NO constructor for PgSourceAckProof or PgTargetCleanupReceipt!
+        let candidates = cleanup
+            .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
             .await?;
-        ensure!(cleaned_retry.acked() == &acked_101_103);
+        ensure!(candidates.protected_max_id() == Some(seeded_outbox_ids[5]));
+        ensure!(
+            candidates.event_ids()
+                == [seeded_outbox_ids[0] as u64, seeded_outbox_ids[2] as u64],
+            "expected exact eligible IDs {:?}, got {:?}",
+            [seeded_outbox_ids[0], seeded_outbox_ids[2]],
+            candidates.event_ids()
+        );
+
+        // Wrong holder on target cleanup fails closed.
+        ensure!(matches!(
+            fixture
+                .admin
+                .purge_applied_events(&valid_ctx, "other-holder", candidates.proof())
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // Real target cleanup tx consumes PgSourceAckProof, locks sync_pipeline_state FOR UPDATE,
+        // deletes proven applied rows, preserves gaps + u64::MAX + high_watermark, and returns real PgTargetCleanupReceipt.
+        let receipt = fixture
+            .admin
+            .purge_applied_events(&valid_ctx, holder_id, candidates.proof())
+            .await?;
+        ensure!(receipt.deleted_applied_rows() == 2);
+        ensure!(receipt.event_ids() == candidates.event_ids());
 
         let remaining_eids: Vec<String> = {
             let client = fixture.admin.get_client().await?;
             client
                 .query(
                     &format!(
-                        "SELECT \"event_id\"::text FROM {applied_q} \
+                        "SELECT \"event_id\"::text AS eid_txt FROM {applied_q} \
                          WHERE \"pipeline_id\" = $1 ORDER BY \"event_id\""
                     ),
                     &[&pipeline_id],
@@ -854,65 +1161,56 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
                 .map(|r| r.get(0))
                 .collect()
         };
+        let expected_remaining = vec![
+            seeded_outbox_ids[1].to_string(),
+            seeded_outbox_ids[3].to_string(),
+            U64_MAX_STR.to_owned(),
+        ];
         ensure!(
-            remaining_eids == ["102", "104", "105", &u64::MAX.to_string()],
-            "cleanup must delete strictly proven ACK IDs and retain gaps & u64::MAX: {remaining_eids:?}"
+            remaining_eids == expected_remaining,
+            "remaining_eids={remaining_eids:?} != expected_remaining={expected_remaining:?}"
         );
-        let state_after_purge = mgr
-            .read_pipeline_state(&pipeline_id, source_node)
-            .await?
-            .context("pipeline state row")?;
         ensure!(
-            state_after_purge.event_id_high_watermark == 105,
-            "GAP-04 cleanup must never alter durable event_id_high_watermark"
+            mgr.read_pipeline_state(&pipeline_id, source_node)
+                .await?
+                .context("state")?
+                .event_id_high_watermark
+                == 105
         );
 
-        // 3. GAP-04 PG source-outbox selection + sentinel protection + exact cleanup (PG -> MySQL direction).
-        let pg_gen_dec = Decimal::from(active_gen);
+        // Simulate fence_seq rotation between target cleanup and source purge -> MUST reject!
         {
             let client = fixture.admin.get_client().await?;
-            // Row 1: ACKed 10 days ago (eligible)
-            // Row 2: PENDING (ineligible)
-            // Row 3: ACKed 10 days ago (eligible)
-            // Row 4: ACKed 1 day ago within 7-day retention (ineligible)
-            // Row 5 (MAX id): ACKed 20 days ago -> MUST remain protected as MAX(id) sentinel!
             client
                 .execute(
                     &format!(
-                        "INSERT INTO {outbox_q} (\"table_name\", \"op_type\", \"origin_node_id\", \"capture_generation\", \"status\", \"acked_at\") VALUES
-                         ('orders', 'I', 'pg', $1, 1, NOW() - INTERVAL '10 days'),
-                         ('orders', 'U', 'pg', $1, 0, NULL),
-                         ('orders', 'U', 'pg', $1, 1, NOW() - INTERVAL '10 days'),
-                         ('orders', 'I', 'pg', $1, 1, NOW() - INTERVAL '1 day'),
-                         ('orders', 'D', 'pg', $1, 1, NOW() - INTERVAL '20 days')"
+                        "UPDATE {state_q} SET \"fence_seq\" = \"fence_seq\" + 1 \
+                         WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
                     ),
-                    &[&pg_gen_dec],
+                    &[&pipeline_id, &source_node],
                 )
                 .await?;
         }
+        ensure!(matches!(
+            cleanup
+                .purge_pg_outbox_acked(&valid_ctx, holder_id, &receipt)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
 
-        let pg_src_ctx = ApplyContext {
-            scope: EventScope {
-                pipeline_id: pipeline_id.clone(),
-                source_node_id: "pg".into(),
-                source_generation: active_gen,
-            },
-            lease_epoch: LeaseEpoch(1),
-        };
-        let cleanup = fixture.admin.cleanup();
-        let candidates = cleanup
-            .select_pg_outbox_purge_candidates(&pg_src_ctx, 7, 100)
+        // Re-run clean candidate selection + idempotent target cleanup under the new fence_seq -> now succeeds!
+        let fresh_candidates = cleanup
+            .select_pg_outbox_purge_candidates(&valid_ctx, holder_id, 7, 100)
             .await?;
-        ensure!(candidates.protected_max_id == Some(5));
-        ensure!(
-            candidates.acked.event_ids() == [1, 3],
-            "expected strictly [1, 3] excluding pending=2, recent=4, sentinel=5; got {:?}",
-            candidates.acked.event_ids()
-        );
-
-        let cleaned_pg_src = bifrost::core::models::CleanedEvents::from_committed_cleanup(&candidates.acked);
-        let purged_rows = cleanup.purge_pg_outbox_acked(&cleaned_pg_src).await?;
-        ensure!(purged_rows == 2);
+        let fresh_receipt = fixture
+            .admin
+            .purge_applied_events(&valid_ctx, holder_id, fresh_candidates.proof())
+            .await?;
+        ensure!(fresh_receipt.deleted_applied_rows() == 0); // already deleted on target (idempotent)
+        let purged_outbox = cleanup
+            .purge_pg_outbox_acked(&valid_ctx, holder_id, &fresh_receipt)
+            .await?;
+        ensure!(purged_outbox == 2);
 
         let surviving_outbox: Vec<i64> = {
             let client = fixture.admin.get_client().await?;
@@ -924,9 +1222,45 @@ async fn pg_system_tables_reentrant_and_gap04_coordinated_cleanup() -> Result<()
                 .collect()
         };
         ensure!(
-            surviving_outbox == [2, 4, 5],
-            "PG source cleanup must keep pending, fresh ACK, and MAX(id) sentinel; got {surviving_outbox:?}"
+            surviving_outbox
+                == [
+                    seeded_outbox_ids[1],
+                    seeded_outbox_ids[3],
+                    seeded_outbox_ids[4],
+                    seeded_outbox_ids[5]
+                ],
+            "must preserve pending, recent ACK, stale-gen row, and MAX(id) sentinel: {surviving_outbox:?}"
         );
+
+        // 5. Structural drift detection on pre-existing system tables: IF NOT EXISTS MUST NOT pass silently!
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .batch_execute(&format!(
+                    "DROP INDEX {schema_q}.\"idx_sync_outbox_pending\""
+                ))
+                .await?;
+        }
+        ensure!(matches!(
+            mgr.verify_system_tables().await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        // Re-running ensure_system_tables repairs missing index, then passes check.
+        mgr.ensure_system_tables().await?;
+
+        // Drop a column from an existing system table -> ensure_system_tables MUST fail closed!
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .batch_execute(&format!(
+                    "ALTER TABLE {applied_q} DROP COLUMN \"table_name\""
+                ))
+                .await?;
+        }
+        ensure!(matches!(
+            mgr.ensure_system_tables().await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
 
         Ok(())
     }

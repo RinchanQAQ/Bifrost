@@ -1,7 +1,11 @@
-//! PostgreSQL 18.7 managed system-table DDL and idempotent initialization
+//! PostgreSQL 18.7 managed system-table DDL, idempotent initialization,
+//! and strict structural verification on existing tables
 //! (`SPEC.md` Sections 3.8.3, 8.1, 8.4, `PLAN.md` Milestone 3.2).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use tokio_postgres::Client;
 
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::traits::DdlDialect;
@@ -9,6 +13,7 @@ use crate::core::traits::DdlDialect;
 use super::pool::{PgPoolManager, run_pg};
 
 pub const MAX_PG_IDENTIFIER_BYTES: usize = 63;
+pub const U64_MAX_STR: &str = "18446744073709551615";
 
 pub const APPLIED_EVENTS_TABLE: &str = "sync_applied_events";
 pub const PIPELINE_STATE_TABLE: &str = "sync_pipeline_state";
@@ -78,13 +83,13 @@ impl PostgresSystemSchema {
 
         Ok(vec![
             format!("CREATE SCHEMA IF NOT EXISTS {schema_q}"),
-            // 1. Target exact event deduplication (lossless u64 via NUMERIC(20,0)).
+            // 1. Target exact event deduplication (lossless bounded u64 via NUMERIC(20,0)).
             format!(
                 "CREATE TABLE IF NOT EXISTS {applied} (
                     \"pipeline_id\" TEXT NOT NULL,
                     \"source_node_id\" TEXT NOT NULL,
-                    \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0),
-                    \"event_id\" NUMERIC(20, 0) NOT NULL CHECK (\"event_id\" > 0),
+                    \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0 AND \"source_generation\" <= {U64_MAX_STR}),
+                    \"event_id\" NUMERIC(20, 0) NOT NULL CHECK (\"event_id\" > 0 AND \"event_id\" <= {U64_MAX_STR}),
                     \"table_name\" TEXT NOT NULL,
                     \"applied_at\" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\")
@@ -96,8 +101,8 @@ impl PostgresSystemSchema {
                     \"pipeline_id\" TEXT NOT NULL,
                     \"source_node_id\" TEXT NOT NULL,
                     \"target_node_id\" TEXT NOT NULL DEFAULT '',
-                    \"source_generation\" NUMERIC(20, 0) NOT NULL DEFAULT 0,
-                    \"event_id_high_watermark\" NUMERIC(20, 0) NOT NULL DEFAULT 0,
+                    \"source_generation\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"source_generation\" >= 0 AND \"source_generation\" <= {U64_MAX_STR}),
+                    \"event_id_high_watermark\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"event_id_high_watermark\" >= 0 AND \"event_id_high_watermark\" <= {U64_MAX_STR}),
                     \"lease_epoch\" BIGINT NOT NULL DEFAULT 0 CHECK (\"lease_epoch\" >= 0),
                     \"holder_id\" TEXT NOT NULL DEFAULT '',
                     \"fence_seq\" BIGINT NOT NULL DEFAULT 1 CHECK (\"fence_seq\" > 0),
@@ -110,8 +115,8 @@ impl PostgresSystemSchema {
                 "CREATE TABLE IF NOT EXISTS {dead_letter} (
                     \"pipeline_id\" TEXT NOT NULL,
                     \"source_node_id\" TEXT NOT NULL,
-                    \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0),
-                    \"event_id\" NUMERIC(20, 0) NOT NULL CHECK (\"event_id\" > 0),
+                    \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0 AND \"source_generation\" <= {U64_MAX_STR}),
+                    \"event_id\" NUMERIC(20, 0) NOT NULL CHECK (\"event_id\" > 0 AND \"event_id\" <= {U64_MAX_STR}),
                     \"origin_node_id\" TEXT NULL,
                     \"table_name\" TEXT NOT NULL,
                     \"op_type\" CHAR(1) NOT NULL CHECK (\"op_type\" IN ('I', 'U', 'D')),
@@ -132,33 +137,33 @@ impl PostgresSystemSchema {
                     \"pipeline_id\" TEXT NOT NULL,
                     \"source_node_id\" TEXT NOT NULL,
                     \"target_node_id\" TEXT NOT NULL,
-                    \"source_generation\" NUMERIC(20, 0) NOT NULL DEFAULT 0,
+                    \"source_generation\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"source_generation\" >= 0 AND \"source_generation\" <= {U64_MAX_STR}),
                     \"table_name\" TEXT NOT NULL,
                     \"phase\" TEXT NOT NULL,
                     \"bootstrap_strategy\" TEXT NOT NULL,
                     \"reconcile_policy\" TEXT NULL,
                     \"snapshot_cursor\" BYTEA NULL,
-                    \"rows_copied\" NUMERIC(20, 0) NOT NULL DEFAULT 0,
+                    \"rows_copied\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"rows_copied\" >= 0 AND \"rows_copied\" <= {U64_MAX_STR}),
                     \"last_error\" TEXT NULL,
                     \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY (\"pipeline_id\", \"source_node_id\", \"target_node_id\", \"table_name\")
                 )"
             ),
-            // 5. PostgreSQL source capture outbox queue (bidirectional-ready).
+            // 5. PostgreSQL source capture outbox queue (GENERATED ALWAYS identity + bounded u64).
             format!(
                 "CREATE TABLE IF NOT EXISTS {outbox} (
-                    \"id\" BIGSERIAL PRIMARY KEY,
+                    \"id\" BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY CHECK (\"id\" > 0),
                     \"table_name\" TEXT NOT NULL,
                     \"op_type\" CHAR(1) NOT NULL CHECK (\"op_type\" IN ('I', 'U', 'D')),
                     \"old_pk_payload\" BYTEA NULL,
                     \"new_pk_payload\" BYTEA NULL,
                     \"origin_node_id\" TEXT NOT NULL DEFAULT '',
                     \"peer_node_id\" TEXT NOT NULL DEFAULT '',
-                    \"capture_generation\" NUMERIC(20, 0) NOT NULL DEFAULT 0,
+                    \"capture_generation\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"capture_generation\" >= 0 AND \"capture_generation\" <= {U64_MAX_STR}),
                     \"old_row_payload\" BYTEA NULL,
                     \"new_row_payload\" BYTEA NULL,
-                    \"old_base_version\" NUMERIC(20, 0) NULL,
-                    \"new_base_version\" NUMERIC(20, 0) NULL,
+                    \"old_base_version\" NUMERIC(20, 0) NULL CHECK (\"old_base_version\" IS NULL OR (\"old_base_version\" > 0 AND \"old_base_version\" <= {U64_MAX_STR})),
+                    \"new_base_version\" NUMERIC(20, 0) NULL CHECK (\"new_base_version\" IS NULL OR (\"new_base_version\" > 0 AND \"new_base_version\" <= {U64_MAX_STR})),
                     \"old_peer_baseline\" BYTEA NULL,
                     \"new_peer_baseline\" BYTEA NULL,
                     \"old_peer_row_payload\" BYTEA NULL,
@@ -183,8 +188,8 @@ impl PostgresSystemSchema {
             format!(
                 "CREATE TABLE IF NOT EXISTS {outbox_meta} (
                     \"id\" SMALLINT PRIMARY KEY CHECK (\"id\" = 1),
-                    \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0),
-                    \"high_water_mark\" NUMERIC(20, 0) NOT NULL DEFAULT 0
+                    \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0 AND \"source_generation\" <= {U64_MAX_STR}),
+                    \"high_water_mark\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"high_water_mark\" >= 0 AND \"high_water_mark\" <= {U64_MAX_STR})
                 )"
             ),
             // 7. PostgreSQL trigger ownership fingerprint registry.
@@ -208,12 +213,12 @@ impl PostgresSystemSchema {
                     \"table_name\" TEXT NOT NULL,
                     \"redacted_pk_id\" BYTEA NOT NULL,
                     \"source_node_id\" TEXT NOT NULL,
-                    \"source_generation\" NUMERIC(20, 0) NOT NULL,
-                    \"source_event_id\" NUMERIC(20, 0) NOT NULL,
-                    \"source_version\" NUMERIC(20, 0) NOT NULL,
+                    \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0 AND \"source_generation\" <= {U64_MAX_STR}),
+                    \"source_event_id\" NUMERIC(20, 0) NOT NULL CHECK (\"source_event_id\" > 0 AND \"source_event_id\" <= {U64_MAX_STR}),
+                    \"source_version\" NUMERIC(20, 0) NOT NULL CHECK (\"source_version\" >= 0 AND \"source_version\" <= {U64_MAX_STR}),
                     \"peer_node_id\" TEXT NOT NULL,
-                    \"peer_generation\" NUMERIC(20, 0) NOT NULL,
-                    \"peer_version\" NUMERIC(20, 0) NOT NULL,
+                    \"peer_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"peer_generation\" >= 0 AND \"peer_generation\" <= {U64_MAX_STR}),
+                    \"peer_version\" NUMERIC(20, 0) NOT NULL CHECK (\"peer_version\" >= 0 AND \"peer_version\" <= {U64_MAX_STR}),
                     \"detect_type\" TEXT NOT NULL,
                     \"resolve_type\" TEXT NOT NULL,
                     \"conflict_type\" TEXT NOT NULL,
@@ -237,7 +242,6 @@ impl PostgresSystemSchema {
     /// Generates target-only base DDL statements (`sync_applied_events`, `sync_pipeline_state`,
     /// `sync_dead_letter`, `sync_bootstrap_state`) for `DdlDialect::create_system_tables_sql`.
     pub fn one_way_target_tables_sql(&self, schema_name: &str) -> SyncResult<Vec<String>> {
-        // First 5 statements: CREATE SCHEMA + applied + pipeline_state + dead_letter + bootstrap_state.
         let all = self.all_system_tables_sql(schema_name)?;
         Ok(all.into_iter().take(5).collect())
     }
@@ -257,6 +261,256 @@ impl DdlDialect for PostgresSystemSchema {
     }
 }
 
+struct ExpectedColumn {
+    name: &'static str,
+    pg_type: &'static str,
+    not_null: bool,
+    identity: Option<&'static str>,
+}
+
+struct ExpectedSystemTable {
+    name: &'static str,
+    columns: &'static [ExpectedColumn],
+    primary_key: &'static [&'static str],
+    required_checks: &'static [&'static [&'static str]],
+    required_indexes: &'static [&'static [&'static str]],
+}
+
+const fn col(name: &'static str, pg_type: &'static str, not_null: bool) -> ExpectedColumn {
+    ExpectedColumn {
+        name,
+        pg_type,
+        not_null,
+        identity: None,
+    }
+}
+
+const fn col_identity_always(name: &'static str, pg_type: &'static str) -> ExpectedColumn {
+    ExpectedColumn {
+        name,
+        pg_type,
+        not_null: true,
+        identity: Some("a"),
+    }
+}
+
+const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
+    ExpectedSystemTable {
+        name: APPLIED_EVENTS_TABLE,
+        columns: &[
+            col("pipeline_id", "text", true),
+            col("source_node_id", "text", true),
+            col("source_generation", "numeric(20,0)", true),
+            col("event_id", "numeric(20,0)", true),
+            col("table_name", "text", true),
+            col("applied_at", "timestamp with time zone", true),
+        ],
+        primary_key: &[
+            "pipeline_id",
+            "source_node_id",
+            "source_generation",
+            "event_id",
+        ],
+        required_checks: &[
+            &["source_generation", U64_MAX_STR],
+            &["event_id", U64_MAX_STR],
+        ],
+        required_indexes: &[],
+    },
+    ExpectedSystemTable {
+        name: PIPELINE_STATE_TABLE,
+        columns: &[
+            col("pipeline_id", "text", true),
+            col("source_node_id", "text", true),
+            col("target_node_id", "text", true),
+            col("source_generation", "numeric(20,0)", true),
+            col("event_id_high_watermark", "numeric(20,0)", true),
+            col("lease_epoch", "bigint", true),
+            col("holder_id", "text", true),
+            col("fence_seq", "bigint", true),
+            col("updated_at", "timestamp with time zone", true),
+        ],
+        primary_key: &["pipeline_id", "source_node_id"],
+        required_checks: &[
+            &["source_generation", U64_MAX_STR],
+            &["event_id_high_watermark", U64_MAX_STR],
+            &["lease_epoch >= 0"],
+            &["fence_seq > 0"],
+        ],
+        required_indexes: &[],
+    },
+    ExpectedSystemTable {
+        name: DEAD_LETTER_TABLE,
+        columns: &[
+            col("pipeline_id", "text", true),
+            col("source_node_id", "text", true),
+            col("source_generation", "numeric(20,0)", true),
+            col("event_id", "numeric(20,0)", true),
+            col("origin_node_id", "text", false),
+            col("table_name", "text", true),
+            col("op_type", "character(1)", true),
+            col("old_pk_payload", "bytea", false),
+            col("new_pk_payload", "bytea", false),
+            col("old_row_payload", "bytea", false),
+            col("new_row_payload", "bytea", false),
+            col("error_class", "text", true),
+            col("error_message", "text", true),
+            col("attempts", "integer", true),
+            col("failed_at", "timestamp with time zone", true),
+        ],
+        primary_key: &[
+            "pipeline_id",
+            "source_node_id",
+            "source_generation",
+            "event_id",
+        ],
+        required_checks: &[
+            &["source_generation", U64_MAX_STR],
+            &["event_id", U64_MAX_STR],
+            &["op_type"],
+            &["attempts > 0"],
+        ],
+        required_indexes: &[],
+    },
+    ExpectedSystemTable {
+        name: BOOTSTRAP_STATE_TABLE,
+        columns: &[
+            col("pipeline_id", "text", true),
+            col("source_node_id", "text", true),
+            col("target_node_id", "text", true),
+            col("source_generation", "numeric(20,0)", true),
+            col("table_name", "text", true),
+            col("phase", "text", true),
+            col("bootstrap_strategy", "text", true),
+            col("reconcile_policy", "text", false),
+            col("snapshot_cursor", "bytea", false),
+            col("rows_copied", "numeric(20,0)", true),
+            col("last_error", "text", false),
+            col("updated_at", "timestamp with time zone", true),
+        ],
+        primary_key: &[
+            "pipeline_id",
+            "source_node_id",
+            "target_node_id",
+            "table_name",
+        ],
+        required_checks: &[
+            &["source_generation", U64_MAX_STR],
+            &["rows_copied", U64_MAX_STR],
+        ],
+        required_indexes: &[],
+    },
+    ExpectedSystemTable {
+        name: OUTBOX_TABLE,
+        columns: &[
+            col_identity_always("id", "bigint"),
+            col("table_name", "text", true),
+            col("op_type", "character(1)", true),
+            col("old_pk_payload", "bytea", false),
+            col("new_pk_payload", "bytea", false),
+            col("origin_node_id", "text", true),
+            col("peer_node_id", "text", true),
+            col("capture_generation", "numeric(20,0)", true),
+            col("old_row_payload", "bytea", false),
+            col("new_row_payload", "bytea", false),
+            col("old_base_version", "numeric(20,0)", false),
+            col("new_base_version", "numeric(20,0)", false),
+            col("old_peer_baseline", "bytea", false),
+            col("new_peer_baseline", "bytea", false),
+            col("old_peer_row_payload", "bytea", false),
+            col("new_peer_row_payload", "bytea", false),
+            col("status", "smallint", true),
+            col("attempts", "integer", true),
+            col("created_at", "timestamp with time zone", true),
+            col("next_attempt_at", "timestamp with time zone", true),
+            col("acked_at", "timestamp with time zone", false),
+            col("last_error", "text", false),
+        ],
+        primary_key: &["id"],
+        required_checks: &[
+            &["id > 0"],
+            &["op_type"],
+            &["capture_generation", U64_MAX_STR],
+            &["old_base_version", U64_MAX_STR],
+            &["new_base_version", U64_MAX_STR],
+        ],
+        required_indexes: &[
+            &["status", "next_attempt_at", "id"],
+            &["status", "acked_at"],
+        ],
+    },
+    ExpectedSystemTable {
+        name: OUTBOX_META_TABLE,
+        columns: &[
+            col("id", "smallint", true),
+            col("source_generation", "numeric(20,0)", true),
+            col("high_water_mark", "numeric(20,0)", true),
+        ],
+        primary_key: &["id"],
+        required_checks: &[
+            &["id = 1"],
+            &["source_generation", U64_MAX_STR],
+            &["high_water_mark", U64_MAX_STR],
+        ],
+        required_indexes: &[],
+    },
+    ExpectedSystemTable {
+        name: TRIGGER_REGISTRY_TABLE,
+        columns: &[
+            col("trigger_schema", "text", true),
+            col("table_schema", "text", true),
+            col("table_name", "text", true),
+            col("trigger_name", "text", true),
+            col("function_schema", "text", true),
+            col("function_name", "text", true),
+            col("fingerprint", "bytea", true),
+        ],
+        primary_key: &[
+            "trigger_schema",
+            "table_schema",
+            "table_name",
+            "trigger_name",
+        ],
+        required_checks: &[],
+        required_indexes: &[],
+    },
+    ExpectedSystemTable {
+        name: CONFLICT_AUDIT_TABLE,
+        columns: &[
+            col("pipeline_id", "text", true),
+            col("resolution_id", "bytea", true),
+            col("table_name", "text", true),
+            col("redacted_pk_id", "bytea", true),
+            col("source_node_id", "text", true),
+            col("source_generation", "numeric(20,0)", true),
+            col("source_event_id", "numeric(20,0)", true),
+            col("source_version", "numeric(20,0)", true),
+            col("peer_node_id", "text", true),
+            col("peer_generation", "numeric(20,0)", true),
+            col("peer_version", "numeric(20,0)", true),
+            col("detect_type", "text", true),
+            col("resolve_type", "text", true),
+            col("conflict_type", "text", true),
+            col("resolution_outcome", "text", true),
+            col("winner_node_id", "text", false),
+            col("audit_state", "text", true),
+            col("repaired_node", "text", false),
+            col("operator_id", "text", false),
+            col("created_at", "timestamp with time zone", true),
+            col("updated_at", "timestamp with time zone", true),
+        ],
+        primary_key: &["pipeline_id", "resolution_id"],
+        required_checks: &[
+            &["source_generation", U64_MAX_STR],
+            &["source_event_id", U64_MAX_STR],
+            &["source_version", U64_MAX_STR],
+            &["peer_generation", U64_MAX_STR],
+            &["peer_version", U64_MAX_STR],
+        ],
+        required_indexes: &[&["pipeline_id", "audit_state", "updated_at"]],
+    },
+];
+
 /// Persisted snapshot of one direction row in `sync_pipeline_state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgPipelineStateRow {
@@ -270,7 +524,7 @@ pub struct PgPipelineStateRow {
     pub fence_seq: i64,
 }
 
-/// Manages creation, verification, and pipeline state rows for the PG managed schema.
+/// Manages creation, structural verification, and pipeline state rows for the PG managed schema.
 #[derive(Clone)]
 pub struct PgSchemaManager {
     pool: PgPoolManager,
@@ -285,19 +539,28 @@ impl PgSchemaManager {
         self.pool.managed_schema()
     }
 
-    /// Idempotently creates the managed schema and all 8 Milestone 3.2 PostgreSQL system tables.
-    /// Safe to run repeatedly on existing schemas/tables (re-entrant).
+    /// Idempotently creates the managed schema and all 8 Milestone 3.2 PostgreSQL system tables,
+    /// then verifies existing columns, types, constraints, `GENERATED ALWAYS` identity, and
+    /// indexes match expectations on the same connection (fails closed on schema drift).
     pub async fn ensure_system_tables(&self) -> SyncResult<()> {
         let statements = PostgresSystemSchema.all_system_tables_sql(self.managed_schema())?;
         let conn = self.pool.connect_install().await?;
-        let timeout = conn.query_timeout();
+        let deadline = conn.query_timeout();
         run_pg(
-            timeout,
+            deadline,
             "create PostgreSQL managed system tables",
             conn.batch_execute(&statements.join(";\n")),
         )
         .await?;
-        Ok(())
+        verify_system_tables_on_client(&conn, deadline, self.managed_schema()).await
+    }
+
+    /// Verifies that all 8 managed system tables already match exact expected columns, types,
+    /// `u64::MAX` CHECK bounds, `GENERATED ALWAYS` identity, primary keys, and indexes.
+    pub async fn verify_system_tables(&self) -> SyncResult<()> {
+        let client = self.pool.get_client_with_reconnect().await?;
+        verify_system_tables_on_client(&client, self.pool.query_timeout(), self.managed_schema())
+            .await
     }
 
     /// Lists all existing system tables from `ALL_PG_SYSTEM_TABLES` in the managed schema.
@@ -325,7 +588,7 @@ impl PgSchemaManager {
     }
 
     /// Idempotently inserts the pipeline direction row into `sync_pipeline_state` if missing,
-    /// returning the current persisted state without lowering `lease_epoch` or `high_watermark`.
+    /// using a single pooled connection end-to-end (safe with `max_connections = 1`).
     pub async fn ensure_pipeline_state_row(
         &self,
         pipeline_id: &str,
@@ -344,8 +607,10 @@ impl PgSchemaManager {
                     .into(),
             ));
         }
-        let table = quote_qualified_pg_table(self.managed_schema(), PIPELINE_STATE_TABLE)?;
+        let schema = self.managed_schema();
+        let table = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
         let client = self.pool.get_client_with_reconnect().await?;
+        let deadline = self.pool.query_timeout();
         let gen_dec = rust_decimal::Decimal::from(source_generation);
         let epoch_i64 = i64::try_from(initial_lease_epoch).map_err(|_| {
             SyncError::DataConversionError("lease_epoch exceeds PostgreSQL BIGINT".into())
@@ -358,7 +623,7 @@ impl PgSchemaManager {
              ON CONFLICT (\"pipeline_id\", \"source_node_id\") DO NOTHING"
         );
         run_pg(
-            self.pool.query_timeout(),
+            deadline,
             "seed PostgreSQL sync_pipeline_state row",
             client.execute(
                 &sql,
@@ -373,7 +638,7 @@ impl PgSchemaManager {
             ),
         )
         .await?;
-        self.read_pipeline_state(pipeline_id, source_node_id)
+        read_pipeline_state_with_client(&client, deadline, schema, pipeline_id, source_node_id)
             .await?
             .ok_or_else(|| {
                 SyncError::SchemaMismatch(
@@ -388,40 +653,232 @@ impl PgSchemaManager {
         pipeline_id: &str,
         source_node_id: &str,
     ) -> SyncResult<Option<PgPipelineStateRow>> {
-        let table = quote_qualified_pg_table(self.managed_schema(), PIPELINE_STATE_TABLE)?;
         let client = self.pool.get_client_with_reconnect().await?;
-        let sql = format!(
-            "SELECT \"pipeline_id\", \"source_node_id\", \"target_node_id\",
-                    \"source_generation\"::text, \"event_id_high_watermark\"::text,
-                    \"lease_epoch\", \"holder_id\", \"fence_seq\"
-             FROM {table}
-             WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
-        );
-        let row = run_pg(
+        read_pipeline_state_with_client(
+            &client,
             self.pool.query_timeout(),
-            "read PostgreSQL sync_pipeline_state row",
-            client.query_opt(&sql, &[&pipeline_id, &source_node_id]),
+            self.managed_schema(),
+            pipeline_id,
+            source_node_id,
+        )
+        .await
+    }
+}
+
+async fn read_pipeline_state_with_client(
+    client: &Client,
+    deadline: Duration,
+    schema: &str,
+    pipeline_id: &str,
+    source_node_id: &str,
+) -> SyncResult<Option<PgPipelineStateRow>> {
+    let table = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
+    let sql = format!(
+        "SELECT \"pipeline_id\", \"source_node_id\", \"target_node_id\",
+                \"source_generation\"::text, \"event_id_high_watermark\"::text,
+                \"lease_epoch\", \"holder_id\", \"fence_seq\"
+         FROM {table}
+         WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
+    );
+    let row = run_pg(
+        deadline,
+        "read PostgreSQL sync_pipeline_state row",
+        client.query_opt(&sql, &[&pipeline_id, &source_node_id]),
+    )
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let gen_txt: String = row.get(3);
+    let hwm_txt: String = row.get(4);
+    let epoch_i64: i64 = row.get(5);
+    Ok(Some(PgPipelineStateRow {
+        pipeline_id: row.get(0),
+        source_node_id: row.get(1),
+        target_node_id: row.get(2),
+        source_generation: parse_u64_numeric(&gen_txt, "source_generation")?,
+        event_id_high_watermark: parse_u64_numeric(&hwm_txt, "event_id_high_watermark")?,
+        lease_epoch: u64::try_from(epoch_i64).map_err(|_| {
+            SyncError::DataConversionError("negative lease_epoch in sync_pipeline_state".into())
+        })?,
+        holder_id: row.get(6),
+        fence_seq: row.get(7),
+    }))
+}
+
+pub(crate) async fn verify_system_tables_on_client(
+    client: &Client,
+    deadline: Duration,
+    schema: &str,
+) -> SyncResult<()> {
+    let rel_rows = run_pg(
+        deadline,
+        "verify PostgreSQL system table relations",
+        client.query(
+            "SELECT c.relname, c.oid, c.relkind::text
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relname = ANY($2)",
+            &[&schema, &ALL_PG_SYSTEM_TABLES],
+        ),
+    )
+    .await?;
+
+    let mut table_oids: BTreeMap<String, u32> = BTreeMap::new();
+    for row in rel_rows {
+        let name: String = row.get(0);
+        let oid: u32 = row.get(1);
+        let relkind: String = row.get(2);
+        if relkind != "r" && relkind != "p" {
+            return Err(SyncError::SchemaMismatch(format!(
+                "system object {schema}.{name} has unsupported relkind {relkind:?}"
+            )));
+        }
+        table_oids.insert(name, oid);
+    }
+
+    for spec in EXPECTED_SYSTEM_TABLES {
+        let Some(&oid) = table_oids.get(spec.name) else {
+            return Err(SyncError::SchemaMismatch(format!(
+                "missing required PostgreSQL system table {schema}.{}",
+                spec.name
+            )));
+        };
+
+        // 1. Verify columns: type, NOT NULL, and GENERATED ALWAYS identity.
+        let col_rows = run_pg(
+            deadline,
+            "verify PostgreSQL system table columns",
+            client.query(
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity::text
+                 FROM pg_attribute a
+                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+                 ORDER BY a.attnum",
+                &[&oid],
+            ),
         )
         .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let gen_txt: String = row.get(3);
-        let hwm_txt: String = row.get(4);
-        let epoch_i64: i64 = row.get(5);
-        Ok(Some(PgPipelineStateRow {
-            pipeline_id: row.get(0),
-            source_node_id: row.get(1),
-            target_node_id: row.get(2),
-            source_generation: parse_u64_numeric(&gen_txt, "source_generation")?,
-            event_id_high_watermark: parse_u64_numeric(&hwm_txt, "event_id_high_watermark")?,
-            lease_epoch: u64::try_from(epoch_i64).map_err(|_| {
-                SyncError::DataConversionError("negative lease_epoch in sync_pipeline_state".into())
-            })?,
-            holder_id: row.get(6),
-            fence_seq: row.get(7),
-        }))
+        let mut actual_cols: BTreeMap<String, (String, bool, String)> = BTreeMap::new();
+        for row in col_rows {
+            actual_cols.insert(row.get(0), (row.get(1), row.get(2), row.get(3)));
+        }
+        for expected_col in spec.columns {
+            let Some((actual_ty, actual_not_null, actual_ident)) =
+                actual_cols.get(expected_col.name)
+            else {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "system table {schema}.{} is missing column {:?}",
+                    spec.name, expected_col.name
+                )));
+            };
+            if actual_ty != expected_col.pg_type || *actual_not_null != expected_col.not_null {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "system table {schema}.{} column {:?} has drifted shape (type={actual_ty}, not_null={actual_not_null}; expected type={}, not_null={})",
+                    spec.name, expected_col.name, expected_col.pg_type, expected_col.not_null
+                )));
+            }
+            if let Some(expected_ident) = expected_col.identity
+                && actual_ident != expected_ident
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "system table {schema}.{} column {:?} identity mode {actual_ident:?} does not match expected {expected_ident:?} (GENERATED ALWAYS)",
+                    spec.name, expected_col.name
+                )));
+            }
+        }
+
+        // 2. Verify primary key columns and exact order.
+        let pk_rows = run_pg(
+            deadline,
+            "verify PostgreSQL system table primary key",
+            client.query(
+                "SELECT a.attname
+                 FROM pg_constraint con
+                 CROSS JOIN LATERAL UNNEST(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                 WHERE con.conrelid = $1 AND con.contype = 'p'
+                 ORDER BY k.ord",
+                &[&oid],
+            ),
+        )
+        .await?;
+        let actual_pk: Vec<String> = pk_rows.into_iter().map(|r| r.get(0)).collect();
+        let expected_pk: Vec<&str> = spec.primary_key.to_vec();
+        if actual_pk.iter().map(String::as_str).collect::<Vec<_>>() != expected_pk {
+            return Err(SyncError::SchemaMismatch(format!(
+                "system table {schema}.{} primary key {actual_pk:?} does not match expected {expected_pk:?}",
+                spec.name
+            )));
+        }
+
+        // 3. Verify CHECK constraints (including u64::MAX bounds and singleton guards).
+        let check_rows = run_pg(
+            deadline,
+            "verify PostgreSQL system table CHECK constraints",
+            client.query(
+                "SELECT pg_get_constraintdef(con.oid, true)
+                 FROM pg_constraint con
+                 WHERE con.conrelid = $1 AND con.contype = 'c'",
+                &[&oid],
+            ),
+        )
+        .await?;
+        let check_defs: Vec<String> = check_rows.into_iter().map(|r| r.get(0)).collect();
+        for required_tokens in spec.required_checks {
+            let found = check_defs.iter().any(|def| {
+                let compact = def.replace(['"', ' '], "");
+                required_tokens
+                    .iter()
+                    .all(|tok| compact.contains(&tok.replace(' ', "")))
+            });
+            if !found {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "system table {schema}.{} is missing required CHECK constraint matching {required_tokens:?}; observed {check_defs:?}",
+                    spec.name
+                )));
+            }
+        }
+
+        // 4. Verify required valid indexes by ordered key column list.
+        if !spec.required_indexes.is_empty() {
+            let idx_rows = run_pg(
+                deadline,
+                "verify PostgreSQL system table indexes",
+                client.query(
+                    "SELECT
+                        i.indexrelid,
+                        a.attname,
+                        k.ord::int4
+                     FROM pg_index i
+                     CROSS JOIN LATERAL UNNEST(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                     JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                     WHERE i.indrelid = $1
+                       AND i.indisvalid
+                       AND k.ord <= i.indnkeyatts
+                     ORDER BY i.indexrelid, k.ord",
+                    &[&oid],
+                ),
+            )
+            .await?;
+            let mut idx_cols: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+            for row in idx_rows {
+                idx_cols.entry(row.get(0)).or_default().push(row.get(1));
+            }
+            for expected_idx in spec.required_indexes {
+                let matched = idx_cols.values().any(|cols| {
+                    cols.iter().map(String::as_str).collect::<Vec<_>>() == *expected_idx
+                });
+                if !matched {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "system table {schema}.{} is missing required valid index on {expected_idx:?}",
+                        spec.name
+                    )));
+                }
+            }
+        }
     }
+
+    Ok(())
 }
 
 pub(crate) fn parse_u64_numeric(text: &str, field: &str) -> SyncResult<u64> {
@@ -445,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn system_table_ddl_includes_all_eight_tables_and_lossless_u64_numeric() {
+    fn system_table_ddl_includes_all_eight_tables_upper_bounds_and_generated_always() {
         let sqls = PostgresSystemSchema
             .all_system_tables_sql("mirror")
             .expect("generate PG DDL");
@@ -456,10 +913,12 @@ mod tests {
                 "missing table DDL for {table}"
             );
         }
-        assert!(joined.contains("\"event_id\" NUMERIC(20, 0)"));
+        assert!(joined.contains("\"id\" BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"));
+        assert!(joined.contains(U64_MAX_STR));
+        assert!(joined.contains("\"event_id\" NUMERIC(20, 0) NOT NULL CHECK (\"event_id\" > 0 AND \"event_id\" <= 18446744073709551615)"));
         assert!(joined.contains("\"lease_epoch\" BIGINT NOT NULL DEFAULT 0"));
         assert!(joined.contains("\"resolution_id\" BYTEA NOT NULL"));
         assert!(joined.contains("\"redacted_pk_id\" BYTEA NOT NULL"));
-        assert!(!joined.contains("CREATE TABLE \"mirror\"")); // Always IF NOT EXISTS
+        assert!(!joined.contains("BIGSERIAL"));
     }
 }
