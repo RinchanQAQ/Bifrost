@@ -14,7 +14,7 @@ use crate::core::metadata::{
     TableSchema, TriggerInfo, TriggerTiming, UniqueConstraint,
 };
 use crate::core::models::{MAX_PK_COMPONENTS, OpType};
-use crate::core::traits::SchemaInspector;
+use crate::core::traits::{DbConnector, SchemaInspector};
 
 use super::pool::{PgPoolManager, run_pg};
 
@@ -111,42 +111,132 @@ pub struct StringPkEquivalenceOptions {
     pub allow_compatible_no_pad_aliases: bool,
 }
 
-/// Sealed, unforgeable source-table schema metadata queried directly from a concrete connector
-/// inspector (`MySql55MetadataInspector` or `PgMetadataInspector`), binding engine driver and
-/// real primary key / collation metadata so hand-crafted or mismatched-engine schemas are rejected.
+/// Sealed, unforgeable source-table schema metadata queried directly from a live connector,
+/// binding the source engine driver, endpoint (`host`, `port`, live `database`), and inspected
+/// table schema (primary key and column collations) so hand-crafted, cross-engine, or
+/// wrong-server credentials are rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSourceTableSchema {
     driver: DbDriver,
+    host: String,
+    port: u16,
+    database: String,
     schema: TableSchema,
 }
 
 impl VerifiedSourceTableSchema {
-    /// Queries MySQL 5.5 live metadata and seals it with `DbDriver::Mysql55`.
+    /// Connects to the configured MySQL 5.5 source endpoint, verifies live `SELECT DATABASE()`
+    /// matches `source_node.database`, queries `schema_name.table_name`, and seals the result
+    /// with `(DbDriver::Mysql55, host, port, live_database)`.
     pub async fn inspect_mysql55(
-        inspector: &crate::connectors::mysql55::metadata::MySql55MetadataInspector,
+        source_node: &NodeConfig,
         schema_name: &str,
         table_name: &str,
     ) -> SyncResult<Self> {
-        let schema = inspector.inspect_table(schema_name, table_name).await?;
-        Self::from_queried(DbDriver::Mysql55, schema_name, table_name, schema)
+        if source_node.driver != DbDriver::Mysql55 {
+            return Err(SyncError::ConfigurationError(format!(
+                "expected mysql55 driver for source inspection, got {:?}",
+                source_node.driver
+            )));
+        }
+        use mysql_async::prelude::Queryable;
+        let connector = crate::connectors::mysql55::MySql55Connector::new(source_node.clone())?;
+        connector.connect().await?;
+        let res = async {
+            let mut conn = connector.get_conn().await?;
+            let live_db: Option<String> = tokio::time::timeout(
+                connector.query_timeout(),
+                conn.query_first("SELECT DATABASE()"),
+            )
+            .await
+            .map_err(|_| {
+                SyncError::ConnectionError("timed out reading live MySQL DATABASE()".into())
+            })?
+            .map_err(|err| {
+                SyncError::ConnectionError(format!("read live MySQL DATABASE(): {err}"))
+            })?
+            .flatten();
+            let Some(live_db) = live_db.filter(|s| !s.is_empty()) else {
+                return Err(SyncError::SchemaMismatch(
+                    "MySQL source connection has no active DATABASE()".into(),
+                ));
+            };
+            if live_db != source_node.database {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "live MySQL DATABASE() {live_db:?} does not match configured source database {:?}",
+                    source_node.database
+                )));
+            }
+            drop(conn);
+            let schema = connector
+                .metadata()
+                .inspect_table(schema_name, table_name)
+                .await?;
+            Self::from_queried(
+                DbDriver::Mysql55,
+                source_node.host.clone(),
+                source_node.port,
+                live_db,
+                schema_name,
+                table_name,
+                schema,
+            )
+        }
+        .await;
+        let _ = connector.close().await;
+        res
     }
 
-    /// Queries PostgreSQL live metadata and seals it with `DbDriver::Postgres`.
+    /// Queries PostgreSQL live metadata from `inspector`, verifies `SELECT current_database()`
+    /// matches `inspector`'s configured `database`, and seals the result with
+    /// `(DbDriver::Postgres, host, port, live_database)`.
     pub async fn inspect_postgres(
         inspector: &PgMetadataInspector,
         schema_name: &str,
         table_name: &str,
     ) -> SyncResult<Self> {
+        let node = inspector.pool.node_config();
+        let client = inspector.pool.get_client_with_reconnect().await?;
+        let live_db: String = run_pg(
+            inspector.pool.query_timeout(),
+            "read live PostgreSQL current_database()",
+            client.query_one("SELECT current_database()", &[]),
+        )
+        .await?
+        .get(0);
+        if live_db != node.database {
+            return Err(SyncError::SchemaMismatch(format!(
+                "live PostgreSQL current_database() {live_db:?} does not match configured database {:?}",
+                node.database
+            )));
+        }
+        drop(client);
         let schema = inspector.inspect_table(schema_name, table_name).await?;
-        Self::from_queried(DbDriver::Postgres, schema_name, table_name, schema)
+        Self::from_queried(
+            DbDriver::Postgres,
+            node.host.clone(),
+            node.port,
+            live_db,
+            schema_name,
+            table_name,
+            schema,
+        )
     }
 
     fn from_queried(
         driver: DbDriver,
+        host: String,
+        port: u16,
+        database: String,
         expected_schema: &str,
         expected_table: &str,
         schema: TableSchema,
     ) -> SyncResult<Self> {
+        if host.trim().is_empty() || port == 0 || database.trim().is_empty() {
+            return Err(SyncError::ConfigurationError(
+                "queried source schema requires non-empty host, port, and database".into(),
+            ));
+        }
         if schema.schema_name != expected_schema || schema.table_name != expected_table {
             return Err(SyncError::SchemaMismatch(format!(
                 "queried source table {}.{} does not match requested {expected_schema}.{expected_table}",
@@ -154,16 +244,46 @@ impl VerifiedSourceTableSchema {
             )));
         }
         validate_driver_storage_engine(&driver, &schema)?;
-        Ok(Self { driver, schema })
+        Ok(Self {
+            driver,
+            host,
+            port,
+            database,
+            schema,
+        })
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(driver: DbDriver, schema: TableSchema) -> Self {
-        Self { driver, schema }
+    pub(crate) fn for_test(
+        driver: DbDriver,
+        host: impl Into<String>,
+        port: u16,
+        database: impl Into<String>,
+        schema: TableSchema,
+    ) -> Self {
+        Self {
+            driver,
+            host: host.into(),
+            port,
+            database: database.into(),
+            schema,
+        }
     }
 
     pub fn driver(&self) -> &DbDriver {
         &self.driver
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn database(&self) -> &str {
+        &self.database
     }
 
     pub fn schema(&self) -> &TableSchema {
@@ -1289,45 +1409,37 @@ fn is_source_string_type(col: &ColumnSchema) -> bool {
     )
 }
 
-fn resolve_expected_source_driver<'a>(
+fn resolve_expected_source_node<'a>(
     peer_node: Option<&'a NodeConfig>,
     table_cfg: &TableConfig,
-) -> SyncResult<&'a DbDriver> {
-    match peer_node {
-        Some(node) => {
-            if matches!(node.driver, DbDriver::Unsupported(_)) {
-                return Err(SyncError::UnsupportedOperation(format!(
-                    "unsupported peer database driver {:?} for table {:?}",
-                    node.driver, table_cfg.source
-                )));
-            }
-            Ok(&node.driver)
-        }
-        None => Err(SyncError::ConfigurationError(format!(
-            "cannot resolve source driver for table {:?}: missing source node configuration",
+) -> SyncResult<&'a NodeConfig> {
+    let Some(node) = peer_node else {
+        return Err(SyncError::ConfigurationError(format!(
+            "cannot resolve source endpoint for table {:?}: missing source node configuration",
             table_cfg.source
-        ))),
+        )));
+    };
+    if matches!(node.driver, DbDriver::Unsupported(_)) {
+        return Err(SyncError::UnsupportedOperation(format!(
+            "unsupported peer database driver {:?} for table {:?}",
+            node.driver, table_cfg.source
+        )));
     }
+    Ok(node)
 }
 
 fn resolve_expected_source_schema<'a>(
-    peer_node: Option<&'a NodeConfig>,
+    peer_node: &'a NodeConfig,
     table_cfg: &'a TableConfig,
 ) -> SyncResult<&'a str> {
     if let Some(explicit) = table_cfg.source_schema.as_deref() {
         return Ok(explicit);
     }
-    match peer_node {
-        Some(node) => match &node.driver {
-            DbDriver::Mysql55 => Ok(node.database.as_str()),
-            DbDriver::Postgres => Ok(node.schema.as_deref().unwrap_or("public")),
-            DbDriver::Unsupported(driver) => Err(SyncError::UnsupportedOperation(format!(
-                "unsupported peer database driver {driver:?} for table {:?}",
-                table_cfg.source
-            ))),
-        },
-        None => Err(SyncError::ConfigurationError(format!(
-            "cannot resolve qualified source schema for table {:?}: missing source node configuration",
+    match &peer_node.driver {
+        DbDriver::Mysql55 => Ok(peer_node.database.as_str()),
+        DbDriver::Postgres => Ok(peer_node.schema.as_deref().unwrap_or("public")),
+        DbDriver::Unsupported(driver) => Err(SyncError::UnsupportedOperation(format!(
+            "unsupported peer database driver {driver:?} for table {:?}",
             table_cfg.source
         ))),
     }
@@ -1340,8 +1452,9 @@ fn validate_configured_table_string_pks(
     source_schemas: Option<&BTreeMap<(String, String), VerifiedSourceTableSchema>>,
     equivalence_options: StringPkEquivalenceOptions,
 ) -> SyncResult<()> {
-    let expected_src_driver = resolve_expected_source_driver(peer_node, table_cfg)?;
-    let expected_src_schema = resolve_expected_source_schema(peer_node, table_cfg)?;
+    let expected_src_node = resolve_expected_source_node(peer_node, table_cfg)?;
+    let expected_src_driver = &expected_src_node.driver;
+    let expected_src_schema = resolve_expected_source_schema(expected_src_node, table_cfg)?;
     let qualified_pg_tbl = format!(
         "{}.{}",
         pg_meta.schema.schema_name, pg_meta.schema.table_name
@@ -1359,7 +1472,7 @@ fn validate_configured_table_string_pks(
     }
 
     // Step 2: Require live-queried sealed peer metadata matched strictly by `(source_schema, source_table)`
-    // AND matching the configured source engine driver (never synthesize or accept forged schemas).
+    // AND matching the configured source node's FULL endpoint `(driver, host, port, database)`.
     let Some(schema_map) = source_schemas else {
         return Err(SyncError::SchemaMismatch(format!(
             "preflight for {qualified_src_tbl} -> {qualified_pg_tbl} requires live-queried VerifiedSourceTableSchema metadata (cannot synthesize)"
@@ -1371,10 +1484,21 @@ fn validate_configured_table_string_pks(
             "live-queried source metadata missing full qualified table {qualified_src_tbl}"
         )));
     };
-    if &verified_src.driver != expected_src_driver {
+    if &verified_src.driver != expected_src_driver
+        || verified_src.host != expected_src_node.host
+        || verified_src.port != expected_src_node.port
+        || verified_src.database != expected_src_node.database
+    {
         return Err(SyncError::SchemaMismatch(format!(
-            "source metadata driver {:?} for {qualified_src_tbl} does not match configured source node driver {:?}",
-            verified_src.driver, expected_src_driver
+            "source metadata endpoint ({:?}, {}:{}, db={:?}) for {qualified_src_tbl} does not match configured source node ({:?}, {}:{}, db={:?})",
+            verified_src.driver,
+            verified_src.host,
+            verified_src.port,
+            verified_src.database,
+            expected_src_driver,
+            expected_src_node.host,
+            expected_src_node.port,
+            expected_src_node.database
         )));
     }
     validate_driver_storage_engine(expected_src_driver, &verified_src.schema)?;
@@ -1908,7 +2032,13 @@ mod tests {
         let mut pg_sealed_map = BTreeMap::new();
         pg_sealed_map.insert(
             ("source_db".into(), "orders".into()),
-            VerifiedSourceTableSchema::for_test(DbDriver::Postgres, pg_src_schema.clone()),
+            VerifiedSourceTableSchema::for_test(
+                DbDriver::Postgres,
+                pg_peer.unwrap().host.clone(),
+                pg_peer.unwrap().port,
+                pg_peer.unwrap().database.clone(),
+                pg_src_schema.clone(),
+            ),
         );
         assert!(matches!(
             validate_configured_table_string_pks(
@@ -1921,12 +2051,82 @@ mod tests {
             Err(SyncError::SchemaMismatch(_))
         ));
 
-        // 3. Wrong source schema with same table name MUST be rejected.
+        // 2b. Same engine & qualified table, but wrong host/port/database endpoint MUST reject!
+        for (bad_host, bad_port, bad_db) in [
+            (
+                "10.0.0.99",
+                pg_peer.unwrap().port,
+                pg_peer.unwrap().database.as_str(),
+            ),
+            (
+                pg_peer.unwrap().host.as_str(),
+                pg_peer.unwrap().port + 1,
+                pg_peer.unwrap().database.as_str(),
+            ),
+            (
+                pg_peer.unwrap().host.as_str(),
+                pg_peer.unwrap().port,
+                "other_pg_db",
+            ),
+        ] {
+            let mut wrong_ep_map = BTreeMap::new();
+            wrong_ep_map.insert(
+                ("source_db".into(), "orders".into()),
+                VerifiedSourceTableSchema::for_test(
+                    DbDriver::Postgres,
+                    bad_host,
+                    bad_port,
+                    bad_db,
+                    pg_src_schema.clone(),
+                ),
+            );
+            assert!(matches!(
+                validate_configured_table_string_pks(
+                    pg_peer,
+                    &tbl_cfg,
+                    &meta,
+                    Some(&wrong_ep_map),
+                    StringPkEquivalenceOptions::default()
+                ),
+                Err(SyncError::SchemaMismatch(_))
+            ));
+        }
+
+        // 2c. Correct map key `(source_db, orders)` & endpoint, but inner schema/table differs -> reject!
+        let mut inner_mismatch_map = BTreeMap::new();
+        inner_mismatch_map.insert(
+            ("source_db".into(), "orders".into()),
+            VerifiedSourceTableSchema::for_test(
+                DbDriver::Postgres,
+                pg_peer.unwrap().host.clone(),
+                pg_peer.unwrap().port,
+                pg_peer.unwrap().database.clone(),
+                TableSchema {
+                    table_name: "wrong_orders".into(),
+                    ..pg_src_schema.clone()
+                },
+            ),
+        );
+        assert!(matches!(
+            validate_configured_table_string_pks(
+                pg_peer,
+                &tbl_cfg,
+                &meta,
+                Some(&inner_mismatch_map),
+                StringPkEquivalenceOptions::default()
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        // 3. Wrong source schema key MUST be rejected.
         let mut wrong_schema_map = BTreeMap::new();
         wrong_schema_map.insert(
             ("other_db".into(), "orders".into()),
             VerifiedSourceTableSchema::for_test(
                 DbDriver::Postgres,
+                pg_peer.unwrap().host.clone(),
+                pg_peer.unwrap().port,
+                pg_peer.unwrap().database.clone(),
                 TableSchema {
                     schema_name: "other_db".into(),
                     ..pg_src_schema.clone()
@@ -1944,15 +2144,30 @@ mod tests {
             Err(SyncError::SchemaMismatch(_))
         ));
 
-        // 4. Attempting to bypass string PK check by pointing config primary_key to an existing
-        //    non-string column (`id`) while actual DB PK is `code` MUST fail!
-        let mut bypass_cfg = tbl_cfg.clone();
-        bypass_cfg.primary_key = vec!["id".into()];
+        // 4a. Target-only PK deviation: source matches `["code"]`, target PG actual PK is `["id"]` while config says `["code"]`.
+        let mut target_only_drift_meta = meta.clone();
+        target_only_drift_meta.schema.primary_key = vec!["id".into()];
         assert!(matches!(
             validate_configured_table_string_pks(
                 pg_peer,
-                &bypass_cfg,
-                &meta,
+                &tbl_cfg,
+                &target_only_drift_meta,
+                Some(&pg_sealed_map),
+                StringPkEquivalenceOptions::default()
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        // 4b. Source-only PK deviation: PG target & config both match `["id"]`, but real source PK is `["code"]`!
+        let mut id_cfg = tbl_cfg.clone();
+        id_cfg.primary_key = vec!["id".into()];
+        let mut pg_id_meta = meta.clone();
+        pg_id_meta.schema.primary_key = vec!["id".into()];
+        assert!(matches!(
+            validate_configured_table_string_pks(
+                pg_peer,
+                &id_cfg,
+                &pg_id_meta,
                 Some(&pg_sealed_map),
                 StringPkEquivalenceOptions::default()
             ),
@@ -1978,6 +2193,9 @@ mod tests {
             ("source_db".into(), "orders".into()),
             VerifiedSourceTableSchema::for_test(
                 DbDriver::Mysql55,
+                mysql_peer.unwrap().host.clone(),
+                mysql_peer.unwrap().port,
+                mysql_peer.unwrap().database.clone(),
                 TableSchema {
                     schema_name: "source_db".into(),
                     table_name: "orders".into(),
@@ -2018,6 +2236,9 @@ mod tests {
             ("source_db".into(), "orders".into()),
             VerifiedSourceTableSchema::for_test(
                 DbDriver::Mysql55,
+                mysql_peer.unwrap().host.clone(),
+                mysql_peer.unwrap().port,
+                mysql_peer.unwrap().database.clone(),
                 TableSchema {
                     schema_name: "source_db".into(),
                     table_name: "orders".into(),
