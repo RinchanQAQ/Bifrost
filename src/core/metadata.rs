@@ -161,6 +161,15 @@ impl PacketBudgetBinding {
         Ok(())
     }
 
+    pub(crate) fn require_write_pool(&self, write_pool: u64) -> SyncResult<()> {
+        if self.write_pool != write_pool {
+            return Err(SyncError::ConfigurationError(
+                "MySQL packet budget was verified on another write connection pool".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_read_pool(&self, read_pool: u64) -> SyncResult<()> {
         if self.read_pool != read_pool {
             return Err(SyncError::ConfigurationError(
@@ -251,6 +260,11 @@ mod tests {
         ));
         assert!(matches!(
             binding.require_read_pool(9),
+            Err(SyncError::ConfigurationError(_))
+        ));
+        binding.require_write_pool(9).unwrap();
+        assert!(matches!(
+            binding.require_write_pool(7),
             Err(SyncError::ConfigurationError(_))
         ));
         assert_ne!(binding, PacketBudgetBinding::new("orders", 7, 8));

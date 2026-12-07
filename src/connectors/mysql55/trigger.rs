@@ -203,6 +203,9 @@ pub struct BidirectionalCapture {
     pub layout: MySql55RowLayout,
     pub peer_node_id: String,
     pub apply_username: String,
+    /// Read and write pools the capture runs on; the layout's packet budget must have been
+    /// measured on exactly these pools.
+    pub pools: super::CapturePools,
 }
 
 impl BidirectionalCapture {
@@ -230,6 +233,8 @@ impl BidirectionalCapture {
             .verified_packet_budget
             .binding()
             .require_pipeline(&scope.pipeline_id)?;
+        self.pools
+            .require_budget(&self.layout.verified_packet_budget)?;
         Ok(())
     }
 }
@@ -4522,11 +4527,13 @@ mod tests {
             layout: layout_a,
             peer_node_id: "pg".into(),
             apply_username: "writer".into(),
+            pools: super::super::CapturePools::for_test(0, 0),
         };
         let cap_b = BidirectionalCapture {
             layout: layout_b,
             peer_node_id: "pg".into(),
             apply_username: "writer".into(),
+            pools: super::super::CapturePools::for_test(0, 0),
         };
         let plan_isolate = CaptureUpgradePlan {
             old_scope: EventScope {

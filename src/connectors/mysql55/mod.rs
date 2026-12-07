@@ -51,6 +51,46 @@ pub struct MySql55Connector {
     instance_id: u64,
 }
 
+/// The read and write connection pools a bidirectional capture and its reader run on. Only
+/// constructible from live connectors, so it always names real pools; capture installation and
+/// readers require their packet budget to have been measured on exactly these pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturePools {
+    read_pool: u64,
+    write_pool: u64,
+}
+
+impl CapturePools {
+    pub fn new(reader: &MySql55Connector, writer: &MySql55Connector) -> Self {
+        Self {
+            read_pool: reader.instance_id(),
+            write_pool: writer.instance_id(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(read_pool: u64, write_pool: u64) -> Self {
+        Self {
+            read_pool,
+            write_pool,
+        }
+    }
+
+    pub(crate) fn read_pool(&self) -> u64 {
+        self.read_pool
+    }
+
+    /// Both pool identities recorded in the budget must equal these pools.
+    pub(crate) fn require_budget(
+        &self,
+        budget: &crate::core::metadata::VerifiedMysqlPacketBudget,
+    ) -> SyncResult<()> {
+        let binding = budget.binding();
+        binding.require_read_pool(self.read_pool)?;
+        binding.require_write_pool(self.write_pool)
+    }
+}
+
 impl fmt::Debug for MySql55Connector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MySql55Connector").finish_non_exhaustive()

@@ -80,6 +80,8 @@ pub struct MySql55ReaderConfig {
     /// Strictest packet budget of the registered row layouts. Private: it is derived only from
     /// preflight-produced layouts, never supplied separately.
     verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
+    /// Read/write pools of the capture this reader consumes. Required for bidirectional layouts.
+    capture_pools: Option<super::CapturePools>,
 }
 
 impl MySql55ReaderConfig {
@@ -95,7 +97,15 @@ impl MySql55ReaderConfig {
             bool_columns: HashMap::new(),
             session_offset: FixedOffset::east_opt(0).expect("UTC offset +00:00 is always valid"),
             verified_packet_budget: None,
+            capture_pools: None,
         }
+    }
+
+    /// Declares the read and write pools whose preflight produced the row layouts' budgets. The
+    /// read pool must be the reader's own connector pool.
+    pub fn with_capture_pools(mut self, pools: super::CapturePools) -> Self {
+        self.capture_pools = Some(pools);
+        self
     }
 
     /// Registers a single source [`TableSchema`].
@@ -297,11 +307,18 @@ impl MySql55Reader {
                     "bidirectional MySQL reader must be created by its connector so its packet budget is bound to that pool".into(),
                 ));
             };
+            let Some(pools) = config.capture_pools else {
+                return Err(SyncError::ConfigurationError(
+                    "bidirectional MySQL reader requires the capture's read and write pools".into(),
+                ));
+            };
+            if pools.read_pool() != connector.instance_id() {
+                return Err(SyncError::ConfigurationError(
+                    "bidirectional MySQL reader must read through the capture's read pool".into(),
+                ));
+            }
             for layout in config.row_layouts.values() {
-                layout
-                    .verified_packet_budget()
-                    .binding()
-                    .require_read_pool(connector.instance_id())?;
+                pools.require_budget(&layout.verified_packet_budget())?;
             }
         }
         // Recompute from the layouts: a budget can never come from anywhere else.

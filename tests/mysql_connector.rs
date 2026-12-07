@@ -20,7 +20,7 @@ use bifrost::config::{
     SyncConfig, SyncMode, TableConfig, TlsMode,
 };
 use bifrost::connectors::mysql55::{
-    MySql55Connector,
+    CapturePools, MySql55Connector,
     acker::{AckerConfig, MySql55Acker, OutboxStatus},
     apply_guard::{
         ApplyStatement, GuardFault, GuardedApplyTxn, GuardedTargetMapping, GuardedWrite,
@@ -34,7 +34,7 @@ use bifrost::connectors::mysql55::{
     reader::{MySql55Reader, MySql55ReaderConfig},
     trigger::{
         BidirectionalCapture, CaptureMode, CaptureUpgradePlan, ConfiguredCaptureTables,
-        LegacyOutboxPolicy, TriggerError, TriggerLifecycleFault, TriggerManager,
+        LegacyOutboxPolicy, TriggerError, TriggerGenerator, TriggerLifecycleFault, TriggerManager,
     },
 };
 use bifrost::core::conflict::{
@@ -224,11 +224,11 @@ async fn exercise_bidirectional_fixture(
         sync.pipeline.acknowledge_shared_pk_collision_risk = true;
         let verified_budget = inspector.check_bidirectional_preflight(&sync, &table, &peer_key, budget).await?;
         let layout = MySql55RowLayout::new(&table, &["id", "label", "note", "body"], fingerprint, payload, verified_budget)?;
-        verify_packet_budget_binding(&connector, other_pool_config, schema, &layout).await?;
+        verify_packet_budget_binding(&connector, other_pool_config, schema, &table, &layout).await?;
         ensure!(matches!(inspector.check_bidirectional_preflight(&sync, &table, &peer_key, MysqlPayloadBudget { target_write_packet_bytes: u64::MAX, ..budget }).await, Err(SyncError::PayloadLimitExceeded(_))));
 
         let scope = EventScope { pipeline_id: schema.into(), source_node_id: "mysql".into(), source_generation: GENERATION };
-        let capture = BidirectionalCapture { layout: layout.clone(), peer_node_id: "pg".into(), apply_username: writer.clone() };
+        let capture = BidirectionalCapture { layout: layout.clone(), peer_node_id: "pg".into(), apply_username: writer.clone(), pools: CapturePools::new(&connector, &connector) };
         let manager = TriggerManager::new(schema)?.with_bidirectional_capture(capture.clone());
         let installed = exercise_capture_migration(&manager, &mut install, &table, &scope).await?;
         install
@@ -257,7 +257,7 @@ async fn exercise_bidirectional_fixture(
         let context = BidirectionalApplyContext::new(ApplyContext { scope: scope.clone(), lease_epoch: LeaseEpoch(1) }, "pg".into())?
             .with_target_authority(4, absent_key)?;
         let lease = connector.acquire_lease(schema).await?;
-        let source = connector.source_reader(MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout).with_row_layout(nested_layout), context.apply_context().clone(), lease, 1).await?;
+        let source = connector.source_reader(MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout).with_row_layout(nested_layout).with_capture_pools(CapturePools::new(&connector, &connector)), context.apply_context().clone(), lease, 1).await?;
         let mut business = connector.get_conn().await?;
         let target_table_schema = inspector.preflight_table(schema, "peer_items").await?;
         let writer_options = OptsBuilder::default().ip_or_hostname(&local.mysql_host).tcp_port(local.mysql_port)
@@ -295,10 +295,15 @@ async fn verify_packet_budget_binding(
     connector: &MySql55Connector,
     other_pool_config: NodeConfig,
     schema: &str,
+    table: &TableSchema,
     layout: &MySql55RowLayout,
 ) -> Result<()> {
-    let reader_config =
-        || MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout.clone());
+    let own_pools = CapturePools::new(connector, connector);
+    let reader_config = || {
+        MySql55ReaderConfig::new(schema, GENERATION)
+            .with_row_layout(layout.clone())
+            .with_capture_pools(own_pools)
+    };
     let context_for = |pipeline_id: &str| ApplyContext {
         scope: EventScope {
             pipeline_id: pipeline_id.into(),
@@ -351,6 +356,51 @@ async fn verify_packet_budget_binding(
     ensure!(
         matches!(&polled, Err(SyncError::ConfigurationError(message)) if message.contains("another pipeline")),
         "polling another pipeline with this budget must be rejected, got {polled:?}"
+    );
+
+    // Same pipeline, other pools: capture generation and readers compare BOTH the read and the
+    // write pool identity recorded in the budget with the pools they actually run on.
+    let scope = context_for(schema).scope;
+    let capture_with = |pools| BidirectionalCapture {
+        layout: layout.clone(),
+        peer_node_id: "pg".into(),
+        apply_username: "writer".into(),
+        pools,
+    };
+    TriggerGenerator.generate_bidirectional(table, schema, &scope, &capture_with(own_pools))?;
+    for (pools, label) in [
+        (
+            CapturePools::new(&other, &other),
+            "other read and write pools",
+        ),
+        (CapturePools::new(connector, &other), "other write pool"),
+        (CapturePools::new(&other, connector), "other read pool"),
+    ] {
+        let generated =
+            TriggerGenerator.generate_bidirectional(table, schema, &scope, &capture_with(pools));
+        ensure!(
+            matches!(generated, Err(SyncError::ConfigurationError(_))),
+            "capture with {label} must be rejected for the same pipeline, got {:?}",
+            generated.err()
+        );
+        let reader = connector.reader(
+            MySql55ReaderConfig::new(schema, GENERATION)
+                .with_row_layout(layout.clone())
+                .with_capture_pools(pools),
+        );
+        ensure!(
+            matches!(reader, Err(SyncError::ConfigurationError(_))),
+            "reader with {label} must be rejected for the same pipeline"
+        );
+    }
+    ensure!(
+        matches!(
+            connector.reader(
+                MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout.clone())
+            ),
+            Err(SyncError::ConfigurationError(_))
+        ),
+        "a bidirectional reader without its capture pools must be rejected"
     );
     Ok(())
 }
@@ -2402,6 +2452,7 @@ async fn setup_one_way_upgrade_fixture(
         layout,
         peer_node_id: "pg".into(),
         apply_username: writer_user.to_owned(),
+        pools: CapturePools::new(&connector, &connector),
     };
     Ok((connector, install, table, capture))
 }
@@ -2780,7 +2831,9 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         let lease = connector.acquire_lease(&new_scope.pipeline_id).await?;
         let source = connector
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 2).with_row_layout(capture.layout),
+                MySql55ReaderConfig::new(&db.schema, 2)
+                    .with_row_layout(capture.layout)
+                    .with_capture_pools(capture.pools),
                 context.apply_context().clone(),
                 lease,
                 1,
@@ -2846,6 +2899,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 layout: layout_b,
                 peer_node_id: "pg".into(),
                 apply_username: writer.clone(),
+                pools: capture_a.pools,
             };
 
             let legacy_mgr = TriggerManager::new(&db.schema)?;
@@ -3638,7 +3692,9 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         let constrained_lease = read_conn_mgr.acquire_lease(&scope.pipeline_id).await?;
         let constrained_source = read_conn_mgr
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 1).with_row_layout(layout.clone()),
+                MySql55ReaderConfig::new(&db.schema, 1)
+                    .with_row_layout(layout.clone())
+                    .with_capture_pools(CapturePools::new(&read_conn_mgr, &write_conn_mgr)),
                 context.apply_context().clone(),
                 constrained_lease,
                 1,
@@ -3675,7 +3731,9 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         let oversized_lease = read_conn_mgr.acquire_lease(&format!("{}_big_over", db.schema)).await?;
         let oversized_reader = read_conn_mgr
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 1).with_row_layout(oversized_layout),
+                MySql55ReaderConfig::new(&db.schema, 1)
+                    .with_row_layout(oversized_layout)
+                    .with_capture_pools(CapturePools::new(&read_conn_mgr, &write_conn_mgr)),
                 ApplyContext {
                     scope: EventScope {
                         pipeline_id: format!("{}_big_over", db.schema),
@@ -3858,6 +3916,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             layout: asym_layout,
             peer_node_id: "pg".into(),
             apply_username: reader_user.clone(),
+            pools: CapturePools::new(&low_connector, &high_connector),
         });
         let mut install_asym = high_connector.installation_conn().await?;
         asym_mgr.install(&mut install_asym, &asym_table, &asym_scope).await?;
@@ -3933,6 +3992,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             layout: layout.clone(),
             peer_node_id: "pg".into(),
             apply_username: writer.clone(),
+            pools: CapturePools::new(&high_connector, &high_connector),
         };
         let manager = TriggerManager::new(&db.schema)?.with_bidirectional_capture(capture);
         manager.install(&mut install, &table, &scope).await?;
@@ -3968,7 +4028,9 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         let lease = high_connector.acquire_lease(&scope.pipeline_id).await?;
         let source = high_connector
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 1).with_row_layout(layout),
+                MySql55ReaderConfig::new(&db.schema, 1)
+                    .with_row_layout(layout)
+                    .with_capture_pools(CapturePools::new(&high_connector, &high_connector)),
                 context.apply_context().clone(),
                 lease,
                 1,

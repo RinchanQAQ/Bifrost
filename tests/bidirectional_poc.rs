@@ -23,7 +23,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bifrost::config::{LargeColumns, PayloadConfig, SecretString, SyncConfig, SyncMode};
 use bifrost::connectors::mysql55::{
-    MySql55Connector,
+    CapturePools, MySql55Connector,
     dialect::{MySql55Dialect, MySql55RowLayout, TriggerRow},
     reader::MySql55ReaderConfig,
     trigger::{BidirectionalCapture, TriggerManager},
@@ -1748,11 +1748,15 @@ async fn poc_bi_2_inner(
             layout: regular_layout.clone(),
             peer_node_id: PG_NODE_ID.into(),
             apply_username: app_user.into(),
+            pools: CapturePools::new(&connector, &connector),
         })
         .install(mysql_root, &regular_table, &regular_scope)
         .await?;
-    let regular_reader =
-        connector.reader(MySql55ReaderConfig::new(schema, 1).with_row_layout(regular_layout))?;
+    let regular_reader = connector.reader(
+        MySql55ReaderConfig::new(schema, 1)
+            .with_row_layout(regular_layout)
+            .with_capture_pools(CapturePools::new(&connector, &connector)),
+    )?;
 
     // PostgreSQL 18.7 table + Trigger producing the EXACT SAME RowPayload bytes!
     pg.batch_execute(&format!(
