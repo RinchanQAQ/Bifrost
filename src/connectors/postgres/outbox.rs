@@ -12,6 +12,9 @@ use super::schema::{quote_pg_identifier, quote_qualified_pg_table};
 pub(crate) const ROW_STATE_TABLE: &str = "sync_pg_row_state";
 pub(crate) const MAX_INLINE_ROW: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_MAPPED_COLUMNS: u16 = 1600;
+pub(crate) const MYSQL_DATE_YEARS: std::ops::RangeInclusive<i32> = 1000..=9999;
+pub(crate) const MYSQL_TIMESTAMP_SECONDS: std::ops::RangeInclusive<i64> = 1..=i32::MAX as i64;
+pub(crate) const MYSQL_DECIMAL_PRECISION: i32 = 28;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PgMappedColumn {
@@ -124,14 +127,27 @@ impl PgMappedColumn {
             RowTypeTag::U64 => format!(
                 "{value}::text !~ '^(0|[1-9][0-9]*)$' OR {value}::numeric > 18446744073709551615"
             ),
-            RowTypeTag::Decimal => format!("{value}::text !~ '^-?[0-9]+(\\.[0-9]+)?$'"),
-            RowTypeTag::Date => format!("{value}::text !~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'"),
+            RowTypeTag::Decimal => format!(
+                "{value}::text !~ '^-?[0-9]+(\\.[0-9]+)?$' \
+                 OR length(ltrim(translate({value}::text, '-.', ''), '0')) > {MYSQL_DECIMAL_PRECISION} \
+                 OR scale({value}) > {MYSQL_DECIMAL_PRECISION}"
+            ),
+            RowTypeTag::Date => format!(
+                "NOT isfinite({value}) OR {value} NOT BETWEEN DATE '{}-01-01' AND DATE '{}-12-31'",
+                MYSQL_DATE_YEARS.start(),
+                MYSQL_DATE_YEARS.end(),
+            ),
             RowTypeTag::DateTime => format!(
-                "{value}::text !~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}$'"
+                "NOT isfinite({value}) OR {value} NOT BETWEEN TIMESTAMP '{}-01-01 00:00:00' AND TIMESTAMP '{}-12-31 23:59:59' \
+                 OR date_trunc('second', {value}) <> {value}",
+                MYSQL_DATE_YEARS.start(),
+                MYSQL_DATE_YEARS.end(),
             ),
             RowTypeTag::Timestamp => format!(
-                "NOT isfinite({value}) OR extract(epoch FROM {value}) <= 0 \
-                 OR extract(epoch FROM {value}) <> trunc(extract(epoch FROM {value}))"
+                "NOT isfinite({value}) OR extract(epoch FROM {value}) NOT BETWEEN {} AND {} \
+                 OR date_trunc('second', {value}) <> {value}",
+                MYSQL_TIMESTAMP_SECONDS.start(),
+                MYSQL_TIMESTAMP_SECONDS.end(),
             ),
             RowTypeTag::F64 => format!("{value}::text IN ('NaN', 'Infinity', '-Infinity')"),
             _ => return None,
@@ -139,16 +155,31 @@ impl PgMappedColumn {
         Some(format!("{value} IS NOT NULL AND ({invalid})"))
     }
 
-    pub(crate) fn accepts_pg_type(&self, pg_type: &str) -> bool {
+    pub(crate) fn accepts_pg_type(
+        &self,
+        pg_type: &str,
+        numeric_precision: Option<i32>,
+        numeric_scale: Option<i32>,
+    ) -> bool {
+        let numeric = numeric_precision.zip(numeric_scale);
         match self.wire_type {
             RowTypeTag::I64 => matches!(pg_type, "int2" | "int4" | "int8"),
-            RowTypeTag::U64 => matches!(pg_type, "int2" | "int4" | "int8" | "numeric"),
+            RowTypeTag::U64 => {
+                matches!(pg_type, "int2" | "int4" | "int8")
+                    || (pg_type == "numeric"
+                        && numeric.is_some_and(|(p, s)| (1..=20).contains(&p) && s == 0))
+            }
             RowTypeTag::Text => matches!(pg_type, "text" | "varchar"),
             RowTypeTag::Bytes => pg_type == "bytea",
             RowTypeTag::Date => pg_type == "date",
             RowTypeTag::DateTime => pg_type == "timestamp",
             RowTypeTag::Timestamp => pg_type == "timestamptz",
-            RowTypeTag::Decimal => pg_type == "numeric",
+            RowTypeTag::Decimal => {
+                pg_type == "numeric"
+                    && numeric.is_some_and(|(p, s)| {
+                        (1..=MYSQL_DECIMAL_PRECISION).contains(&p) && (0..=p).contains(&s)
+                    })
+            }
             RowTypeTag::Bool => pg_type == "bool",
             RowTypeTag::F64 => matches!(pg_type, "float4" | "float8"),
         }

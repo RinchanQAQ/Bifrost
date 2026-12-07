@@ -23,6 +23,7 @@ use super::schema::{
 
 const TRIGGER_NAME: &str = "bifrost_capture_v1";
 pub(crate) const OUTBOX_OWNER_TABLE: &str = "sync_pg_outbox_owner";
+const CAPTURE_LAYOUT_TABLE: &str = "sync_pg_capture_layout";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgTriggerStatus {
@@ -36,6 +37,43 @@ pub struct PgTriggerManager {
     connector: PostgresConnector,
     scope: PgSourceScope,
     apply_role: String,
+}
+
+/// A private snapshot of a layout verified against an owned, installed capture.
+#[derive(Debug, Clone)]
+pub struct PgVerifiedCapture {
+    table: PgCaptureTable,
+    scope: PgSourceScope,
+    managed_schema: String,
+    apply_role: String,
+}
+
+impl PgVerifiedCapture {
+    pub(crate) fn table(&self) -> &PgCaptureTable {
+        &self.table
+    }
+
+    pub(crate) fn matches_source(&self, schema: &str, scope: &PgSourceScope) -> bool {
+        self.managed_schema == schema && &self.scope == scope
+    }
+
+    pub(crate) async fn verify_in(
+        &self,
+        tx: &Transaction<'_>,
+        timeout: Duration,
+    ) -> SyncResult<()> {
+        let spec = CaptureSpec::load(
+            tx,
+            timeout,
+            &self.managed_schema,
+            &self.scope,
+            &self.table,
+            &self.apply_role,
+            CaptureLock::Read,
+        )
+        .await?;
+        require_installed(spec.inspect(tx, timeout).await?)
+    }
 }
 
 impl PgTriggerManager {
@@ -57,12 +95,13 @@ impl PgTriggerManager {
         self.lifecycle(table, Lifecycle::Inspect).await
     }
 
-    pub async fn install(&self, table: &PgCaptureTable) -> SyncResult<()> {
-        require_installed(self.lifecycle(table, Lifecycle::Install).await?)
+    pub async fn install(&self, table: &PgCaptureTable) -> SyncResult<PgVerifiedCapture> {
+        let status = self.lifecycle(table, Lifecycle::Install).await?;
+        self.verified_capture(table, status)
     }
 
-    pub async fn verify(&self, table: &PgCaptureTable) -> SyncResult<()> {
-        require_installed(self.inspect(table).await?)
+    pub async fn verify(&self, table: &PgCaptureTable) -> SyncResult<PgVerifiedCapture> {
+        self.verified_capture(table, self.inspect(table).await?)
     }
 
     pub async fn uninstall(&self, table: &PgCaptureTable) -> SyncResult<()> {
@@ -70,6 +109,20 @@ impl PgTriggerManager {
             PgTriggerStatus::Absent => Ok(()),
             status => require_installed(status),
         }
+    }
+
+    fn verified_capture(
+        &self,
+        table: &PgCaptureTable,
+        status: PgTriggerStatus,
+    ) -> SyncResult<PgVerifiedCapture> {
+        require_installed(status)?;
+        Ok(PgVerifiedCapture {
+            table: table.clone(),
+            scope: self.scope.clone(),
+            managed_schema: self.connector.pool().managed_schema().to_owned(),
+            apply_role: self.apply_role.clone(),
+        })
     }
 
     async fn lifecycle(
@@ -93,6 +146,7 @@ impl PgTriggerManager {
             &self.scope,
             table,
             &self.apply_role,
+            CaptureLock::Maintenance,
         )
         .await?;
         let state = spec.inspect(&tx, timeout).await?;
@@ -133,6 +187,11 @@ enum Lifecycle {
     Uninstall,
 }
 
+enum CaptureLock {
+    Read,
+    Maintenance,
+}
+
 struct CaptureSpec<'a> {
     scope: &'a PgSourceScope,
     table: &'a PgCaptureTable,
@@ -155,16 +214,21 @@ impl<'a> CaptureSpec<'a> {
         scope: &'a PgSourceScope,
         table: &'a PgCaptureTable,
         apply_role: &'a str,
+        lock: CaptureLock,
     ) -> SyncResult<Self> {
         let relation = table.qualified_table()?;
         let registry = quote_qualified_pg_table(managed_schema, TRIGGER_REGISTRY_TABLE)?;
+        let (registry_lock, relation_lock) = match lock {
+            CaptureLock::Read => ("ACCESS SHARE", "ACCESS SHARE"),
+            CaptureLock::Maintenance => ("SHARE ROW EXCLUSIVE", "ACCESS EXCLUSIVE"),
+        };
         run_pg(
             timeout,
             "freeze writes and trigger DDL during capture maintenance",
             tx.batch_execute(&format!(
                 "SET LOCAL search_path = pg_catalog, pg_temp;
-                 LOCK TABLE ONLY {registry} IN SHARE ROW EXCLUSIVE MODE;
-                 LOCK TABLE ONLY {relation} IN ACCESS EXCLUSIVE MODE"
+                 LOCK TABLE ONLY {registry} IN {registry_lock} MODE;
+                 LOCK TABLE ONLY {relation} IN {relation_lock} MODE"
             )),
         )
         .await?;
@@ -221,7 +285,8 @@ impl<'a> CaptureSpec<'a> {
                  FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
                  JOIN pg_namespace n ON n.oid = p.pronamespace
                  WHERE t.tgrelid = $1 AND NOT t.tgisinternal
-                   AND (t.tgname = $2 OR (t.tgtype::int & 3 = 1 AND t.tgtype::int & 28 <> 0))
+                   AND (t.tgname = $2 OR t.tgtype::int & 1 = 0
+                        OR (t.tgtype::int & 3 = 1 AND t.tgtype::int & 28 <> 0))
                  ORDER BY t.tgname",
                 &[&self.relation_oid, &TRIGGER_NAME],
             ),
@@ -270,6 +335,7 @@ impl<'a> CaptureSpec<'a> {
                         == self.fingerprint(record.get::<_, &str>(3))? =>
             {
                 self.verify_owner(tx, timeout).await?;
+                self.verify_layout(tx, timeout).await?;
                 Ok(PgTriggerStatus::Installed)
             }
             (records, _) => Ok(PgTriggerStatus::Conflict(format!(
@@ -298,9 +364,45 @@ impl<'a> CaptureSpec<'a> {
         verify_outbox_owner(tx, timeout, self.managed_schema, self.scope).await
     }
 
+    fn layout_digest(&self) -> SyncResult<[u8; 32]> {
+        let columns = self
+            .table
+            .columns
+            .iter()
+            .map(|column| (&column.name, column.wire_type as u8))
+            .collect::<Vec<_>>();
+        let layout = serde_json::to_vec(&(
+            &self.table.schema,
+            &self.table.table,
+            &self.table.primary_key,
+            columns,
+            self.table.fingerprint.0,
+            self.table.external_threshold,
+        ))
+        .map_err(|error| SyncError::SerializationError(error.into()))?;
+        Ok(Sha256::digest(layout).into())
+    }
+
+    async fn verify_layout(&self, tx: &Transaction<'_>, timeout: Duration) -> SyncResult<()> {
+        let layout = quote_qualified_pg_table(self.managed_schema, CAPTURE_LAYOUT_TABLE)?;
+        let digest = self.layout_digest()?;
+        let live = run_pg(timeout, "verify generation-bound PostgreSQL capture layout", tx.query_opt(
+            &format!("SELECT 1 FROM {layout} WHERE source_generation = $1::text::numeric
+                AND mapping_name = $2 AND table_schema = $3 AND table_name = $4 AND layout_digest = $5 FOR SHARE"),
+            &[&self.scope.source_generation.to_string(), &self.table.mapping_name, &self.table.schema, &self.table.table, &&digest[..]],
+        )).await?;
+        if live.is_none() {
+            return Err(SyncError::SchemaMismatch(
+                "capture layout has changed within the active generation".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn install(&self, tx: &Transaction<'_>, timeout: Duration) -> SyncResult<()> {
         let owner = quote_qualified_pg_table(self.managed_schema, OUTBOX_OWNER_TABLE)?;
         let state = quote_qualified_pg_table(self.managed_schema, ROW_STATE_TABLE)?;
+        let layout = quote_qualified_pg_table(self.managed_schema, CAPTURE_LAYOUT_TABLE)?;
         let trigger = quote_pg_identifier(TRIGGER_NAME)?;
         let body = format!(
             "E'{}'",
@@ -322,6 +424,13 @@ impl<'a> CaptureSpec<'a> {
                     PRIMARY KEY (pipeline_id, table_name, key_payload),
                     CHECK (octet_length(peer_baseline) = 80),
                     CHECK (current_digest IS NULL OR octet_length(current_digest) = 32)
+                 );
+                 CREATE TABLE IF NOT EXISTS {layout} (
+                    source_generation numeric(20,0) NOT NULL,
+                    mapping_name text NOT NULL, table_schema text NOT NULL, table_name text NOT NULL,
+                    layout_digest bytea NOT NULL CHECK (octet_length(layout_digest) = 32),
+                    PRIMARY KEY (source_generation, mapping_name),
+                    UNIQUE (source_generation, table_schema, table_name)
                  )"
             )),
         )
@@ -337,6 +446,13 @@ impl<'a> CaptureSpec<'a> {
         )
         .await?;
         self.verify_owner(tx, timeout).await?;
+        let digest = self.layout_digest()?;
+        run_pg(timeout, "bind ordered PostgreSQL capture layout to the generation", tx.execute(
+            &format!("INSERT INTO {layout} (source_generation, mapping_name, table_schema, table_name, layout_digest)
+                VALUES ($1::text::numeric, $2, $3, $4, $5) ON CONFLICT DO NOTHING"),
+            &[&generation, &self.table.mapping_name, &self.table.schema, &self.table.table, &&digest[..]],
+        )).await?;
+        self.verify_layout(tx, timeout).await?;
         run_pg(
             timeout,
             "create and enable PostgreSQL capture trigger",
@@ -436,6 +552,8 @@ impl<'a> CaptureSpec<'a> {
                 event_id bigint; active_generation numeric; captured_at timestamptz;
                 capture_origin text := {local};
                 should_capture boolean := true;
+                login_oid oid := to_regrole(quote_ident(session_user))::oid;
+                apply_login boolean := false;
             BEGIN
                 IF TG_RELID <> {relation_oid}::oid OR TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' THEN
                     RAISE EXCEPTION 'Bifrost trigger invoked outside its registered relation';
@@ -448,13 +566,17 @@ impl<'a> CaptureSpec<'a> {
                 IF active_generation IS DISTINCT FROM {generation}::numeric THEN
                     RAISE EXCEPTION 'Bifrost capture generation changed';
                 END IF;
-                IF session_user::text COLLATE "C" = ({role}) COLLATE "C" THEN
-                    IF to_regrole(quote_ident(session_user))::oid IS DISTINCT FROM {role_oid}::oid
+                IF login_oid = {role_oid}::oid OR session_user::text COLLATE "C" = ({role}) COLLATE "C" THEN
+                    apply_login := true;
+                    IF login_oid IS DISTINCT FROM {role_oid}::oid
+                       OR session_user::text COLLATE "C" IS DISTINCT FROM ({role}) COLLATE "C"
                        OR current_setting('bifrost.origin_node_id', true) COLLATE "C"
                           IS DISTINCT FROM ({peer}) COLLATE "C"
                        OR current_setting('bifrost.apply_txid', true)
                           IS DISTINCT FROM pg_current_xact_id_if_assigned()::text
-                       OR pg_current_xact_id_if_assigned() IS NULL THEN
+                       OR pg_current_xact_id_if_assigned() IS NULL OR pg_trigger_depth() <> 1
+                       OR current_setting('bifrost.apply_relation_oid', true) IS DISTINCT FROM TG_RELID::text
+                       OR current_setting('bifrost.apply_op', true) IS DISTINCT FROM TG_OP THEN
                         RAISE EXCEPTION 'Bifrost sync login lacks valid transaction origin';
                     END IF;
                     PERFORM 1 FROM {inbound} f
@@ -467,11 +589,22 @@ impl<'a> CaptureSpec<'a> {
                     IF NOT FOUND THEN
                         RAISE EXCEPTION 'Bifrost sync login lacks the current incoming fence';
                     END IF;
+                    IF EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = TG_RELID
+                               AND NOT t.tgisinternal AND t.tgtype::int & 1 = 0) THEN
+                        RAISE EXCEPTION 'Bifrost inbound apply found an unmanaged statement trigger';
+                    END IF;
                     capture_origin := {peer};
                     should_capture := current_setting('bifrost.applying', true) IS DISTINCT FROM 'on';
                 END IF;
                 IF TG_OP <> 'INSERT' THEN {old} END IF;
                 IF TG_OP <> 'DELETE' THEN {new} END IF;
+
+                IF apply_login AND (
+                    current_setting('bifrost.apply_old_pk', true) IS DISTINCT FROM coalesce(encode(before_pk, 'hex'), '')
+                    OR current_setting('bifrost.apply_new_pk', true) IS DISTINCT FROM coalesce(encode(after_pk, 'hex'), '')
+                ) THEN
+                    RAISE EXCEPTION 'Bifrost sync login statement keys do not match the authorised event';
+                END IF;
 
                 IF NOT should_capture THEN
                     -- A local version refers to the original local image. An inbound
@@ -560,7 +693,7 @@ pub(crate) async fn verify_outbox_owner(
     Ok(())
 }
 
-pub(crate) async fn inspect_capture_relation(
+async fn inspect_capture_relation(
     tx: &Transaction<'_>,
     timeout: Duration,
     table: &PgCaptureTable,
@@ -603,7 +736,11 @@ pub(crate) async fn inspect_capture_relation(
             "SELECT a.attname, t.typname, n.nspname,
                  jsonb_build_array(a.attname, a.attnum, a.atttypid, a.atttypmod, a.attcollation,
                      a.attnotnull, a.attgenerated, a.attidentity,
-                     col.collisdeterministic, col.collversion)::text
+                     col.collisdeterministic, col.collversion)::text,
+                 information_schema._pg_numeric_precision(a.atttypid, a.atttypmod)::int,
+                 CASE WHEN t.typname = 'numeric' AND a.atttypmod >= 4 THEN
+                    (((a.atttypmod - 4) & 2047) # 1024) - 1024
+                 END
              FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
              JOIN pg_namespace n ON n.oid = t.typnamespace
              LEFT JOIN pg_collation col ON col.oid = a.attcollation
@@ -616,7 +753,7 @@ pub(crate) async fn inspect_capture_relation(
         if !rows.iter().any(|row| {
             row.get::<_, &str>(0) == column.name
                 && row.get::<_, &str>(2) == "pg_catalog"
-                && column.accepts_pg_type(row.get(1))
+                && column.accepts_pg_type(row.get(1), row.get(4), row.get(5))
         }) {
             return Err(SyncError::SchemaMismatch(format!(
                 "live PostgreSQL column {} does not match its capture wire type",

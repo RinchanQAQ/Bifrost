@@ -26,8 +26,10 @@ use bifrost::core::traits::DbConnector;
 use bifrost::poc::PocDbConfig;
 use mysql_async::prelude::Queryable;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static FIXTURE_SLOTS: Semaphore = Semaphore::const_new(4);
 const APP_PASSWORD: &str = "bifrost-local-m3b-test";
 const APPLY_CONTEXT: &str = "
     SET LOCAL bifrost.origin_node_id = 'my';
@@ -36,15 +38,37 @@ const APPLY_CONTEXT: &str = "
     SET LOCAL bifrost.apply_holder_id = 'fixture-peer';
     SELECT set_config('bifrost.apply_txid', pg_current_xact_id()::text, true);";
 
+async fn authorize_apply(
+    tx: &tokio_postgres::Transaction<'_>,
+    table: &str,
+    operation: &str,
+    old: Option<i64>,
+    new: Option<i64>,
+) -> Result<()> {
+    let encode = |key| PkPayload::new(vec![PkComponent::I64(key)]).encode();
+    let old = old.map(encode).transpose()?;
+    let new = new.map(encode).transpose()?;
+    tx.batch_execute(APPLY_CONTEXT).await?;
+    tx.query_one(
+        "SELECT set_config('bifrost.apply_relation_oid', $1::text::regclass::oid::text, true),
+            set_config('bifrost.apply_op', $2, true),
+            set_config('bifrost.apply_old_pk', coalesce(encode($3::bytea, 'hex'), ''), true),
+            set_config('bifrost.apply_new_pk', coalesce(encode($4::bytea, 'hex'), ''), true)",
+        &[&table, &operation, &old, &new],
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn lease_heartbeat_fails_closed_and_takeover_advances_mysql_epoch() -> Result<()> {
     let mut f = Fixture::new().await?;
     let outcome = async {
         let table = f.simple_table("item").await?;
-        f.triggers()?.install(&table).await?;
+        let capture = f.triggers()?.install(&table).await?;
         let target = f.mysql().await?;
         let mut old = PgLease::acquire(&f.source, &target, f.scope()).await?;
-        let reader = PgReader::new(&old, vec![table])?;
+        let reader = PgReader::new(&old, vec![capture])?;
         let old_epoch = old.context().lease_epoch.0;
         ensure!(PgLease::acquire(&f.source, &target, f.scope()).await.is_err());
         old.heartbeat().await?;
@@ -127,6 +151,7 @@ fn node(local: &PocDbConfig, database: &str, schema: &str, role: Option<&str>) -
 }
 
 struct Fixture {
+    _fixture_slot: SemaphorePermit<'static>,
     admin: PostgresConnector,
     source: PostgresConnector,
     local: PocDbConfig,
@@ -140,6 +165,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self> {
+        let fixture_slot = FIXTURE_SLOTS.acquire().await?;
         let local = PocDbConfig::from_env();
         let milliseconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -159,6 +185,7 @@ impl Fixture {
         let admin = PostgresConnector::new(node(&local, &local.pg_database, &schema, None))?;
         let source = PostgresConnector::new(node(&local, &database, &schema, None))?;
         let fixture = Self {
+            _fixture_slot: fixture_slot,
             admin,
             source,
             local,
@@ -196,7 +223,6 @@ impl Fixture {
             ))
             .await?;
         self.source.ensure_system_tables().await?;
-        self.source.connect().await?;
         let db = self.source.connect_dedicated().await?;
         db.batch_execute(&format!(
             "INSERT INTO {}.sync_outbox_meta (id, source_generation) VALUES (1, 7)",
@@ -259,13 +285,13 @@ impl Fixture {
             self.mysql_started = true;
             conn.query_drop(format!("CREATE DATABASE {}", self.database)).await?;
             conn.query_drop(format!("CREATE USER '{}'@'%' IDENTIFIED BY '{APP_PASSWORD}'", self.mysql_role)).await?;
-            conn.query_drop(format!("GRANT SELECT, UPDATE ON {}.* TO '{}'@'%'", self.database, self.mysql_role)).await?;
+            conn.query_drop(format!("GRANT SELECT, UPDATE, DELETE ON {}.* TO '{}'@'%'", self.database, self.mysql_role)).await?;
             conn.query_drop(format!(
                 "CREATE TABLE {}.sync_pipeline_state (
                     pipeline_id VARBINARY(128) NOT NULL, source_node_id VARBINARY(128) NOT NULL,
                     target_node_id VARBINARY(128) NOT NULL, source_generation BIGINT UNSIGNED NOT NULL,
                     lease_epoch BIGINT UNSIGNED NOT NULL, holder_id VARBINARY(128) NOT NULL,
-                    event_id_high_watermark BIGINT UNSIGNED NOT NULL,
+                    event_id_high_watermark BIGINT UNSIGNED NOT NULL, fence_seq BIGINT UNSIGNED NOT NULL,
                     PRIMARY KEY (pipeline_id, source_node_id)
                 ) ENGINE=InnoDB", self.database
             )).await?;
@@ -277,7 +303,7 @@ impl Fixture {
                     PRIMARY KEY (pipeline_id, source_node_id, source_generation, event_id)
                 ) ENGINE=InnoDB", self.database
             )).await?;
-            conn.exec_drop(format!("INSERT INTO {}.sync_pipeline_state VALUES (?, 'pg', 'my', 7, 0, '', 0)", self.database),
+            conn.exec_drop(format!("INSERT INTO {}.sync_pipeline_state VALUES (?, 'pg', 'my', 7, 0, '', 0, 1)", self.database),
                 (&self.database,)).await?;
             Ok::<_, anyhow::Error>(())
         }.await;
@@ -388,10 +414,10 @@ async fn acker_requires_exact_target_completion_and_locked_active_epoch() -> Res
     let mut f = Fixture::new().await?;
     let outcome = async {
         let table = f.simple_table("item").await?;
-        f.triggers()?.install(&table).await?;
+        let capture = f.triggers()?.install(&table).await?;
         let target = f.mysql().await?;
         let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
-        let reader = PgReader::new(&lease, vec![table])?;
+        let reader = PgReader::new(&lease, vec![capture])?;
         let db = f.source.connect_dedicated().await?;
         db.batch_execute("INSERT INTO public.item (id) VALUES (1), (2), (3), (4)")
             .await?;
@@ -425,13 +451,26 @@ async fn acker_requires_exact_target_completion_and_locked_active_epoch() -> Res
         acker.ack_events(&ids[..1]).await?;
         acker.ack_events(&ids[..1]).await?;
         ensure!(acker.pause(ids[0], &pipeline_failure).await.is_err());
+        let observed_attempts = acker.pending_attempts(ids[1]).await?;
         acker
             .schedule_retry(
                 ids[1],
+                observed_attempts,
                 std::time::Duration::from_secs(60),
                 &pipeline_failure,
             )
             .await?;
+        ensure!(matches!(
+            acker
+                .schedule_retry(
+                    ids[1],
+                    observed_attempts,
+                    std::time::Duration::from_secs(60),
+                    &pipeline_failure,
+                )
+                .await,
+            Err(SyncError::ConflictPending(_))
+        ));
         acker.pause(ids[2], &pipeline_failure).await?;
         f.committed_mysql_event(3, true).await?;
         ensure!(acker.ack_events(&ids[2..3]).await.is_err());
@@ -477,6 +516,11 @@ async fn acker_requires_exact_target_completion_and_locked_active_epoch() -> Res
             .query_drop("UPDATE sync_pipeline_state SET lease_epoch = lease_epoch + 1")
             .await?;
         ensure!(acker.pause(ids[2], &pipeline_failure).await.is_err());
+        mysql
+            .query_drop("UPDATE sync_pipeline_state SET lease_epoch = lease_epoch - 1")
+            .await?;
+        ensure!(matches!(reader.poll_pending(&mut lease, 4).await,
+            Err(SyncError::LeaseLost(message)) if message.contains("invalidated")));
         Ok(())
     }
     .await;
@@ -593,7 +637,7 @@ async fn trigger_external_digest_origin_and_rollback() -> Result<()> {
         );
         tx.rollback().await?;
         let tx = writer.transaction().await?;
-        tx.batch_execute(APPLY_CONTEXT).await?;
+        authorize_apply(&tx, "public.item", "INSERT", None, Some(2)).await?;
         ensure!(
             tx.batch_execute(
                 "SET LOCAL bifrost.apply_epoch = '2'; INSERT INTO public.item VALUES (2, NULL)"
@@ -603,12 +647,12 @@ async fn trigger_external_digest_origin_and_rollback() -> Result<()> {
         );
         tx.rollback().await?;
         let tx = writer.transaction().await?;
-        tx.batch_execute(APPLY_CONTEXT).await?;
+        authorize_apply(&tx, "public.item", "INSERT", None, Some(2)).await?;
         tx.batch_execute("INSERT INTO public.item VALUES (2, NULL)")
             .await?;
         tx.commit().await?;
         let tx = writer.transaction().await?;
-        tx.batch_execute(APPLY_CONTEXT).await?;
+        authorize_apply(&tx, "public.item", "INSERT", None, Some(3)).await?;
         tx.batch_execute(
             "SET LOCAL bifrost.applying = 'on';
              INSERT INTO public.item VALUES (3, NULL)",
@@ -696,10 +740,10 @@ async fn reader_revisits_late_ids_and_retries_and_resolves_primary_key_moves() -
     let outcome =
         async {
             let table = f.simple_table("item").await?;
-            f.triggers()?.install(&table).await?;
+            let capture = f.triggers()?.install(&table).await?;
             let target = f.mysql().await?;
             let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
-            let reader = PgReader::new(&lease, vec![table])?;
+            let reader = PgReader::new(&lease, vec![capture])?;
             let mut slow = f.source.connect_dedicated().await?;
             let fast = f.source.connect_dedicated().await?;
             let tx = slow.transaction().await?;
@@ -740,10 +784,10 @@ async fn reader_verifies_external_bytes_and_rejects_replacement_or_corrupt_evide
     let mut f = Fixture::new().await?;
     let outcome = async {
         let table = f.simple_table("item").await?;
-        f.triggers()?.install(&table).await?;
+        let capture = f.triggers()?.install(&table).await?;
         let target = f.mysql().await?;
         let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
-        let reader = PgReader::new(&lease, vec![table])?;
+        let reader = PgReader::new(&lease, vec![capture])?;
         let db = f.source.connect_dedicated().await?;
         let bytes = vec![0xf0_u8; 70_000];
         db.execute("INSERT INTO public.item VALUES (1, $1)", &[&bytes]).await?;
@@ -774,7 +818,7 @@ async fn reader_verifies_external_bytes_and_rejects_replacement_or_corrupt_evide
         ensure!(staging.is_empty());
         let mut writer = f.app_connector(&f.apply_role)?.connect_dedicated().await?;
         let tx = writer.transaction().await?;
-        tx.batch_execute(APPLY_CONTEXT).await?;
+        authorize_apply(&tx, "public.item", "UPDATE", Some(1), Some(1)).await?;
         tx.batch_execute("SET LOCAL bifrost.applying = 'on'; UPDATE public.item SET data = data WHERE id = 1").await?;
         tx.commit().await?;
         ensure!(reader.poll_pending(&mut lease, 5).await?.len() == 1);
@@ -803,10 +847,10 @@ async fn reader_preserves_distinct_peer_wire_images_for_both_keys() -> Result<()
     let mut f = Fixture::new().await?;
     let outcome = async {
         let table = f.simple_table("item").await?;
-        f.triggers()?.install(&table).await?;
+        let capture = f.triggers()?.install(&table).await?;
         let mysql = f.mysql().await?;
         let mut lease = PgLease::acquire(&f.source, &mysql, f.scope()).await?;
-        let reader = PgReader::new(&lease, vec![table.clone()])?;
+        let reader = PgReader::new(&lease, vec![capture])?;
         let db = f.source.connect_dedicated().await?;
         db.batch_execute("INSERT INTO public.item (id) VALUES (1)").await?;
         let mut expected = Vec::new();
@@ -849,6 +893,304 @@ async fn reader_preserves_distinct_peer_wire_images_for_both_keys() -> Result<()
         db.batch_execute(&format!("UPDATE {}.sync_outbox SET new_peer_row_payload = '\\x00' WHERE id = 2", f.schema)).await?;
         let wrong_digest = reader.poll_pending(&mut lease, 2).await.unwrap_err();
         ensure!(wrong_digest.to_string().contains("peer digest does not match"));
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn reader_uses_verified_order_and_rejects_reinstallation_with_swapped_columns() -> Result<()>
+{
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let db = f.source.connect_dedicated().await?;
+        db.batch_execute("CREATE TABLE public.layout (id bigint PRIMARY KEY, left_text text, right_text text)").await?;
+        let table = mapping("layout", &[
+            ("id", RowTypeTag::I64), ("left_text", RowTypeTag::Text), ("right_text", RowTypeTag::Text),
+        ], &["id"], 64);
+        let manager = f.triggers()?;
+        let capture = manager.install(&table).await?;
+        let mut edited = table.clone();
+        edited.columns.swap(1, 2);
+        ensure!(edited.fingerprint == table.fingerprint);
+        ensure!(manager.verify(&edited).await.is_err());
+        let mysql = f.mysql().await?;
+        let mut lease = PgLease::acquire(&f.source, &mysql, f.scope()).await?;
+        let reader = PgReader::new(&lease, vec![capture])?;
+        db.batch_execute("INSERT INTO public.layout VALUES (1, 'left', 'right')").await?;
+        let events = reader.poll_pending(&mut lease, 1).await?;
+        let changes = reader.resolve_event(&mut lease, &events[0]).await?;
+        ensure!(changes[0].change.values["left_text"] == SyncValue::String("left".into()));
+        ensure!(changes[0].change.values["right_text"] == SyncValue::String("right".into()));
+        manager.uninstall(&table).await?;
+        ensure!(reader.poll_pending(&mut lease, 1).await.is_err());
+        ensure!(matches!(manager.install(&edited).await, Err(SyncError::SchemaMismatch(message)) if message.contains("active generation")));
+        manager.install(&table).await?;
+        ensure!(reader.poll_pending(&mut lease, 1).await? == events);
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn trigger_refuses_unknown_statement_trigger_and_scopes_inbound_table_and_keys() -> Result<()>
+{
+    let f = Fixture::new().await?;
+    let outcome = async {
+        let a = f.simple_table("item_a").await?;
+        let b = f.simple_table("item_b").await?;
+        let manager = f.triggers()?;
+        manager.install(&b).await?;
+        let db = f.source.connect_dedicated().await?;
+        let stmt = "CREATE TRIGGER business_stmt AFTER INSERT ON public.item_a
+            FOR EACH STATEMENT EXECUTE FUNCTION public.write_b()";
+        db.batch_execute(
+            "CREATE FUNCTION public.write_b() RETURNS trigger LANGUAGE plpgsql AS
+                'BEGIN INSERT INTO public.item_b (id) VALUES (1); RETURN NEW; END'"
+        ).await?;
+        db.batch_execute(stmt).await?;
+        ensure!(matches!(manager.inspect(&a).await?, PgTriggerStatus::Conflict(message) if message.contains("business_stmt")));
+        ensure!(manager.install(&a).await.is_err());
+        db.batch_execute("DROP TRIGGER business_stmt ON public.item_a").await?;
+        manager.install(&a).await?;
+        let mut writer = f.app_connector(&f.apply_role)?.connect_dedicated().await?;
+        let tx = writer.transaction().await?;
+        authorize_apply(&tx, "public.item_a", "INSERT", None, Some(1)).await?;
+        tx.batch_execute("SET LOCAL bifrost.applying = 'on'").await?;
+        let wrong_key = tx.batch_execute("INSERT INTO public.item_a (id) VALUES (2)").await.unwrap_err();
+        ensure!(wrong_key.as_db_error().is_some_and(|error| error.message().contains("statement keys")));
+        tx.rollback().await?;
+
+        let tx = writer.transaction().await?;
+        authorize_apply(&tx, "public.item_a", "INSERT", None, Some(1)).await?;
+        tx.batch_execute("SET LOCAL bifrost.applying = 'on'").await?;
+        ensure!(tx.batch_execute("INSERT INTO public.item_b (id) VALUES (1)").await.is_err());
+        tx.rollback().await?;
+
+        db.batch_execute(stmt).await?;
+        ensure!(manager.verify(&a).await.is_err());
+        let tx = writer.transaction().await?;
+        authorize_apply(&tx, "public.item_a", "INSERT", None, Some(1)).await?;
+        tx.batch_execute("SET LOCAL bifrost.applying = 'on'").await?;
+        let unknown = tx.batch_execute("INSERT INTO public.item_a (id) VALUES (1)").await.unwrap_err();
+        ensure!(unknown.as_db_error().is_some_and(|error| error.message().contains("unmanaged statement trigger")));
+        tx.rollback().await?;
+        db.batch_execute("DROP TRIGGER business_stmt ON public.item_a;
+            CREATE TRIGGER business_row BEFORE INSERT ON public.item_a
+                FOR EACH ROW EXECUTE FUNCTION public.write_b()").await?;
+        let tx = writer.transaction().await?;
+        authorize_apply(&tx, "public.item_a", "INSERT", None, Some(1)).await?;
+        tx.batch_execute("SET LOCAL bifrost.applying = 'on'").await?;
+        let nested = tx.batch_execute("INSERT INTO public.item_a (id) VALUES (1)").await.unwrap_err();
+        ensure!(nested.as_db_error().is_some_and(|error| error.message().contains("valid transaction origin")));
+        tx.rollback().await?;
+        for relation in ["public.item_a".to_owned(), "public.item_b".to_owned(), format!("{}.sync_outbox", f.schema)] {
+            let count: i64 = db.query_one(&format!("SELECT COUNT(*) FROM {relation}"), &[]).await?.get(0);
+            ensure!(count == 0);
+        }
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn trigger_rejects_the_registered_login_after_role_rename() -> Result<()> {
+    let f = Fixture::new().await?;
+    let outcome = async {
+        let table = f.simple_table("item").await?;
+        f.triggers()?.install(&table).await?;
+        let db = f.source.connect_dedicated().await?;
+        let mut writer = f.app_connector(&f.apply_role)?.connect_dedicated().await?;
+        let renamed = format!("{}_new", f.apply_role);
+        db.batch_execute(&format!("ALTER ROLE {} RENAME TO {renamed}", f.apply_role))
+            .await?;
+        let result = async {
+            ensure!(
+                writer
+                    .query_one("SELECT session_user::text", &[])
+                    .await?
+                    .get::<_, &str>(0)
+                    == renamed
+            );
+            let tx = writer.transaction().await?;
+            authorize_apply(&tx, "public.item", "INSERT", None, Some(1)).await?;
+            tx.batch_execute("SET LOCAL bifrost.applying = 'on'")
+                .await?;
+            let error = tx
+                .batch_execute("INSERT INTO public.item (id) VALUES (1)")
+                .await
+                .unwrap_err();
+            ensure!(
+                error
+                    .as_db_error()
+                    .is_some_and(|error| error.message().contains("sync login"))
+            );
+            tx.rollback().await?;
+            Ok(())
+        }
+        .await;
+        db.batch_execute(&format!("ALTER ROLE {renamed} RENAME TO {}", f.apply_role))
+            .await?;
+        result
+    }
+    .await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn capture_rejects_out_of_range_mysql_numeric_and_temporal_values() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let db = f.source.connect_dedicated().await?;
+        let manager = f.triggers()?;
+        for (name, sql_type, wire_type) in [
+            ("unbounded", "numeric", RowTypeTag::Decimal),
+            ("too_wide", "numeric(29,8)", RowTypeTag::Decimal),
+            ("negative_scale", "numeric(8,-1)", RowTypeTag::Decimal),
+            ("excess_scale", "numeric(8,9)", RowTypeTag::Decimal),
+            ("unsigned_scale", "numeric(20,1)", RowTypeTag::U64),
+        ] {
+            db.batch_execute(&format!("CREATE TABLE public.{name} (id bigint PRIMARY KEY, amount {sql_type})")).await?;
+            let bad = mapping(name, &[("id", RowTypeTag::I64), ("amount", wire_type)], &["id"], 64);
+            ensure!(matches!(manager.install(&bad).await, Err(SyncError::SchemaMismatch(_))));
+        }
+        db.batch_execute("CREATE TABLE public.ranges (
+            id bigint PRIMARY KEY, d numeric(28,8), u numeric(20,0),
+            da date, dt timestamp, ts timestamptz
+        )").await?;
+        let table = mapping("ranges", &[
+            ("id", RowTypeTag::I64), ("d", RowTypeTag::Decimal), ("u", RowTypeTag::U64),
+            ("da", RowTypeTag::Date), ("dt", RowTypeTag::DateTime), ("ts", RowTypeTag::Timestamp),
+        ], &["id"], 64);
+        let capture = manager.install(&table).await?;
+        db.batch_execute("INSERT INTO public.ranges VALUES
+            (1, 99999999999999999999.99999999, 18446744073709551615, '9999-12-31', '9999-12-31 23:59:59', to_timestamp(2147483647)),
+            (2, 0, 0, '1000-01-01', '1000-01-01 00:00:00', to_timestamp(1))").await?;
+        for overflow in [
+            "d = 'NaN'", "u = -1", "u = 18446744073709551616",
+            "da = '0999-12-31'", "da = '10000-01-01'", "da = 'infinity'",
+            "dt = '0999-12-31 23:59:59'", "dt = '10000-01-01'", "dt = '2026-12-07 00:00:00.5'",
+            "ts = to_timestamp(0)", "ts = to_timestamp(2147483648)",
+            "ts = to_timestamp(100.1)", "ts = 'infinity'",
+        ] {
+            let result = db.batch_execute(&format!("UPDATE public.ranges SET {overflow} WHERE id = 1")).await;
+            ensure!(result.is_err(), "accepted out-of-range value {overflow}");
+        }
+        let mysql = f.mysql().await?;
+        let mut lease = PgLease::acquire(&f.source, &mysql, f.scope()).await?;
+        let reader = PgReader::new(&lease, vec![capture])?;
+        let events = reader.poll_pending(&mut lease, 8).await?;
+        ensure!(events.len() == 2);
+        for event in &events {
+            ensure!(reader.resolve_event(&mut lease, event).await?.len() == 1);
+        }
+        db.batch_execute(&format!("UPDATE {}.sync_outbox SET new_row_payload =
+            set_byte(new_row_payload, octet_length(new_row_payload) - 1, 56) WHERE id = 1", f.schema)).await?;
+        let damaged = reader.poll_pending(&mut lease, 1).await?.pop().unwrap();
+        ensure!(matches!(reader.resolve_event(&mut lease, &damaged).await,
+            Err(SyncError::PayloadVerificationFailed(message)) if message.contains("MySQL timestamp range")));
+        db.batch_execute(&format!(
+            "UPDATE {}.sync_outbox SET new_row_payload = overlay(
+                set_byte(new_row_payload, octet_length(new_row_payload) - 1, 55)
+                PLACING convert_to('10000000000000000000000000000', 'UTF8')
+                FROM position(convert_to('99999999999999999999.99999999', 'UTF8') IN new_row_payload)
+                FOR 29) WHERE id = 1", f.schema,
+        )).await?;
+        let damaged = reader.poll_pending(&mut lease, 1).await?.pop().unwrap();
+        ensure!(matches!(reader.resolve_event(&mut lease, &damaged).await,
+            Err(SyncError::PayloadVerificationFailed(message)) if message.contains("MySQL mapping precision")));
+
+        db.batch_execute("ALTER TABLE public.ranges ALTER COLUMN d TYPE numeric(29,8)").await?;
+        ensure!(manager.verify(&table).await.is_err());
+        ensure!(reader.poll_pending(&mut lease, 8).await.is_err());
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+async fn prepare_cleanup_fixture(f: &mut Fixture) -> Result<(PgLease, MySql55Connector)> {
+    let table = f.simple_table("item").await?;
+    f.triggers()?.install(&table).await?;
+    let mysql = f.mysql().await?;
+    let mut lease = PgLease::acquire(&f.source, &mysql, f.scope()).await?;
+    let db = f.source.connect_dedicated().await?;
+    db.batch_execute("INSERT INTO public.item (id) VALUES (1), (2), (3), (4), (5)")
+        .await?;
+    let mut acker = PgAcker::new(&mut lease);
+    let events = [1, 3, 5].map(|event_id| EventIdentity {
+        source_generation: 7,
+        event_id,
+    });
+    for event in &events {
+        f.committed_mysql_event(event.event_id, true).await?;
+    }
+    acker.ack_events(&events).await?;
+    acker
+        .pause(
+            EventIdentity {
+                source_generation: 7,
+                event_id: 2,
+            },
+            &SyncError::ConflictPending("fixture paused".into()),
+        )
+        .await?;
+    db.batch_execute(&format!(
+        "UPDATE {}.sync_outbox SET acked_at = now() - INTERVAL '10 days' WHERE id IN (1, 5)",
+        f.schema
+    ))
+    .await?;
+    let mut connection = mysql.get_conn().await?;
+    connection
+        .query_drop("UPDATE sync_pipeline_state SET event_id_high_watermark = 5")
+        .await?;
+    drop(connection);
+    Ok((lease, mysql))
+}
+
+#[tokio::test]
+async fn gap04_deletes_exact_mysql_then_pg_acks_and_keeps_the_maximum_id() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let (mut lease, target) = prepare_cleanup_fixture(&mut f).await?;
+        let mut acker = PgAcker::new(&mut lease);
+        let candidates = acker.select_pg_mysql_purge_candidates(7, 20).await?;
+        ensure!(candidates.event_ids() == [1] && candidates.protected_max_id() == Some(5));
+        ensure!(candidates.target_endpoint().database_name() == f.database);
+        f.committed_mysql_event(1, false).await?;
+        ensure!(matches!(acker.purge_mysql_applied_events(candidates.proof()).await, Err(SyncError::ConflictPending(_))));
+
+        let mut other = Fixture::new().await?;
+        let wrong_receipt = async {
+            let (mut lease, _) = prepare_cleanup_fixture(&mut other).await?;
+            let mut acker = PgAcker::new(&mut lease);
+            let candidates = acker.select_pg_mysql_purge_candidates(7, 20).await?;
+            Ok(acker.purge_mysql_applied_events(candidates.proof()).await?)
+        }.await;
+        let wrong_receipt = other.finish(wrong_receipt).await?;
+        ensure!(wrong_receipt.event_ids() == [1] && wrong_receipt.deleted_applied_rows() == 1);
+        ensure!(matches!(acker.purge_pg_mysql_outbox_acked(&wrong_receipt).await,
+            Err(SyncError::LeaseLost(message)) if message.contains("different MySQL target endpoint")));
+
+        f.committed_mysql_event(1, true).await?;
+        let db = f.source.connect_dedicated().await?;
+        let rows_sql = format!("SELECT id, status FROM {}.sync_outbox ORDER BY id", f.schema);
+        ensure!(db.query(&rows_sql, &[]).await?.len() == 5);
+        let receipt = acker.purge_mysql_applied_events(candidates.proof()).await?;
+        ensure!(receipt.event_ids() == [1] && receipt.deleted_applied_rows() == 1);
+        let mut mysql = target.get_conn().await?;
+        let actual_ids: Vec<u64> = mysql.query("SELECT event_id FROM sync_applied_events ORDER BY event_id").await?;
+        ensure!(actual_ids == [3, 5]);
+        ensure!(db.query(&rows_sql, &[]).await?.len() == 5);
+        let replay = acker.purge_mysql_applied_events(candidates.proof()).await?;
+        ensure!(replay.event_ids() == [1] && replay.deleted_applied_rows() == 0);
+        ensure!(acker.purge_pg_mysql_outbox_acked(&replay).await? == 1);
+        ensure!(acker.purge_pg_mysql_outbox_acked(&receipt).await? == 0);
+        let remaining = db.query(&rows_sql, &[]).await?;
+        ensure!(remaining.iter().map(|row| (row.get::<_, i64>(0), row.get::<_, i16>(1)))
+            .eq([(2, 3), (3, 1), (4, 0), (5, 1)]));
+        let source_high: String = db.query_one(&format!("SELECT high_water_mark::text FROM {}.sync_outbox_meta", f.schema), &[]).await?.get(0);
+        let target_high: Option<u64> = mysql.query_first("SELECT event_id_high_watermark FROM sync_pipeline_state").await?;
+        ensure!(source_high == "5" && target_high == Some(5));
         Ok(())
     }.await;
     f.finish(outcome).await

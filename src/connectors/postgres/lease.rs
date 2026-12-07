@@ -13,11 +13,14 @@ use crate::core::{
 };
 
 use super::{
-    PgDedicatedConnection, PostgresConnector,
+    MySqlEndpointIdentity, PgCoordinatedCleanup, PgDedicatedConnection, PostgresConnector,
     outbox::PgSourceScope,
     pg_pipeline_advisory_lock_key,
     pool::run_pg,
-    schema::{OUTBOX_META_TABLE, OUTBOX_TABLE, parse_u64_numeric, quote_qualified_pg_table},
+    schema::{
+        OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, parse_u64_numeric,
+        quote_qualified_pg_table,
+    },
     trigger::verify_outbox_owner,
 };
 
@@ -27,7 +30,7 @@ const LOCK_PRESENT: &str = "SELECT pg_backend_pid(), EXISTS (
           AND pid = pg_backend_pid() AND granted AND classid = $1 AND objid = $2 AND objsubid = 1
     )";
 const MYSQL_LOCK_FENCE: &str =
-    "SELECT source_generation, lease_epoch, holder_id, event_id_high_watermark
+    "SELECT source_generation, lease_epoch, holder_id, event_id_high_watermark, fence_seq
      FROM sync_pipeline_state WHERE pipeline_id = ? AND source_node_id = ?
        AND BINARY pipeline_id = BINARY ? AND BINARY source_node_id = BINARY ?
        AND BINARY target_node_id = BINARY ? FOR UPDATE";
@@ -35,7 +38,10 @@ const MYSQL_LOCK_FENCE: &str =
 /// An active lease owns a single non-pooled backend. The connection is private and never reconnects.
 pub struct PgLease {
     connection: Option<PgDedicatedConnection>,
+    source: PostgresConnector,
     mysql: MySql55Connector,
+    mysql_endpoint: MySqlEndpointIdentity,
+    mysql_fence_seq: i64,
     schema: String,
     scope: PgSourceScope,
     context: ApplyContext,
@@ -75,6 +81,8 @@ impl PgLease {
         )
         .await?;
         let existing = read_mysql_fence(&mut target_tx, mysql_deadline, &scope).await?;
+        let mysql_endpoint =
+            read_mysql_endpoint(&mut target_tx, mysql_deadline, &scope.peer_node_id).await?;
         if existing.generation != scope.source_generation {
             return Err(lost(
                 "MySQL target and PostgreSQL source are in different generations",
@@ -97,12 +105,7 @@ impl PgLease {
                 "PostgreSQL outbox maximum is below the MySQL committed high watermark",
             ));
         }
-        run_pg(
-            deadline,
-            "commit PostgreSQL lease continuity check",
-            source_tx.commit(),
-        )
-        .await?;
+        mirror_source_fence(&source_tx, deadline, &schema, &scope, next, &holder).await?;
         run_mysql(
             mysql_deadline,
             "issue new MySQL lease epoch",
@@ -127,14 +130,20 @@ impl PgLease {
                 "MySQL lease takeover did not update the locked fence row",
             ));
         }
-        verify_pg_lock(&*connection, deadline, pid, key).await?;
+        verify_pg_lock(&source_tx, deadline, pid, key).await?;
         run_mysql(
             mysql_deadline,
             "commit new MySQL lease epoch",
             target_tx.commit(),
         )
         .await?;
-        verify_pg_lock(&*connection, deadline, pid, key).await?;
+        verify_pg_lock(&source_tx, deadline, pid, key).await?;
+        run_pg(
+            deadline,
+            "commit PostgreSQL source lease fence",
+            source_tx.commit(),
+        )
+        .await?;
 
         let context = ApplyContext {
             scope: EventScope {
@@ -146,7 +155,10 @@ impl PgLease {
         };
         Ok(Self {
             connection: Some(connection),
+            source: source.clone(),
             mysql: target.clone(),
+            mysql_endpoint,
+            mysql_fence_seq: existing.fence_seq,
             schema,
             scope,
             context,
@@ -172,8 +184,14 @@ impl PgLease {
         &self.holder
     }
 
-    /// Queries pg_locks instead of reacquiring a reentrant advisory lock.
+    /// Verifies both ends of the lease. pg_locks confirms the original session lock.
     pub async fn heartbeat(&mut self) -> SyncResult<()> {
+        self.pg_heartbeat().await?;
+        self.target_heartbeat().await?;
+        self.pg_heartbeat().await
+    }
+
+    async fn pg_heartbeat(&mut self) -> SyncResult<()> {
         let connection = self
             .connection
             .as_ref()
@@ -186,7 +204,7 @@ impl PgLease {
         )
         .await
         {
-            self.connection.take();
+            self.invalidate();
             return Err(error);
         }
         Ok(())
@@ -205,16 +223,18 @@ impl PgLease {
             ));
         }
         self.heartbeat().await?;
-        self.target_heartbeat().await?;
         tokio::pin!(operation);
         loop {
             tokio::select! {
                 result = &mut operation => {
+                    if matches!(result, Err(SyncError::LeaseLost(_))) {
+                        self.invalidate();
+                        return result;
+                    }
                     self.heartbeat().await?;
-                    self.target_heartbeat().await?;
                     return result;
                 }
-                () = tokio::time::sleep(heartbeat_interval) => self.heartbeat().await?,
+                () = tokio::time::sleep(heartbeat_interval) => self.pg_heartbeat().await?,
             }
         }
     }
@@ -234,12 +254,13 @@ impl PgLease {
         }
         .await;
         if result.is_err() {
-            self.connection.take();
+            self.invalidate();
         }
         result
     }
 
     pub async fn source_watermark(&mut self) -> SyncResult<OutboxWatermark> {
+        self.heartbeat().await?;
         let scope = self.scope.clone();
         let schema = self.schema.clone();
         let (tx, deadline) = self
@@ -259,7 +280,9 @@ impl PgLease {
         &mut self,
         isolation: IsolationLevel,
     ) -> SyncResult<(Transaction<'_>, Duration)> {
-        self.heartbeat().await?;
+        // The reader checks both endpoints first. Source writers already hold the
+        // MySQL row lock, and a second checkout of that fence would self-deadlock.
+        self.pg_heartbeat().await?;
         let connection = self
             .connection
             .as_mut()
@@ -279,8 +302,15 @@ impl PgLease {
         Ok((tx, deadline))
     }
 
-    pub(crate) async fn mysql_connection(&self) -> SyncResult<mysql_async::Conn> {
-        self.mysql.get_conn().await
+    pub(crate) async fn mysql_connection(&mut self) -> SyncResult<mysql_async::Conn> {
+        if self.connection.is_none() {
+            return Err(lost("PG lease was invalidated"));
+        }
+        let result = self.mysql.get_conn().await;
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
     }
 
     pub(crate) fn mysql_timeout(&self) -> Duration {
@@ -288,18 +318,123 @@ impl PgLease {
     }
 
     /// Revalidates the exact persistent target fence on a system-owned transaction.
-    pub(crate) async fn lock_mysql_fence(&self, tx: &mut MySqlTransaction<'_>) -> SyncResult<()> {
-        let row = read_mysql_fence(tx, self.mysql_timeout(), &self.scope).await?;
-        if row.generation != self.scope.source_generation
-            || row.epoch != self.context.lease_epoch.0
-            || row.holder != self.holder
-        {
-            return Err(lost(
-                "MySQL target transaction has a stale generation, epoch or holder",
-            ));
+    pub(crate) async fn lock_mysql_fence(
+        &mut self,
+        tx: &mut MySqlTransaction<'_>,
+    ) -> SyncResult<i64> {
+        if self.connection.is_none() {
+            return Err(lost("PG lease was invalidated"));
         }
-        Ok(())
+        let result = async {
+            let deadline = self.mysql_timeout();
+            let row = read_mysql_fence(tx, deadline, &self.scope).await?;
+            if row.generation != self.scope.source_generation
+                || row.epoch != self.context.lease_epoch.0
+                || row.holder != self.holder || row.fence_seq != self.mysql_fence_seq
+            {
+                return Err(lost("MySQL target transaction has a stale generation, epoch, holder or fence sequence"));
+            }
+            if read_mysql_endpoint(tx, deadline, &self.scope.peer_node_id).await? != self.mysql_endpoint {
+                return Err(lost("MySQL target connection has a different physical endpoint"));
+            }
+            Ok(row.fence_seq)
+        }.await;
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
     }
+
+    pub(crate) fn mysql_endpoint(&self) -> &MySqlEndpointIdentity {
+        &self.mysql_endpoint
+    }
+
+    pub(crate) fn cleanup(&self) -> PgCoordinatedCleanup {
+        self.source.cleanup()
+    }
+
+    pub(crate) async fn cleanup_connection(&mut self) -> SyncResult<&mut PgDedicatedConnection> {
+        self.pg_heartbeat().await?;
+        self.connection
+            .as_mut()
+            .ok_or_else(|| lost("PG lease was invalidated"))
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.connection.take();
+    }
+}
+
+async fn mirror_source_fence(
+    tx: &Transaction<'_>,
+    deadline: Duration,
+    schema: &str,
+    scope: &PgSourceScope,
+    epoch: u64,
+    holder: &str,
+) -> SyncResult<()> {
+    let epoch = i64::try_from(epoch)
+        .map_err(|_| lost("MySQL lease epoch exceeds the PostgreSQL fence range"))?;
+    let state = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
+    let generation = scope.source_generation.to_string();
+    let rows = run_pg(
+        deadline,
+        "mirror the MySQL epoch in the PostgreSQL source cleanup fence",
+        tx.execute(
+            &format!(
+                "INSERT INTO {state} AS active
+            (pipeline_id, source_node_id, target_node_id, source_generation, lease_epoch, holder_id)
+            VALUES ($1,$2,$3,$4::text::numeric,$5,$6)
+            ON CONFLICT (pipeline_id,source_node_id) DO UPDATE
+                SET lease_epoch = EXCLUDED.lease_epoch, holder_id = EXCLUDED.holder_id,
+                    fence_seq = active.fence_seq + 1, updated_at = clock_timestamp()
+                WHERE active.source_generation = EXCLUDED.source_generation
+                  AND active.target_node_id = EXCLUDED.target_node_id
+                  AND active.lease_epoch < EXCLUDED.lease_epoch"
+            ),
+            &[
+                &scope.pipeline_id,
+                &scope.source_node_id,
+                &scope.peer_node_id,
+                &generation,
+                &epoch,
+                &holder,
+            ],
+        ),
+    )
+    .await?;
+    if rows != 1 {
+        return Err(lost(
+            "PostgreSQL source cleanup fence disagrees with MySQL takeover",
+        ));
+    }
+    Ok(())
+}
+
+async fn read_mysql_endpoint(
+    tx: &mut MySqlTransaction<'_>,
+    deadline: Duration,
+    node: &str,
+) -> SyncResult<MySqlEndpointIdentity> {
+    let (database, server_id): (Option<String>, u64) = run_mysql(
+        deadline,
+        "observe the locked MySQL endpoint",
+        tx.query_first("SELECT DATABASE(), CAST(@@GLOBAL.server_id AS UNSIGNED)"),
+    )
+    .await?
+    .ok_or_else(|| lost("MySQL endpoint identity was unavailable"))?;
+    let database = database
+        .filter(|database| Some(database.as_str()) == tx.opts().db_name())
+        .ok_or_else(|| lost("MySQL endpoint database differs from its connection configuration"))?;
+    // MySQL's managed schema is the actual database used by its unqualified ledgers.
+    MySqlEndpointIdentity::from_live_tx(
+        server_id,
+        tx.opts().ip_or_hostname().to_owned(),
+        tx.opts().tcp_port(),
+        database.clone(),
+        database,
+        node.to_owned(),
+    )
 }
 
 struct MySqlFenceRow {
@@ -307,6 +442,7 @@ struct MySqlFenceRow {
     epoch: u64,
     holder: String,
     high_watermark: u64,
+    fence_seq: i64,
 }
 
 async fn read_mysql_fence(
@@ -314,10 +450,10 @@ async fn read_mysql_fence(
     deadline: Duration,
     scope: &PgSourceScope,
 ) -> SyncResult<MySqlFenceRow> {
-    let (generation, epoch, holder, high_watermark) = run_mysql(
+    let (generation, epoch, holder, high_watermark, fence_seq) = run_mysql(
         deadline,
         "lock MySQL reverse-direction fence",
-        tx.exec_first::<(u64, u64, String, u64), _, _>(
+        tx.exec_first::<(u64, u64, String, u64, u64), _, _>(
             MYSQL_LOCK_FENCE,
             (
                 &scope.pipeline_id,
@@ -331,11 +467,16 @@ async fn read_mysql_fence(
     .await?
     .ok_or_else(|| lost("MySQL target has no configured reverse-direction fence"))?;
     verify_innodb_fence(tx, deadline).await?;
+    let fence_seq = i64::try_from(fence_seq)
+        .ok()
+        .filter(|&value| value > 0)
+        .ok_or_else(|| lost("MySQL target has an invalid fence sequence"))?;
     Ok(MySqlFenceRow {
         generation,
         epoch,
         holder,
         high_watermark,
+        fence_seq,
     })
 }
 

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -25,10 +25,13 @@ use crate::core::{
 
 use super::{
     lease::PgLease,
-    outbox::{MAX_INLINE_ROW, PgCaptureTable, PgSourceScope, ROW_STATE_TABLE, config_error},
+    outbox::{
+        MAX_INLINE_ROW, MYSQL_DATE_YEARS, MYSQL_DECIMAL_PRECISION, MYSQL_TIMESTAMP_SECONDS,
+        PgCaptureTable, PgSourceScope, ROW_STATE_TABLE, config_error,
+    },
     pool::run_pg,
     schema::{OUTBOX_TABLE, quote_pg_identifier, quote_qualified_pg_table},
-    trigger::inspect_capture_relation,
+    trigger::PgVerifiedCapture,
 };
 
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -49,15 +52,22 @@ const WIRE_BOUNDS: &[(&str, usize)] = &[
 pub struct PgReader {
     schema: String,
     scope: PgSourceScope,
-    tables: HashMap<String, PgCaptureTable>,
+    tables: HashMap<String, PgVerifiedCapture>,
 }
 
 impl PgReader {
-    pub fn new(lease: &PgLease, tables: Vec<PgCaptureTable>) -> SyncResult<Self> {
+    pub fn new(lease: &PgLease, tables: Vec<PgVerifiedCapture>) -> SyncResult<Self> {
         let mut mappings = HashMap::new();
         for table in tables {
-            table.validate()?;
-            if mappings.insert(table.mapping_name.clone(), table).is_some() {
+            if !table.matches_source(lease.managed_schema(), lease.scope()) {
+                return Err(config_error(
+                    "verified capture belongs to a different PostgreSQL source",
+                ));
+            }
+            if mappings
+                .insert(table.table().mapping_name.clone(), table)
+                .is_some()
+            {
                 return Err(config_error("duplicate PostgreSQL source mapping"));
             }
         }
@@ -80,9 +90,13 @@ impl PgReader {
         limit: usize,
     ) -> SyncResult<Vec<OutboxEvent>> {
         self.verify_lease(lease)?;
+        lease.heartbeat().await?;
         let (tx, timeout) = lease
             .source_transaction(IsolationLevel::ReadCommitted)
             .await?;
+        for capture in self.tables.values() {
+            capture.verify_in(&tx, timeout).await?;
+        }
         let outbox = self.outbox()?;
         let size = WIRE_BOUNDS
             .iter()
@@ -118,6 +132,7 @@ impl PgReader {
         requested: &OutboxEvent,
     ) -> SyncResult<Vec<EventChangeMapping>> {
         self.verify_lease(lease)?;
+        lease.heartbeat().await?;
         let (tx, timeout) = lease
             .source_transaction(IsolationLevel::RepeatableRead)
             .await?;
@@ -215,6 +230,7 @@ impl PgReader {
         staging: &mut (dyn Write + Send),
     ) -> SyncResult<()> {
         self.verify_lease(lease)?;
+        lease.heartbeat().await?;
         let (tx, timeout) = lease
             .source_transaction(IsolationLevel::RepeatableRead)
             .await?;
@@ -265,13 +281,6 @@ impl PgReader {
             ));
         }
         let relation = table.qualified_table()?;
-        run_pg(
-            timeout,
-            "pin PostgreSQL source table during external read",
-            tx.batch_execute(&format!("LOCK TABLE ONLY {relation} IN ACCESS SHARE MODE")),
-        )
-        .await?;
-        inspect_capture_relation(tx, timeout, table).await?;
         let state = quote_qualified_pg_table(self.schema(), ROW_STATE_TABLE)?;
         let digest = image.digest(table_limits(table))?;
         let current = run_pg(timeout, "verify PostgreSQL row state version and image",
@@ -368,6 +377,8 @@ impl PgReader {
         )
         .await?
         .ok_or_else(|| invalid("requested PostgreSQL event was removed"))?;
+        let capture = self.capture(row.get(4))?;
+        capture.verify_in(tx, timeout).await?;
         self.decode_event(&row)
     }
 
@@ -470,6 +481,10 @@ impl PgReader {
     }
 
     fn mapping(&self, name: &str) -> SyncResult<&PgCaptureTable> {
+        self.capture(name).map(PgVerifiedCapture::table)
+    }
+
+    fn capture(&self, name: &str) -> SyncResult<&PgVerifiedCapture> {
         self.tables.get(name).ok_or_else(|| {
             SyncError::SchemaMismatch(format!("unmapped PostgreSQL source table {name:?}"))
         })
@@ -741,21 +756,47 @@ fn decode_value(tag: RowTypeTag, raw: &[u8]) -> SyncResult<SyncValue> {
             }
             SyncValue::F64(value)
         }
-        RowTypeTag::Decimal => SyncValue::Decimal(
-            Decimal::from_str_exact(text).map_err(|_| invalid("invalid PostgreSQL decimal"))?,
-        ),
-        RowTypeTag::Date => SyncValue::NaiveDate(
-            NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                .map_err(|_| invalid("invalid PostgreSQL date"))?,
-        ),
-        RowTypeTag::DateTime => SyncValue::NaiveDateTime(
-            NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
-                .map_err(|_| invalid("invalid PostgreSQL datetime"))?,
-        ),
-        RowTypeTag::Timestamp => SyncValue::DateTime(
-            DateTime::<Utc>::from_timestamp(parse(text)?, 0)
-                .ok_or_else(|| invalid("invalid PostgreSQL timestamp"))?,
-        ),
+        RowTypeTag::Decimal => {
+            let decimal =
+                Decimal::from_str_exact(text).map_err(|_| invalid("invalid PostgreSQL decimal"))?;
+            let precision = MYSQL_DECIMAL_PRECISION as u32;
+            if decimal.mantissa().unsigned_abs() >= 10_u128.pow(precision)
+                || decimal.scale() > precision
+            {
+                return Err(invalid(
+                    "PostgreSQL decimal exceeds MySQL mapping precision",
+                ));
+            }
+            SyncValue::Decimal(decimal)
+        }
+        RowTypeTag::Date => {
+            let date = NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .map_err(|_| invalid("invalid PostgreSQL date"))?;
+            if !MYSQL_DATE_YEARS.contains(&date.year()) {
+                return Err(invalid("PostgreSQL date exceeds MySQL date range"));
+            }
+            SyncValue::NaiveDate(date)
+        }
+        RowTypeTag::DateTime => {
+            let time = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+                .map_err(|_| invalid("invalid PostgreSQL datetime"))?;
+            if !MYSQL_DATE_YEARS.contains(&time.year()) {
+                return Err(invalid("PostgreSQL datetime exceeds MySQL datetime range"));
+            }
+            SyncValue::NaiveDateTime(time)
+        }
+        RowTypeTag::Timestamp => {
+            let seconds = parse(text)?;
+            if !MYSQL_TIMESTAMP_SECONDS.contains(&seconds) {
+                return Err(invalid(
+                    "PostgreSQL timestamp exceeds MySQL timestamp range",
+                ));
+            }
+            SyncValue::DateTime(
+                DateTime::<Utc>::from_timestamp(seconds, 0)
+                    .ok_or_else(|| invalid("invalid PostgreSQL timestamp"))?,
+            )
+        }
         _ => return Err(invalid("invalid PostgreSQL column representation")),
     })
 }

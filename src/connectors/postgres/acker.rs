@@ -12,10 +12,14 @@ use crate::core::{
 };
 
 use super::{
+    CleanupTargetEndpoint, PgPurgeCandidates, PgSourceAckProof, PgTargetCleanupReceipt,
     lease::PgLease,
     pool::run_pg,
     reader::pg_event_id,
-    schema::{DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, quote_qualified_pg_table},
+    schema::{
+        DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE,
+        quote_qualified_pg_table,
+    },
 };
 
 const MAX_ACK_BATCH: usize = 256;
@@ -94,17 +98,15 @@ impl<'lease> PgAcker<'lease> {
             .await?;
         }
         run_pg(timeout, "commit PostgreSQL ACK", source_tx.commit()).await?;
-        run_mysql(
-            epoch_timeout,
-            "release MySQL ACK evidence row locks",
-            target_tx.commit(),
-        )
-        .await
+        self.release_after_source_commit(target_tx).await;
+        Ok(())
     }
 
+    /// Reuse the observed attempt count when replaying a retry with an uncertain outcome.
     pub async fn schedule_retry(
         &mut self,
         event: EventIdentity,
+        expected_attempts: u32,
         delay: Duration,
         error: &SyncError,
     ) -> SyncResult<()> {
@@ -113,8 +115,33 @@ impl<'lease> PgAcker<'lease> {
                 "PostgreSQL retry exceeds 24 hours".into(),
             ));
         }
-        self.update_status(event, StatusUpdate::Retry { delay, error })
-            .await
+        self.update_status(
+            event,
+            StatusUpdate::Retry {
+                expected_attempts,
+                delay,
+                error,
+            },
+        )
+        .await
+    }
+
+    pub async fn pending_attempts(&mut self, event: EventIdentity) -> SyncResult<u32> {
+        let id = exact_ids(&[event], &self.lease.context().scope)?[0];
+        let outbox = quote_qualified_pg_table(self.lease.managed_schema(), OUTBOX_TABLE)?;
+        self.lease.heartbeat().await?;
+        let (tx, timeout) = self
+            .lease
+            .source_transaction(IsolationLevel::ReadCommitted)
+            .await?;
+        let row = run_pg(timeout, "read pending PostgreSQL retry version", tx.query_opt(
+            &format!("SELECT attempts FROM {outbox} WHERE id = $1 AND status = 0 AND capture_generation = $2::text::numeric"),
+            &[&id, &event.source_generation.to_string()],
+        )).await?.ok_or_else(|| lost("PostgreSQL retry event is not pending in this generation"))?;
+        let attempts = u32::try_from(row.get::<_, i32>(0))
+            .map_err(|_| lost("invalid PostgreSQL retry version"))?;
+        run_pg(timeout, "finish PostgreSQL retry version read", tx.commit()).await?;
+        Ok(attempts)
     }
 
     pub async fn pause(&mut self, event: EventIdentity, error: &SyncError) -> SyncResult<()> {
@@ -160,8 +187,9 @@ impl<'lease> PgAcker<'lease> {
 
         let current = run_pg(timeout, "lock exact PostgreSQL outbox row",
             tx.query_opt(&format!(
-                "SELECT status FROM {outbox} WHERE id = $1 AND capture_generation = $2::text::numeric FOR UPDATE"
+                "SELECT status, attempts FROM {outbox} WHERE id = $1 AND capture_generation = $2::text::numeric FOR UPDATE"
             ), &[&id, &generation])).await?.ok_or_else(|| lost("PostgreSQL transition event is absent or stale"))?;
+        let previous_attempts = current.get::<_, i32>(1);
         let current = current.get::<_, i16>(0);
         let expected = match transition {
             StatusUpdate::Resume => 3,
@@ -174,7 +202,18 @@ impl<'lease> PgAcker<'lease> {
         }
 
         let (status, attempts, delay, error) = match transition {
-            StatusUpdate::Retry { delay, error } => (0_i16, 1, delay, Some(error)),
+            StatusUpdate::Retry {
+                expected_attempts,
+                delay,
+                error,
+            } => {
+                if u32::try_from(previous_attempts).ok() != Some(expected_attempts) {
+                    return Err(SyncError::ConflictPending(
+                        "PostgreSQL retry version has already changed".into(),
+                    ));
+                }
+                (0_i16, 1, delay, Some(error))
+            }
             StatusUpdate::Pause(error) => (3, 0, Duration::ZERO, Some(error)),
             StatusUpdate::Resume => (0, 0, Duration::ZERO, None),
             StatusUpdate::DeadLetter(error) => {
@@ -205,23 +244,290 @@ impl<'lease> PgAcker<'lease> {
         )
         .await?;
         run_pg(timeout, "commit PostgreSQL outbox transition", tx.commit()).await?;
-        run_mysql(
-            target_timeout,
-            "release MySQL transition fence",
-            target_tx.commit(),
+        self.release_after_source_commit(target_tx).await;
+        Ok(())
+    }
+
+    async fn release_after_source_commit(&mut self, tx: MySqlTransaction<'_>) {
+        let result = run_mysql(
+            self.lease.mysql_timeout(),
+            "release read-only MySQL fence after PostgreSQL commit",
+            tx.rollback(),
+        )
+        .await;
+        if let Err(error) = result {
+            self.lease.invalidate();
+            tracing::warn!(%error, "PostgreSQL source mutation committed before MySQL fence release failed");
+        }
+    }
+
+    /// Selects exact ACKs on the PG lease connection while the live MySQL endpoint
+    /// and epoch are locked. Shared cleanup protects the full-table maximum ID.
+    pub async fn select_pg_mysql_purge_candidates(
+        &mut self,
+        retention_days: u32,
+        limit: usize,
+    ) -> SyncResult<PgPurgeCandidates> {
+        let context = self.lease.context().clone();
+        let holder = self.lease.holder_id().to_owned();
+        let endpoint = CleanupTargetEndpoint::MySql(self.lease.mysql_endpoint().clone());
+        let cleanup = self.lease.cleanup();
+        let deadline = self.lease.mysql_timeout();
+        let mut mysql = self.lease.mysql_connection().await?;
+        let mut tx = run_mysql(
+            deadline,
+            "begin MySQL fence for PG cleanup candidates",
+            mysql.start_transaction(TxOpts::default()),
+        )
+        .await?;
+        self.lease.lock_mysql_fence(&mut tx).await?;
+        let candidates = cleanup
+            .select_pg_outbox_purge_candidates(
+                self.lease.cleanup_connection().await?,
+                &context,
+                &endpoint,
+                &holder,
+                retention_days,
+                limit.min(MAX_ACK_BATCH),
+            )
+            .await?;
+        if let Err(error) = run_mysql(
+            deadline,
+            "release MySQL fence after PG cleanup selection",
+            tx.rollback(),
         )
         .await
+        {
+            self.lease.invalidate();
+            return Err(error);
+        }
+        Ok(candidates)
+    }
+
+    /// Commits exact MySQL dedup deletions before issuing the shared target receipt.
+    /// Missing dedup rows are replay-safe. Present unready rows block the batch.
+    pub async fn purge_mysql_applied_events(
+        &mut self,
+        proof: &PgSourceAckProof,
+    ) -> SyncResult<PgTargetCleanupReceipt> {
+        let endpoint = self.lease.mysql_endpoint().clone();
+        if proof.target_endpoint() != &CleanupTargetEndpoint::MySql(endpoint.clone())
+            || proof.context() != self.lease.context()
+            || proof.holder_id() != self.lease.holder_id()
+        {
+            return Err(lost(
+                "source ACK proof does not match the active PG to MySQL direction",
+            ));
+        }
+        let schema = self.lease.managed_schema().to_owned();
+        let deadline = self.lease.mysql_timeout();
+        let mut mysql = self.lease.mysql_connection().await?;
+        let mut tx = run_mysql(
+            deadline,
+            "begin MySQL deduplication purge",
+            mysql.start_transaction(TxOpts::default()),
+        )
+        .await?;
+        let fence = self.lease.lock_mysql_fence(&mut tx).await?;
+        let (source_tx, source_timeout) = self
+            .lease
+            .source_transaction(IsolationLevel::ReadCommitted)
+            .await?;
+        verify_cleanup_source(&source_tx, source_timeout, &schema, proof).await?;
+        let deleted =
+            purge_target_ids(&mut tx, deadline, &proof.context().scope, proof.event_ids()).await?;
+        run_mysql(deadline, "commit MySQL deduplication purge", tx.commit()).await?;
+        run_pg(
+            source_timeout,
+            "release PostgreSQL source proof locks",
+            source_tx.commit(),
+        )
+        .await?;
+        PgTargetCleanupReceipt::from_committed_mysql_target_tx(proof, endpoint, fence, deleted)
+    }
+
+    /// Rechecks the target receipt and the original PG ACK, retention and sentinel
+    /// predicates before deleting any source rows.
+    pub async fn purge_pg_mysql_outbox_acked(
+        &mut self,
+        receipt: &PgTargetCleanupReceipt,
+    ) -> SyncResult<u64> {
+        let context = self.lease.context().clone();
+        let holder = self.lease.holder_id().to_owned();
+        let endpoint = CleanupTargetEndpoint::MySql(self.lease.mysql_endpoint().clone());
+        if receipt.target_endpoint() != &endpoint {
+            return Err(lost(
+                "cleanup receipt has a different MySQL target endpoint identity",
+            ));
+        }
+        let cleanup = self.lease.cleanup();
+        let deadline = self.lease.mysql_timeout();
+        let mut mysql = self.lease.mysql_connection().await?;
+        let mut tx = run_mysql(
+            deadline,
+            "begin MySQL fence for PG outbox deletion",
+            mysql.start_transaction(TxOpts::default()),
+        )
+        .await?;
+        let fence = self.lease.lock_mysql_fence(&mut tx).await?;
+        if receipt.target_fence_seq() != fence {
+            return Err(lost(
+                "cleanup receipt belongs to a different MySQL target fence sequence",
+            ));
+        }
+        let deleted = cleanup
+            .purge_pg_outbox_acked(
+                self.lease.cleanup_connection().await?,
+                &context,
+                &endpoint,
+                &holder,
+                receipt,
+            )
+            .await?;
+        self.release_after_source_commit(tx).await;
+        Ok(deleted)
     }
 }
 
 enum StatusUpdate<'a> {
     Retry {
+        expected_attempts: u32,
         delay: Duration,
         error: &'a SyncError,
     },
     Pause(&'a SyncError),
     Resume,
     DeadLetter(&'a SyncError),
+}
+
+async fn verify_cleanup_source(
+    tx: &Transaction<'_>,
+    deadline: Duration,
+    schema: &str,
+    proof: &PgSourceAckProof,
+) -> SyncResult<()> {
+    let state = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
+    let outbox = quote_qualified_pg_table(schema, OUTBOX_TABLE)?;
+    let source = proof.source_endpoint();
+    let context = proof.context();
+    let epoch = i64::try_from(context.lease_epoch.0)
+        .map_err(|_| lost("cleanup lease epoch exceeds PostgreSQL range"))?;
+    let live = run_pg(deadline, "revalidate the PG source fence before MySQL deletion", tx.query_opt(
+        &format!("SELECT s.system_identifier, current_database() FROM pg_control_system() s CROSS JOIN {state} f
+            WHERE f.pipeline_id = $1 AND f.source_node_id = $2 AND f.target_node_id = $3
+              AND f.source_generation = $4::text::numeric AND f.lease_epoch = $5
+              AND f.holder_id = $6 AND f.fence_seq = $7 FOR SHARE OF f"),
+        &[&context.scope.pipeline_id, &context.scope.source_node_id, &proof.target_node_id(),
+            &context.scope.source_generation.to_string(), &epoch, &proof.holder_id(), &proof.source_fence_seq()],
+    )).await?;
+    if !live.is_some_and(|row| {
+        row.get::<_, i64>(0) == source.system_identifier()
+            && row.get::<_, &str>(1) == source.database_name()
+            && source.managed_schema() == schema
+            && source.node_id() == context.scope.source_node_id
+    }) {
+        return Err(lost(
+            "cleanup proof no longer matches the locked PostgreSQL source endpoint",
+        ));
+    }
+    if proof.event_ids().len() > MAX_ACK_BATCH {
+        return Err(SyncError::PayloadLimitExceeded(
+            "PostgreSQL cleanup exceeds the exact-ID batch limit".into(),
+        ));
+    }
+    let ids = proof
+        .event_ids()
+        .iter()
+        .copied()
+        .map(pg_event_id)
+        .collect::<SyncResult<Vec<_>>>()?;
+    let retention = i32::try_from(proof.retention_days())
+        .map_err(|_| lost("cleanup retention exceeds the PostgreSQL interval range"))?;
+    let rows = run_pg(deadline, "lock and recheck each PG ACK before MySQL deletion", tx.query(
+        &format!("SELECT id FROM {outbox} WHERE id = ANY($1) AND capture_generation = $2::text::numeric
+             AND status = 1 AND acked_at <= now() - make_interval(days => $3)
+             AND id < (SELECT max(id) FROM {outbox}) ORDER BY id FOR SHARE"),
+        &[&ids, &context.scope.source_generation.to_string(), &retention],
+    )).await?;
+    if rows.len() != ids.len() {
+        return Err(lost(
+            "cleanup proof no longer has every exact eligible PostgreSQL ACK",
+        ));
+    }
+    Ok(())
+}
+
+async fn purge_target_ids(
+    tx: &mut MySqlTransaction<'_>,
+    deadline: Duration,
+    scope: &EventScope,
+    ids: &[u64],
+) -> SyncResult<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let filter = mysql_exact_ids_filter(ids.len());
+    let args = mysql_exact_ids_args(scope, ids.iter().copied());
+    let existing = run_mysql(deadline, "lock exact MySQL dedup rows for purge", tx.exec::<(u64, u8), _, _>(
+        format!("SELECT event_id, ack_ready FROM sync_applied_events WHERE {filter} ORDER BY event_id FOR UPDATE"), args.clone(),
+    )).await?;
+    verify_target_ledger_engine(tx, deadline).await?;
+    if existing.iter().any(|&(_, ready)| ready != 1) {
+        return Err(SyncError::ConflictPending(
+            "MySQL cleanup found an unfinished target event".into(),
+        ));
+    }
+    run_mysql(
+        deadline,
+        "delete exact committed MySQL dedup rows",
+        tx.exec_drop(
+            format!("DELETE FROM sync_applied_events WHERE {filter} AND ack_ready = 1"),
+            args,
+        ),
+    )
+    .await?;
+    let deleted = tx.affected_rows();
+    if deleted != existing.len() as u64 {
+        return Err(lost("locked MySQL dedup rows changed during cleanup"));
+    }
+    Ok(deleted)
+}
+
+fn mysql_exact_ids_filter(count: usize) -> String {
+    let placeholders = vec!["?"; count].join(", ");
+    format!(
+        "pipeline_id = ? AND source_node_id = ?
+        AND BINARY pipeline_id = BINARY ? AND BINARY source_node_id = BINARY ?
+        AND source_generation = ? AND event_id IN ({placeholders})"
+    )
+}
+
+fn mysql_exact_ids_args(scope: &EventScope, ids: impl Iterator<Item = u64>) -> Params {
+    let mut args = vec![
+        Value::from(scope.pipeline_id.as_str()),
+        Value::from(scope.source_node_id.as_str()),
+        Value::from(scope.pipeline_id.as_str()),
+        Value::from(scope.source_node_id.as_str()),
+        Value::UInt(scope.source_generation),
+    ];
+    args.extend(ids.map(Value::UInt));
+    Params::Positional(args)
+}
+
+async fn verify_target_ledger_engine(
+    tx: &mut MySqlTransaction<'_>,
+    deadline: Duration,
+) -> SyncResult<()> {
+    let engine = run_mysql(deadline, "verify MySQL ACK ledger storage engine", tx.query_first::<String, _>(
+        "SELECT ENGINE FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY DATABASE()
+         AND BINARY TABLE_NAME = 'sync_applied_events' AND TABLE_TYPE = 'BASE TABLE'",
+    )).await?;
+    if engine.as_deref() != Some("InnoDB") {
+        return Err(lost(
+            "MySQL applied-event ledger must be an InnoDB base table",
+        ));
+    }
+    Ok(())
 }
 
 fn exact_ids(events: &[EventIdentity], scope: &EventScope) -> SyncResult<Vec<i64>> {
@@ -318,32 +624,20 @@ async fn verify_target_ack<'tx, 'conn: 'tx>(
     ids: &'tx [i64],
 ) -> SyncResult<LockedTargetAck<'tx, 'conn>> {
     if !ids.is_empty() {
-        let placeholders = vec!["?"; ids.len()].join(", ");
+        let filter = mysql_exact_ids_filter(ids.len());
         let sql = format!(
-            "SELECT event_id FROM sync_applied_events
-            WHERE BINARY pipeline_id = BINARY ? AND BINARY source_node_id = BINARY ?
-              AND source_generation = ? AND ack_ready = 1 AND event_id IN ({placeholders})
-            ORDER BY event_id FOR UPDATE"
+            "SELECT event_id FROM sync_applied_events WHERE {filter}
+            AND ack_ready = 1 ORDER BY event_id FOR UPDATE"
         );
-        let mut params = vec![
-            Value::from(scope.pipeline_id.as_str()),
-            Value::from(scope.source_node_id.as_str()),
-            Value::UInt(scope.source_generation),
-        ];
-        params.extend(ids.iter().map(|&id| Value::UInt(id as u64)));
+        let params = mysql_exact_ids_args(scope, ids.iter().map(|&id| id as u64));
         let exact = run_mysql(
             deadline,
             "lock MySQL ACK-ready event records",
-            tx.exec::<u64, _, _>(sql, Params::Positional(params)),
+            tx.exec::<u64, _, _>(sql, params),
         )
         .await?;
-        let engine = run_mysql(deadline, "verify MySQL ACK ledger storage engine", tx.query_first::<String, _>(
-            "SELECT ENGINE FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY DATABASE()
-             AND BINARY TABLE_NAME = 'sync_applied_events' AND TABLE_TYPE = 'BASE TABLE'",
-        )).await?;
-        if engine.as_deref() != Some("InnoDB")
-            || !exact.into_iter().eq(ids.iter().map(|&id| id as u64))
-        {
+        verify_target_ledger_engine(tx, deadline).await?;
+        if !exact.into_iter().eq(ids.iter().map(|&id| id as u64)) {
             return Err(SyncError::ConflictPending(
                 "target lacks exact committed MySQL ACK-ready rows".into(),
             ));
