@@ -1,6 +1,9 @@
 //! MySQL 5.5 table, constraint, trigger and privilege metadata.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use mysql_async::prelude::{FromRow, Queryable};
@@ -21,6 +24,14 @@ use super::{MySql55Connector, run};
 
 /// Conservative room for the one-column prepared result's header and field framing.
 pub(crate) const EXTERNAL_PACKET_OVERHEAD: u64 = 64;
+
+/// Additional scope and connection context for bidirectional preflight checks.
+#[derive(Clone, Copy)]
+pub struct BidirectionalPreflightOptions<'a> {
+    pub outbox_schema: &'a str,
+    pub allowed_side_effect_tables: &'a BTreeSet<(String, String)>,
+    pub write_connector: Option<&'a MySql55Connector>,
+}
 
 #[derive(Clone)]
 pub struct MySql55MetadataInspector {
@@ -116,6 +127,31 @@ impl MySql55MetadataInspector {
         peer_key: &PrimaryKeyGeneration,
         budget: MysqlPayloadBudget,
     ) -> SyncResult<()> {
+        let allowed = BTreeSet::new();
+        self.check_bidirectional_preflight_with_side_effects(
+            config,
+            table,
+            peer_key,
+            budget,
+            BidirectionalPreflightOptions {
+                outbox_schema: &table.schema_name,
+                allowed_side_effect_tables: &allowed,
+                write_connector: None,
+            },
+        )
+        .await
+    }
+
+    /// Runs bidirectional preflight with an explicit outbox schema, explicitly registered
+    /// cross-table side-effect targets (M3), and an optional separate write connector (M6).
+    pub async fn check_bidirectional_preflight_with_side_effects(
+        &self,
+        config: &SyncConfig,
+        table: &TableSchema,
+        peer_key: &PrimaryKeyGeneration,
+        budget: MysqlPayloadBudget,
+        options: BidirectionalPreflightOptions<'_>,
+    ) -> SyncResult<()> {
         if self
             .preflight_table(&table.schema_name, &table.table_name)
             .await?
@@ -125,11 +161,24 @@ impl MySql55MetadataInspector {
                 "MySQL mapping changed after inspection".into(),
             ));
         }
+        let mut conn = self.connector.installation_conn().await?;
+        super::trigger::check_cross_table_trigger_side_effects(
+            &mut conn,
+            options.outbox_schema,
+            table,
+            options.allowed_side_effect_tables,
+            None,
+        )
+        .await?;
+        drop(conn);
         let mysql_key = self
             .inspect_primary_key_generation(&table.schema_name, &table.table_name)
             .await?;
         config.check_shared_pk_collision_risk(&table.table_name, &mysql_key, peer_key)?;
-        let limits = self.inspect_mysql_packet_limits().await?;
+        let limits = match options.write_connector {
+            Some(writer) => self.inspect_paired_packet_limits(writer).await?,
+            None => self.inspect_mysql_packet_limits().await?,
+        };
         let shared = limits
             .source_max_allowed_packet
             .min(limits.target_max_allowed_packet);
@@ -141,6 +190,25 @@ impl MySql55MetadataInspector {
             return Err(SyncError::PayloadLimitExceeded("MySQL local and peer image pairs plus the protocol envelope exceed max_allowed_packet; configure external digests or a larger packet budget".into()));
         }
         config.payload.check_mysql_packet_budget(limits, budget)
+    }
+
+    /// Verifies that no non-Bifrost trigger on `table` mutates an unguarded table without explicit
+    /// registration in `allowed_side_effect_tables`.
+    pub async fn check_trigger_side_effects(
+        &self,
+        outbox_schema: &str,
+        table: &TableSchema,
+        allowed_side_effect_tables: &BTreeSet<(String, String)>,
+    ) -> SyncResult<()> {
+        let mut conn = self.connector.installation_conn().await?;
+        super::trigger::check_cross_table_trigger_side_effects(
+            &mut conn,
+            outbox_schema,
+            table,
+            allowed_side_effect_tables,
+            None,
+        )
+        .await
     }
 
     /// Inspects paired read and write MySQL session packet limits and bounds the shared budget

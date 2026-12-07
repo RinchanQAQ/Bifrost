@@ -1,5 +1,7 @@
 //! MySQL 5.5 capture trigger generation and lifecycle management.
 
+use std::collections::{BTreeSet, HashSet};
+
 use mysql_async::{Conn, prelude::Queryable};
 use thiserror::Error;
 
@@ -24,6 +26,7 @@ const TRIGGER_COLUMNS: &str = "TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_SCHEMA
     SQL_MODE, CHARACTER_SET_CLIENT, COLLATION_CONNECTION, DATABASE_COLLATION";
 
 const UPGRADE_STATE_TABLE: &str = "sync_capture_upgrade_state";
+const UPGRADE_PIPELINE_SENTINEL: &str = "*";
 const TRIGGER_FINGERPRINT_ACTIVE_TAG: u8 = 1;
 const TRIGGER_FINGERPRINT_PENDING_TAG: u8 = 2;
 
@@ -364,6 +367,7 @@ fn bidirectional_action(
     let max_peer_row = capture.layout.payload.max_inline_row_bytes;
     let overhead = super::reader::POLL_PACKET_OVERHEAD;
     let image_count = super::reader::POLL_IMAGE_COUNT;
+    let packet_sql = capture.layout.effective_packet_sql();
     Ok(format!(
         "DECLARE bifrost_old_row LONGBLOB DEFAULT NULL;\n\
          DECLARE bifrost_new_row LONGBLOB DEFAULT NULL;\n\
@@ -419,7 +423,7 @@ fn bidirectional_action(
              IF NOT (OCTET_LENGTH(@bifrost_peer_baseline) <=> 80) OR NOT (BINARY SUBSTRING(@bifrost_peer_baseline, 17, 32) <=> X'{fingerprint}')\n\
                 OR NOT (('{op}' = 'D') <=> (@bifrost_peer_row_payload IS NULL))\n\
                 OR NOT (SUBSTRING(@bifrost_peer_baseline, 49, 32) <=> UNHEX(SHA2(COALESCE(@bifrost_peer_row_payload, 'bifrost/tombstone/v1'), 256)))\n\
-                OR COALESCE(OCTET_LENGTH(@bifrost_peer_row_payload), 0) > LEAST({max_peer_row}, GREATEST(0, FLOOR((CAST(@@SESSION.max_allowed_packet AS SIGNED) - {overhead}) / {image_count}))) THEN\n\
+                OR COALESCE(OCTET_LENGTH(@bifrost_peer_row_payload), 0) > LEAST({max_peer_row}, GREATEST(0, FLOOR(({packet_sql} - {overhead}) / {image_count}))) THEN\n\
                  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Missing or invalid Bifrost peer baseline';\n\
              END IF;\n\
              {invalidate}\
@@ -590,6 +594,7 @@ type TriggerResult<T> = Result<T, TriggerError>;
 pub struct TriggerManager {
     outbox_schema: String,
     capture: Option<BidirectionalCapture>,
+    allowed_side_effects: BTreeSet<(String, String)>,
 }
 
 pub use TriggerManager as MySql55TriggerManager;
@@ -600,11 +605,24 @@ impl TriggerManager {
         Ok(Self {
             outbox_schema: outbox_schema.into(),
             capture: None,
+            allowed_side_effects: BTreeSet::new(),
         })
     }
 
     pub fn with_bidirectional_capture(mut self, capture: BidirectionalCapture) -> Self {
         self.capture = Some(capture);
+        self
+    }
+
+    /// Explicitly acknowledges a cross-table business trigger write to `(schema_name, table_name)`
+    /// that does not carry its own Bifrost bidirectional guard.
+    pub fn with_allowed_side_effect_table(
+        mut self,
+        schema_name: impl Into<String>,
+        table_name: impl Into<String>,
+    ) -> Self {
+        self.allowed_side_effects
+            .insert((schema_name.into(), table_name.into()));
         self
     }
 
@@ -736,38 +754,109 @@ impl TriggerManager {
         plan: &CaptureUpgradePlan,
         fault: Option<TriggerLifecycleFault>,
     ) -> TriggerResult<Vec<String>> {
-        if self.capture.is_none() {
-            return Err(SyncError::ConfigurationError(
+        let capture = self.capture.as_ref().ok_or_else(|| {
+            SyncError::ConfigurationError(
                 "bidirectional upgrade requires a bidirectional capture configuration".into(),
+            )
+        })?;
+        self.upgrade_pipeline_one_way_to_bidirectional_with_fault(
+            conn,
+            &[(table, capture)],
+            plan,
+            None,
+            fault,
+        )
+        .await
+    }
+
+    /// Reentrant pipeline-wide 5-stage upgrade across one or more mapped tables sharing one Outbox.
+    /// Drops all tables' legacy one-way triggers and switches the shared `source_generation`
+    /// atomically once across the pipeline so any mid-upgrade interruption resumes cleanly.
+    pub async fn upgrade_pipeline_one_way_to_bidirectional(
+        &self,
+        conn: &mut Conn,
+        tables: &[(&TableSchema, &BidirectionalCapture)],
+        plan: &CaptureUpgradePlan,
+    ) -> TriggerResult<Vec<String>> {
+        self.upgrade_pipeline_one_way_to_bidirectional_with_fault(conn, tables, plan, None, None)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn upgrade_pipeline_one_way_to_bidirectional_with_fault(
+        &self,
+        conn: &mut Conn,
+        tables: &[(&TableSchema, &BidirectionalCapture)],
+        plan: &CaptureUpgradePlan,
+        fault_table: Option<&str>,
+        fault: Option<TriggerLifecycleFault>,
+    ) -> TriggerResult<Vec<String>> {
+        if tables.is_empty() {
+            return Err(SyncError::ConfigurationError(
+                "bidirectional pipeline upgrade requires at least one table".into(),
             )
             .into());
         }
         plan.validate()?;
+        let mut seen_tables = HashSet::new();
+        let mut batch_targets = BTreeSet::new();
+        for (table, _) in tables {
+            if !seen_tables.insert((&table.schema_name, &table.table_name)) {
+                return Err(SyncError::ConfigurationError(format!(
+                    "duplicate table `{}`.`{}` in bidirectional pipeline upgrade",
+                    table.schema_name, table.table_name
+                ))
+                .into());
+            }
+            batch_targets.insert((table.schema_name.clone(), table.table_name.clone()));
+        }
 
-        // Stage 1: Quiesce writes & validate table/system-table/writer prerequisites.
-        require_innodb(conn, &table.schema_name, &table.table_name).await?;
+        // Stage 1: Quiesce writes & validate prerequisites across all system + mapped tables.
         for system_table in [OUTBOX_TABLE, OUTBOX_META_TABLE, TRIGGER_REGISTRY_TABLE] {
             require_innodb(conn, &self.outbox_schema, system_table).await?;
         }
         configure_install_session(conn).await?;
-        let definer = require_install_privileges(conn, table).await?;
-        require_live_primary_key(conn, table).await?;
-        self.verify_bidirectional_writer_and_layout(conn, table)
+
+        let legacy = Self::new(&self.outbox_schema)?;
+        let mut table_plans = Vec::with_capacity(tables.len());
+        let mut definers = Vec::with_capacity(tables.len());
+        for (table, capture) in tables {
+            require_innodb(conn, &table.schema_name, &table.table_name).await?;
+            let definer = require_install_privileges(conn, table).await?;
+            require_live_primary_key(conn, table).await?;
+            let mgr = self.clone().with_bidirectional_capture((*capture).clone());
+            mgr.verify_bidirectional_writer_and_layout(conn, table)
+                .await?;
+            let mut allowed_for_upgrade = self.allowed_side_effects.clone();
+            allowed_for_upgrade.extend(batch_targets.iter().cloned());
+            check_cross_table_trigger_side_effects(
+                conn,
+                &self.outbox_schema,
+                table,
+                &allowed_for_upgrade,
+                None,
+            )
             .await?;
+            let old_generated = legacy.generate(table, &plan.old_scope)?;
+            let new_generated = mgr.generate(table, &plan.new_scope)?;
+            table_plans.push((table, mgr, old_generated, new_generated));
+            definers.push(definer);
+        }
 
         self.ensure_upgrade_state_table(conn).await?;
         let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+        let pipeline_key = (
+            &plan.new_scope.pipeline_id,
+            &self.outbox_schema,
+            UPGRADE_PIPELINE_SENTINEL,
+        );
         let existing_state: Option<(u64, u64, String)> = conn
             .exec_first(
                 format!(
                     "SELECT `from_generation`, `to_generation`, `phase` FROM {upgrade_state} \
                      WHERE `pipeline_id` = ? AND `table_schema` = ? AND `table_name` = ?"
                 ),
-                (
-                    &plan.new_scope.pipeline_id,
-                    &table.schema_name,
-                    &table.table_name,
-                ),
+                pipeline_key,
             )
             .await
             .map_err(|e| database("read capture upgrade state", e))?;
@@ -787,12 +876,11 @@ impl TriggerManager {
                     && from_gen == plan.old_scope.source_generation
                     && to_gen == plan.new_scope.source_generation
                 {
-                    self.verify(conn, table, &plan.new_scope).await?;
-                    let names = self
-                        .generate(table, &plan.new_scope)?
-                        .into_iter()
-                        .map(|t| t.name)
-                        .collect();
+                    let mut names = Vec::new();
+                    for (table, mgr, _, new_generated) in &table_plans {
+                        mgr.verify(conn, table, &plan.new_scope).await?;
+                        names.extend(new_generated.iter().map(|t| t.name.clone()));
+                    }
                     return Ok(names);
                 }
                 if saved_phase == "COMPLETED" {
@@ -804,6 +892,7 @@ impl TriggerManager {
             None => "INITIAL".to_owned(),
         };
 
+        // Shared pipeline generation changes ONLY once, at the end of Stage 3.
         let expected_gen = if phase_at_least(&phase, "GENERATION_SWITCHED") {
             &plan.new_scope
         } else {
@@ -811,42 +900,42 @@ impl TriggerManager {
         };
         self.ensure_generation(conn, expected_gen, false).await?;
 
-        // Stage 2: Verify ownership of every live trigger slot before any DDL or DROP.
-        let legacy = Self::new(&self.outbox_schema)?;
-        let old_generated = legacy.generate(table, &plan.old_scope)?;
-        let new_generated = self.generate(table, &plan.new_scope)?;
-        let live = self
-            .inspect(conn, &table.schema_name, &table.table_name)
-            .await?;
-        let database_collation = database_collation(conn, &table.schema_name).await?;
-
-        let mut old_to_drop = Vec::new();
-        for (old_trig, new_trig) in old_generated.iter().zip(&new_generated) {
-            if let Some(trigger) = occupant(&live, new_trig) {
-                let registration = self.registration(conn, trigger).await?;
-                if matches_owned_registration(&plan.old_scope, trigger, registration.as_deref())
-                    && matches_definition(trigger, old_trig)
-                {
-                    old_to_drop.push((trigger.clone(), registration.expect("checked")));
-                } else if matches_owned_registration(
-                    &plan.new_scope,
-                    trigger,
-                    registration.as_deref(),
-                ) && matches_definition(trigger, new_trig)
-                {
-                    check_creation_settings(trigger, Some(&definer), &database_collation)?;
-                } else {
-                    return Err(conflict(new_trig, trigger));
+        // Stage 2: Verify ownership of every live trigger slot across ALL tables before any DROP/DDL.
+        let mut all_old_to_drop = Vec::new();
+        for ((table, mgr, old_generated, new_generated), definer) in
+            table_plans.iter().zip(&definers)
+        {
+            let live = mgr
+                .inspect(conn, &table.schema_name, &table.table_name)
+                .await?;
+            let database_collation = database_collation(conn, &table.schema_name).await?;
+            for (old_trig, new_trig) in old_generated.iter().zip(new_generated) {
+                if let Some(trigger) = occupant(&live, new_trig) {
+                    let registration = mgr.registration(conn, trigger).await?;
+                    if matches_owned_registration(&plan.old_scope, trigger, registration.as_deref())
+                        && matches_definition(trigger, old_trig)
+                    {
+                        all_old_to_drop.push((
+                            table.table_name.as_str(),
+                            trigger.clone(),
+                            registration.expect("checked"),
+                        ));
+                    } else if matches_owned_registration(
+                        &plan.new_scope,
+                        trigger,
+                        registration.as_deref(),
+                    ) && matches_definition(trigger, new_trig)
+                    {
+                        check_creation_settings(trigger, Some(definer), &database_collation)?;
+                    } else {
+                        return Err(conflict(new_trig, trigger));
+                    }
                 }
-            } else if !phase_at_least(&phase, "DROPPING_OLD_TRIGGERS") {
-                // Before the drop phase starts, missing slots are only allowed if no triggers
-                // were installed at all or a prior install was partially left; still reject any
-                // foreign trigger on the slot (already checked above).
             }
         }
 
         if !phase_at_least(&phase, "OWNERSHIP_VERIFIED") {
-            self.set_upgrade_phase(conn, table, plan, "OWNERSHIP_VERIFIED")
+            self.set_pipeline_upgrade_phase(conn, plan, "OWNERSHIP_VERIFIED")
                 .await?;
             phase = "OWNERSHIP_VERIFIED".into();
         }
@@ -854,7 +943,8 @@ impl TriggerManager {
             return Err(injected_upgrade_fault("after ownership verification"));
         }
 
-        // Stage 3: Drain or isolate legacy generation before migrating DDL / installing new triggers.
+        // Stage 3: Drain/validate legacy Outbox, drop ALL legacy triggers across all tables,
+        // and switch the shared `source_generation` ONCE after every old trigger is gone.
         let outbox = self.system_table(OUTBOX_TABLE)?;
         if !phase_at_least(&phase, "GENERATION_SWITCHED") {
             if plan.outbox_policy == LegacyOutboxPolicy::RequireDrained {
@@ -873,37 +963,39 @@ impl TriggerManager {
             }
 
             if !phase_at_least(&phase, "DROPPING_OLD_TRIGGERS") {
-                self.set_upgrade_phase(conn, table, plan, "DROPPING_OLD_TRIGGERS")
+                self.set_pipeline_upgrade_phase(conn, plan, "DROPPING_OLD_TRIGGERS")
                     .await?;
             }
-            for (trigger, registration) in old_to_drop {
+            for (tbl_name, trigger, registration) in all_old_to_drop {
                 let event = trigger.events.first().copied();
                 self.drop_verified_triggers(conn, &plan.old_scope, vec![(trigger, registration)])
                     .await?;
                 if let Some(op) = event
                     && fault == Some(TriggerLifecycleFault::AfterOldTriggerDropped(op))
+                    && fault_table.is_none_or(|target| target == tbl_name)
                 {
                     return Err(injected_upgrade_fault("after dropping old trigger"));
                 }
             }
 
             if plan.outbox_policy == LegacyOutboxPolicy::IsolateLegacyGeneration {
-                self.isolate_legacy_generation_tx(conn, table, plan).await?;
+                self.isolate_legacy_generation_tx(conn, plan).await?;
                 phase = "GENERATION_SWITCHED".into();
                 if fault == Some(TriggerLifecycleFault::AfterLegacyIsolated) {
                     return Err(injected_upgrade_fault("after isolating legacy generation"));
                 }
             } else {
-                self.set_upgrade_phase(conn, table, plan, "GENERATION_SWITCHED")
+                self.set_pipeline_upgrade_phase(conn, plan, "GENERATION_SWITCHED")
                     .await?;
                 phase = "GENERATION_SWITCHED".into();
             }
         }
 
-        // Stage 4: Migrate DDL (idempotently) and install bidirectional triggers with pre-registration.
+        // Stage 4: Migrate shared Outbox DDL once, clear stale version baselines across all tables,
+        // and install pre-registered bidirectional triggers on each table.
         if !phase_at_least(&phase, "DDL_MIGRATED") {
-            self.migrate_bidirectional_ddl(conn, table).await?;
-            self.set_upgrade_phase(conn, table, plan, "DDL_MIGRATED")
+            self.migrate_shared_bidirectional_ddl(conn, tables).await?;
+            self.set_pipeline_upgrade_phase(conn, plan, "DDL_MIGRATED")
                 .await?;
         }
         if fault == Some(TriggerLifecycleFault::AfterDdlMigrated) {
@@ -911,25 +1003,42 @@ impl TriggerManager {
         }
 
         let mut installed = Vec::new();
-        self.install_inner_with_fault(conn, table, &plan.new_scope, &mut installed, fault)
+        for (table, mgr, _, _) in &table_plans {
+            let table_fault = if fault_table.is_none_or(|target| target == table.table_name) {
+                fault
+            } else {
+                None
+            };
+            mgr.install_inner_with_fault_skip_side_effects(
+                conn,
+                table,
+                &plan.new_scope,
+                &mut installed,
+                table_fault,
+                &batch_targets,
+            )
             .await?;
-        self.set_upgrade_phase(conn, table, plan, "TRIGGERS_INSTALLED")
+        }
+        self.set_pipeline_upgrade_phase(conn, plan, "TRIGGERS_INSTALLED")
             .await?;
 
-        // Stage 5: Final verification and completion marker.
+        // Stage 5: Final verification across ALL tables and completion marker.
         if fault == Some(TriggerLifecycleFault::BeforeVerify) {
             return Err(injected_upgrade_fault("before final upgrade verification"));
         }
-        self.verify(conn, table, &plan.new_scope).await?;
-        self.set_upgrade_phase(conn, table, plan, "COMPLETED")
+        for (table, mgr, _, _) in &table_plans {
+            mgr.verify_with_extra_allowed(conn, table, &plan.new_scope, &batch_targets)
+                .await?;
+        }
+        self.set_pipeline_upgrade_phase(conn, plan, "COMPLETED")
             .await?;
         Ok(installed)
     }
 
-    async fn migrate_bidirectional_ddl(
+    async fn migrate_shared_bidirectional_ddl(
         &self,
         conn: &mut Conn,
-        table: &TableSchema,
+        tables: &[(&TableSchema, &BidirectionalCapture)],
     ) -> TriggerResult<()> {
         let outbox = self.system_table(OUTBOX_TABLE)?;
         let existing: Vec<String> = conn
@@ -954,18 +1063,38 @@ impl TriggerManager {
                 .await
                 .map_err(|error| database("prepare bidirectional system tables", error))?;
         }
-        self.verify_bidirectional_writer_and_layout(conn, table)
-            .await?;
-        // The intervening one-way triggers did not track peer images. Reconcile
-        // them again before treating any key as having a confirmed peer baseline.
+        // Intervening one-way triggers did not track peer images; clear baselines for every
+        // table participating in this upgrade batch before new capture begins.
         let versions = self.system_table(CAPTURE_VERSIONS_TABLE)?;
-        conn.exec_drop(
-            format!("DELETE FROM {versions} WHERE `table_name` = ?"),
-            (table.table_name.as_bytes(),),
-        )
-        .await
-        .map_err(|error| database("clear stale baselines before bidirectional capture", error))?;
+        for (table, capture) in tables {
+            self.clone()
+                .with_bidirectional_capture((*capture).clone())
+                .verify_bidirectional_writer_and_layout(conn, table)
+                .await?;
+            conn.exec_drop(
+                format!("DELETE FROM {versions} WHERE `table_name` = ?"),
+                (table.table_name.as_bytes(),),
+            )
+            .await
+            .map_err(|error| {
+                database("clear stale baselines before bidirectional capture", error)
+            })?;
+        }
         Ok(())
+    }
+
+    async fn migrate_bidirectional_ddl(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+    ) -> TriggerResult<()> {
+        let capture = self.capture.as_ref().ok_or_else(|| {
+            SyncError::ConfigurationError(
+                "bidirectional DDL migration requires a bidirectional capture configuration".into(),
+            )
+        })?;
+        self.migrate_shared_bidirectional_ddl(conn, &[(table, capture)])
+            .await
     }
 
     async fn ensure_upgrade_state_table(&self, conn: &mut Conn) -> TriggerResult<()> {
@@ -986,10 +1115,9 @@ impl TriggerManager {
         .map_err(|e| database("create capture upgrade state table", e))
     }
 
-    async fn set_upgrade_phase(
+    async fn set_pipeline_upgrade_phase(
         &self,
         conn: &mut Conn,
-        table: &TableSchema,
         plan: &CaptureUpgradePlan,
         phase: &str,
     ) -> TriggerResult<()> {
@@ -1004,8 +1132,8 @@ impl TriggerManager {
             ),
             (
                 &plan.new_scope.pipeline_id,
-                &table.schema_name,
-                &table.table_name,
+                &self.outbox_schema,
+                UPGRADE_PIPELINE_SENTINEL,
                 plan.old_scope.source_generation,
                 plan.new_scope.source_generation,
                 phase,
@@ -1018,7 +1146,6 @@ impl TriggerManager {
     async fn isolate_legacy_generation_tx(
         &self,
         conn: &mut Conn,
-        table: &TableSchema,
         plan: &CaptureUpgradePlan,
     ) -> TriggerResult<()> {
         let legacy_table_name = format!(
@@ -1086,7 +1213,7 @@ impl TriggerManager {
                 )
                 .into());
             }
-            self.set_upgrade_phase(conn, table, plan, "GENERATION_SWITCHED")
+            self.set_pipeline_upgrade_phase(conn, plan, "GENERATION_SWITCHED")
                 .await?;
             Ok(())
         }
@@ -1224,8 +1351,41 @@ impl TriggerManager {
         installed: &mut Vec<String>,
         fault: Option<TriggerLifecycleFault>,
     ) -> TriggerResult<()> {
+        let empty_extra = BTreeSet::new();
+        self.install_inner_with_fault_skip_side_effects(
+            conn,
+            table,
+            scope,
+            installed,
+            fault,
+            &empty_extra,
+        )
+        .await
+    }
+
+    async fn install_inner_with_fault_skip_side_effects(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+        installed: &mut Vec<String>,
+        fault: Option<TriggerLifecycleFault>,
+        extra_allowed_targets: &BTreeSet<(String, String)>,
+    ) -> TriggerResult<()> {
         let generated = self.generate(table, scope)?;
         require_innodb(conn, &table.schema_name, &table.table_name).await?;
+        let mut allowed_targets = self.allowed_side_effects.clone();
+        allowed_targets.extend(extra_allowed_targets.iter().cloned());
+        if self.capture.is_some() {
+            check_cross_table_trigger_side_effects(
+                conn,
+                &self.outbox_schema,
+                table,
+                &allowed_targets,
+                Some(scope),
+            )
+            .await?;
+        }
         let live = self
             .inspect(conn, &table.schema_name, &table.table_name)
             .await?;
@@ -1342,7 +1502,8 @@ impl TriggerManager {
             check_creation_settings(&info, Some(&definer), &database_collation)?;
             self.register(conn, scope, info).await?;
         }
-        self.verify(conn, table, scope).await
+        self.verify_with_extra_allowed(conn, table, scope, extra_allowed_targets)
+            .await
     }
 
     pub async fn verify(
@@ -1351,10 +1512,34 @@ impl TriggerManager {
         table: &TableSchema,
         scope: &EventScope,
     ) -> TriggerResult<()> {
+        let empty = BTreeSet::new();
+        self.verify_with_extra_allowed(conn, table, scope, &empty)
+            .await
+    }
+
+    async fn verify_with_extra_allowed(
+        &self,
+        conn: &mut Conn,
+        table: &TableSchema,
+        scope: &EventScope,
+        extra_allowed_targets: &BTreeSet<(String, String)>,
+    ) -> TriggerResult<()> {
         let generated = self.generate(table, scope)?;
         require_innodb(conn, &table.schema_name, &table.table_name).await?;
         require_live_primary_key(conn, table).await?;
         self.verify_bidirectional_setup(conn, table).await?;
+        if self.capture.is_some() {
+            let mut allowed = self.allowed_side_effects.clone();
+            allowed.extend(extra_allowed_targets.iter().cloned());
+            check_cross_table_trigger_side_effects(
+                conn,
+                &self.outbox_schema,
+                table,
+                &allowed,
+                Some(scope),
+            )
+            .await?;
+        }
         let existing = self
             .inspect(conn, &table.schema_name, &table.table_name)
             .await?;
@@ -2135,6 +2320,458 @@ fn is_sql_word(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TriggerSideEffectTarget {
+    Table { schema: String, table: String },
+    Procedure { schema: String, name: String },
+}
+
+fn strip_sql_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '\'' | '"' | '`') {
+            out.push(c);
+            while let Some(next) = chars.next() {
+                out.push(next);
+                if next == '\\' && c != '`' {
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                    continue;
+                }
+                if next == c {
+                    if chars.next_if_eq(&c).is_some() {
+                        out.push(c);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if c == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push(' ');
+                    break;
+                }
+            }
+        } else if c == '#' {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push(' ');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unquote_mysql_token(token: &str) -> Option<(String, bool)> {
+    if token.starts_with('\'') || token.starts_with('"') {
+        return None;
+    }
+    if token.starts_with('`') && token.ends_with('`') && token.len() >= 2 {
+        Some((token[1..token.len() - 1].replace("``", "`"), true))
+    } else if token.chars().next().is_some_and(is_sql_word) {
+        Some((token.to_ascii_lowercase(), false))
+    } else {
+        None
+    }
+}
+
+fn parse_qualified_target(
+    tokens: &[String],
+    idx: &mut usize,
+    default_schema: &str,
+) -> Option<(String, String)> {
+    let first = tokens.get(*idx)?;
+    let (name_or_schema, _) = unquote_mysql_token(first)?;
+    if tokens.get(*idx + 1).map(String::as_str) == Some(".")
+        && let Some(second) = tokens.get(*idx + 2)
+        && let Some((table_name, _)) = unquote_mysql_token(second)
+    {
+        *idx += 3;
+        return Some((name_or_schema, table_name));
+    }
+    *idx += 1;
+    Some((default_schema.to_owned(), name_or_schema))
+}
+
+fn is_stmt_boundary(prev: Option<&str>) -> bool {
+    matches!(
+        prev,
+        None | Some(";" | "BEGIN" | "THEN" | "ELSE" | "DO" | "REPEAT" | "LOOP" | ":")
+    )
+}
+
+fn collect_joined_table_targets(
+    tokens: &[String],
+    i: &mut usize,
+    default_schema: &str,
+    stop_tokens: &[&str],
+    targets: &mut Vec<TriggerSideEffectTarget>,
+) {
+    let mut in_join_condition = false;
+    let mut paren_depth: usize = 0;
+    while *i < tokens.len() {
+        let cur = tokens[*i].as_str();
+        if cur == "(" {
+            paren_depth += 1;
+            *i += 1;
+            continue;
+        }
+        if cur == ")" {
+            paren_depth = paren_depth.saturating_sub(1);
+            *i += 1;
+            continue;
+        }
+        if paren_depth == 0 && stop_tokens.contains(&cur) {
+            break;
+        }
+        if paren_depth == 0
+            && matches!(
+                cur,
+                "," | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "CROSS" | "STRAIGHT_JOIN" | "OUTER"
+            )
+        {
+            in_join_condition = false;
+            *i += 1;
+            continue;
+        }
+        if paren_depth == 0 && matches!(cur, "ON" | "USING") {
+            in_join_condition = true;
+            *i += 1;
+            continue;
+        }
+        if in_join_condition || paren_depth > 0 {
+            *i += 1;
+            continue;
+        }
+        if let Some((schema, table)) = parse_qualified_target(tokens, i, default_schema) {
+            targets.push(TriggerSideEffectTarget::Table { schema, table });
+            if tokens.get(*i).map(String::as_str) == Some("AS") {
+                *i += 2;
+            } else if tokens.get(*i).map(String::as_str).is_some_and(|next| {
+                !stop_tokens.contains(&next)
+                    && !matches!(
+                        next,
+                        "," | "JOIN"
+                            | "INNER"
+                            | "LEFT"
+                            | "RIGHT"
+                            | "CROSS"
+                            | "STRAIGHT_JOIN"
+                            | "ON"
+                            | "USING"
+                    )
+            }) {
+                *i += 1;
+            }
+        } else {
+            *i += 1;
+        }
+    }
+}
+
+/// Inspects a MySQL trigger definition (`ACTION_STATEMENT`) for writes (`INSERT`, `REPLACE`,
+/// `UPDATE`, `DELETE`, or `CALL`) targeting tables/procedures other than its subject table.
+pub(crate) fn detect_trigger_side_effect_targets(
+    default_schema: &str,
+    sql: &str,
+) -> Vec<TriggerSideEffectTarget> {
+    let cleaned = strip_sql_comments(sql);
+    let tokens = normalize_action(&cleaned);
+    let mut targets = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let prev = i
+            .checked_sub(1)
+            .and_then(|p| tokens.get(p).map(String::as_str));
+        if is_stmt_boundary(prev) {
+            match tokens[i].as_str() {
+                "INSERT" | "REPLACE" => {
+                    i += 1;
+                    while let Some(tok) = tokens.get(i).map(String::as_str) {
+                        if matches!(
+                            tok,
+                            "LOW_PRIORITY" | "DELAYED" | "HIGH_PRIORITY" | "IGNORE" | "INTO"
+                        ) {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some((schema, table)) =
+                        parse_qualified_target(&tokens, &mut i, default_schema)
+                    {
+                        targets.push(TriggerSideEffectTarget::Table { schema, table });
+                    }
+                    continue;
+                }
+                "UPDATE" => {
+                    i += 1;
+                    while let Some(tok) = tokens.get(i).map(String::as_str) {
+                        if matches!(tok, "LOW_PRIORITY" | "IGNORE") {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    collect_joined_table_targets(
+                        &tokens,
+                        &mut i,
+                        default_schema,
+                        &["SET", ";"],
+                        &mut targets,
+                    );
+                    continue;
+                }
+                "DELETE" => {
+                    i += 1;
+                    while let Some(tok) = tokens.get(i).map(String::as_str) {
+                        if matches!(tok, "LOW_PRIORITY" | "QUICK" | "IGNORE") {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if tokens.get(i).map(String::as_str) == Some("FROM") {
+                        i += 1;
+                        if tokens.get(i + 1).map(String::as_str) == Some("USING")
+                            || tokens.get(i + 3).map(String::as_str) == Some("USING")
+                        {
+                            while i < tokens.len() && tokens[i] != "USING" {
+                                i += 1;
+                            }
+                            if i < tokens.len() {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        while i < tokens.len() && !matches!(tokens[i].as_str(), "FROM" | ";") {
+                            i += 1;
+                        }
+                        if tokens.get(i).map(String::as_str) == Some("FROM") {
+                            i += 1;
+                        }
+                    }
+                    collect_joined_table_targets(
+                        &tokens,
+                        &mut i,
+                        default_schema,
+                        &["WHERE", "ORDER", "LIMIT", ";"],
+                        &mut targets,
+                    );
+                    continue;
+                }
+                "CALL" => {
+                    i += 1;
+                    if let Some((schema, name)) =
+                        parse_qualified_target(&tokens, &mut i, default_schema)
+                    {
+                        targets.push(TriggerSideEffectTarget::Procedure { schema, name });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn target_matches_set(
+    set: &BTreeSet<(String, String)>,
+    target_schema: &str,
+    target_table: &str,
+) -> bool {
+    set.iter()
+        .any(|(s, t)| s.eq_ignore_ascii_case(target_schema) && t.eq_ignore_ascii_case(target_table))
+}
+
+async fn is_table_bidirectionally_guarded(
+    conn: &mut Conn,
+    outbox_schema: &str,
+    target_schema: &str,
+    target_table: &str,
+    scope: Option<&EventScope>,
+) -> SyncResult<bool> {
+    let registry_exists: Option<u8> = conn
+        .exec_first(
+            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+             WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+            (outbox_schema, TRIGGER_REGISTRY_TABLE),
+        )
+        .await
+        .map_err(|e| SyncError::SchemaMismatch(format!("check trigger registry existence: {e}")))?;
+    if registry_exists.is_none() {
+        return Ok(false);
+    }
+    let sql = format!(
+        "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
+         WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? \
+         ORDER BY TRIGGER_NAME"
+    );
+    let triggers: Vec<TriggerInfo> = conn
+        .exec_map(sql, (target_schema, target_table), trigger_from_row)
+        .await
+        .map_err(|e| SyncError::SchemaMismatch(format!("inspect target trigger guard: {e}")))?;
+    let registry = MySql55Dialect.qualified_name(outbox_schema, TRIGGER_REGISTRY_TABLE)?;
+    let mut covered_ops = HashSet::new();
+    for trig in triggers {
+        if trig.timing != TriggerTiming::After || trig.events.len() != 1 {
+            continue;
+        }
+        if !trig.definition.contains("Bifrost writer scope mismatch") {
+            continue;
+        }
+        let reg: Option<Vec<u8>> = conn
+            .exec_first(
+                format!(
+                    "SELECT `fingerprint` FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ?"
+                ),
+                (trig.schema_name.as_bytes(), trig.name.as_bytes()),
+            )
+            .await
+            .map_err(|e| SyncError::SchemaMismatch(format!("read target trigger registry: {e}")))?;
+        let active_owned = match scope {
+            Some(sc) => matches_active_registration(sc, &trig, reg.as_deref()),
+            None => reg
+                .as_deref()
+                .is_some_and(|bytes| bytes.first() == Some(&TRIGGER_FINGERPRINT_ACTIVE_TAG)),
+        };
+        if active_owned {
+            covered_ops.insert(trig.events[0]);
+        }
+    }
+    Ok(covered_ops.len() == 3)
+}
+
+/// Checks every non-Bifrost business trigger on `(table.schema_name, table.table_name)` for
+/// cross-table writes (`INSERT`/`REPLACE`/`UPDATE`/`DELETE`/`CALL`). Writes to tables lacking an
+/// active Bifrost bidirectional guard fail closed unless explicitly registered in `allowed_targets`.
+pub(crate) async fn check_cross_table_trigger_side_effects(
+    conn: &mut Conn,
+    outbox_schema: &str,
+    table: &TableSchema,
+    allowed_targets: &BTreeSet<(String, String)>,
+    scope: Option<&EventScope>,
+) -> SyncResult<()> {
+    let sql = format!(
+        "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
+         WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? \
+         ORDER BY TRIGGER_NAME"
+    );
+    let triggers: Vec<TriggerInfo> = conn
+        .exec_map(
+            sql,
+            (&table.schema_name, &table.table_name),
+            trigger_from_row,
+        )
+        .await
+        .map_err(|e| {
+            SyncError::SchemaMismatch(format!(
+                "inspect triggers for cross-table side effects: {e}"
+            ))
+        })?;
+    if triggers.is_empty() {
+        return Ok(());
+    }
+    let registry_exists: Option<u8> = conn
+        .exec_first(
+            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+             WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+            (outbox_schema, TRIGGER_REGISTRY_TABLE),
+        )
+        .await
+        .map_err(|e| SyncError::SchemaMismatch(format!("check trigger registry existence: {e}")))?;
+    let registry = if registry_exists.is_some() {
+        Some(MySql55Dialect.qualified_name(outbox_schema, TRIGGER_REGISTRY_TABLE)?)
+    } else {
+        None
+    };
+
+    for trig in triggers {
+        if let Some(ref reg_tbl) = registry {
+            let reg: Option<Vec<u8>> = conn
+                .exec_first(
+                    format!(
+                        "SELECT `fingerprint` FROM {reg_tbl} WHERE `trigger_schema` = ? AND `trigger_name` = ?"
+                    ),
+                    (trig.schema_name.as_bytes(), trig.name.as_bytes()),
+                )
+                .await
+                .map_err(|e| SyncError::SchemaMismatch(format!("check trigger ownership: {e}")))?;
+            if let Some(bytes) = reg {
+                let owned = match scope {
+                    Some(sc) => matches_owned_registration(sc, &trig, Some(&bytes)),
+                    None => matches!(
+                        bytes.first(),
+                        Some(&TRIGGER_FINGERPRINT_ACTIVE_TAG | &TRIGGER_FINGERPRINT_PENDING_TAG)
+                    ),
+                };
+                if owned {
+                    continue;
+                }
+            }
+        }
+        let detected = detect_trigger_side_effect_targets(&table.schema_name, &trig.definition);
+        for target in detected {
+            match target {
+                TriggerSideEffectTarget::Table {
+                    schema: ref target_schema,
+                    table: ref target_table,
+                } => {
+                    if target_schema.eq_ignore_ascii_case(&table.schema_name)
+                        && target_table.eq_ignore_ascii_case(&table.table_name)
+                    {
+                        continue;
+                    }
+                    if target_matches_set(allowed_targets, target_schema, target_table) {
+                        continue;
+                    }
+                    if is_table_bidirectionally_guarded(
+                        conn,
+                        outbox_schema,
+                        target_schema,
+                        target_table,
+                        scope,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "business trigger `{}`.`{}` on `{}`.`{}` writes to unguarded target table `{target_schema}`.`{target_table}`; guard `{target_schema}`.`{target_table}` or explicitly register the cross-table side effect",
+                        trig.schema_name, trig.name, table.schema_name, table.table_name
+                    )));
+                }
+                TriggerSideEffectTarget::Procedure { schema, name } => {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "business trigger `{}`.`{}` on `{}`.`{}` invokes stored procedure `{schema}`.`{name}`, whose cross-table side effects cannot be proven safe without an explicit trigger exemption",
+                        trig.schema_name, trig.name, table.schema_name, table.table_name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2400,6 +3037,54 @@ mod tests {
             }
             .validate()
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn detects_cross_table_business_trigger_side_effects() {
+        assert!(detect_trigger_side_effect_targets("app", "SET NEW.id = NEW.id").is_empty());
+        assert!(
+            detect_trigger_side_effect_targets(
+                "app",
+                "BEGIN /* INSERT INTO secret_tbl VALUES (1); */ -- UPDATE ignored SET x = 1\n SET NEW.note = 'DELETE FROM fake_tbl'; END"
+            )
+            .is_empty()
+        );
+        let targets = detect_trigger_side_effect_targets(
+            "app",
+            "BEGIN \
+                IF NEW.flag = 1 THEN \
+                    INSERT INTO `audit_log` (id) VALUES (NEW.id) ON DUPLICATE KEY UPDATE count = count + 1; \
+                END IF; \
+                UPDATE `other``db`.summary AS s JOIN `extra_tbl` e ON s.id = e.id SET s.n = NEW.id; \
+                DELETE FROM `archive_tbl` WHERE id = NEW.id; \
+                CALL app.sync_helper(NEW.id); \
+             END",
+        );
+        assert_eq!(
+            targets,
+            vec![
+                TriggerSideEffectTarget::Table {
+                    schema: "app".into(),
+                    table: "audit_log".into(),
+                },
+                TriggerSideEffectTarget::Table {
+                    schema: "other`db".into(),
+                    table: "summary".into(),
+                },
+                TriggerSideEffectTarget::Table {
+                    schema: "app".into(),
+                    table: "extra_tbl".into(),
+                },
+                TriggerSideEffectTarget::Table {
+                    schema: "app".into(),
+                    table: "archive_tbl".into(),
+                },
+                TriggerSideEffectTarget::Procedure {
+                    schema: "app".into(),
+                    name: "sync_helper".into(),
+                },
+            ]
         );
     }
 

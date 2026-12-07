@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use crate::config::{LargeColumns, PayloadConfig};
 use crate::core::errors::{SyncError, SyncResult};
-use crate::core::metadata::{ColumnSchema, MappingFingerprint, TableSchema};
+use crate::core::metadata::{ColumnSchema, MappingFingerprint, MysqlPacketLimits, TableSchema};
 use crate::core::models::{MAX_PK_COMPONENTS, PK_PAYLOAD_VERSION, PkTypeTag};
 use crate::core::row_payload::{
     COLUMN_HEADER_BYTES, EXTERNAL_DIGEST_BYTES, ROW_HEADER_BYTES, ROW_PAYLOAD_VERSION,
@@ -37,6 +37,8 @@ pub struct MySql55RowLayout {
     pub(crate) columns: Vec<(ColumnSchema, RowTypeTag)>,
     pub(crate) fingerprint: MappingFingerprint,
     pub(crate) payload: PayloadConfig,
+    /// Minimum of queried read-session and write-session `max_allowed_packet` bounds, when supplied.
+    pub(crate) paired_packet_limit: Option<u64>,
 }
 
 impl MySql55RowLayout {
@@ -89,7 +91,29 @@ impl MySql55RowLayout {
             columns,
             fingerprint,
             payload,
+            paired_packet_limit: None,
         })
+    }
+
+    /// Binds the layout's packet budget to the minimum of the queried read and write session limits.
+    pub fn with_paired_packet_limit(mut self, limits: MysqlPacketLimits) -> Self {
+        let shared = limits
+            .source_max_allowed_packet
+            .min(limits.target_max_allowed_packet);
+        self.paired_packet_limit = Some(shared);
+        self
+    }
+
+    pub(crate) fn effective_packet_sql(&self) -> String {
+        let session = "CAST(@@SESSION.max_allowed_packet AS SIGNED)";
+        let global = "CAST(@@GLOBAL.max_allowed_packet AS SIGNED)";
+        match self.paired_packet_limit {
+            Some(paired) => {
+                let capped = paired.min(i64::MAX as u64);
+                format!("LEAST({capped}, {session}, {global})")
+            }
+            None => format!("LEAST({session}, {global})"),
+        }
     }
 
     pub(crate) fn limits(&self) -> RowPayloadLimits {
@@ -326,8 +350,9 @@ impl MySql55Dialect {
         let configured_limit = layout.payload.max_inline_row_bytes;
         let overhead = super::reader::POLL_PACKET_OVERHEAD;
         let images = super::reader::POLL_IMAGE_COUNT;
+        let packet_sql = layout.effective_packet_sql();
         let limit = format!(
-            "LEAST({configured_limit}, GREATEST(0, FLOOR((CAST(@@SESSION.max_allowed_packet AS SIGNED) - {overhead}) / {images})))"
+            "LEAST({configured_limit}, GREATEST(0, FLOOR(({packet_sql} - {overhead}) / {images})))"
         );
         let fallback = match layout.payload.large_columns {
             LargeColumns::Inline => "NULL".into(),
@@ -489,5 +514,49 @@ mod tests {
                 .pk_payload_sql(TriggerRow::New, &[("k", Bytes); MAX_PK_COMPONENTS + 1])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn row_payload_sql_bounds_both_read_and_write_packet_limits() {
+        let table = TableSchema {
+            schema_name: "app".into(),
+            table_name: "items".into(),
+            columns: vec![ColumnSchema {
+                name: "id".into(),
+                data_type: "bigint".into(),
+                character_set: None,
+                collation: None,
+                max_length: None,
+                precision: None,
+                scale: None,
+                nullable: false,
+                unsigned: false,
+                default_expression: None,
+            }],
+            primary_key: vec!["id".into()],
+            unique_constraints: vec![],
+            foreign_keys: vec![],
+            storage_engine: Some("InnoDB".into()),
+        };
+        let default_layout = MySql55RowLayout::new(
+            &table,
+            &["id"],
+            MappingFingerprint([0x11; 32]),
+            PayloadConfig::default(),
+        )
+        .unwrap();
+        let default_sql = MySql55Dialect
+            .row_payload_sql(TriggerRow::New, &default_layout)
+            .unwrap();
+        assert!(default_sql.contains("LEAST(CAST(@@SESSION.max_allowed_packet AS SIGNED), CAST(@@GLOBAL.max_allowed_packet AS SIGNED))"));
+
+        let paired_layout = default_layout.with_paired_packet_limit(MysqlPacketLimits {
+            source_max_allowed_packet: 1_048_576,
+            target_max_allowed_packet: 8_388_608,
+        });
+        let paired_sql = MySql55Dialect
+            .row_payload_sql(TriggerRow::New, &paired_layout)
+            .unwrap();
+        assert!(paired_sql.contains("LEAST(1048576, CAST(@@SESSION.max_allowed_packet AS SIGNED), CAST(@@GLOBAL.max_allowed_packet AS SIGNED))"));
     }
 }

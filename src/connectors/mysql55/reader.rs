@@ -536,30 +536,19 @@ impl MySql55Reader {
                     let peer_image = match decode_peer_baseline(peer, peer_row, layout)? {
                         Some((version, image)) => {
                             baseline.insert(peer_node_id.to_owned(), version);
-                            image
+                            Some(image)
                         }
                         None => {
-                            // The local key exists but the peer has never touched it. Record an
-                            // explicit absent baseline (generation 0, version 0) and a tombstone
-                            // image so core apply can verify both sides deterministically.
-                            baseline.insert(
-                                peer_node_id.to_owned(),
-                                RowVersion {
-                                    generation: 0,
-                                    version: 0,
-                                },
-                            );
-                            PeerImageEvidence {
-                                mapping_fingerprint: layout.fingerprint,
-                                image_digest: PeerImageEvidence::tombstone_digest(),
-                                row: None,
-                            }
+                            // `peer_baseline IS NULL` means MySQL did not record a peer baseline
+                            // for this key. Leave peer evidence absent (`None`, unknown) rather than
+                            // fabricating a tombstone `(0, 0)` without target absence proof.
+                            None
                         }
                     };
                     Ok(Some(KeyVersionEvidence {
                         key: key.clone(),
                         baseline,
-                        peer_image: Some(peer_image),
+                        peer_image,
                         new_version: event.event_id,
                     }))
                 }
@@ -1041,6 +1030,7 @@ fn decode_peer_baseline(
             mapping_fingerprint: layout.fingerprint,
             image_digest: digest,
             row,
+            absent_proof: None,
         },
     )))
 }

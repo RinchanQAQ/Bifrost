@@ -660,6 +660,11 @@ impl BidirectionalApplyContext {
                                 .into(),
                         ));
                     }
+                    if peer.absent_proof.is_some() {
+                        return Err(SyncError::PayloadVerificationFailed(
+                            "present peer row cannot carry an absent proof".into(),
+                        ));
+                    }
                     if row.mapping_fingerprint() != peer.mapping_fingerprint {
                         return Err(SyncError::SchemaMismatch(
                             "peer row does not match the peer baseline mapping".into(),
@@ -672,21 +677,100 @@ impl BidirectionalApplyContext {
                     }
                 }
                 None => {
-                    if peer.image_digest
-                        != crate::core::conflict::PeerImageEvidence::tombstone_digest()
-                    {
-                        return Err(SyncError::PayloadVerificationFailed(
-                            "missing peer row must carry the tombstone digest".into(),
-                        ));
-                    }
-                    if peer_version.generation == 0 && peer_version.version != 0 {
-                        return Err(SyncError::ConflictPending(
-                            "absent peer baseline must carry version 0".into(),
-                        ));
+                    if peer_version.generation == 0 {
+                        if peer_version.version != 0 {
+                            return Err(SyncError::ConflictPending(
+                                "absent peer baseline must carry version 0".into(),
+                            ));
+                        }
+                        if peer.image_digest
+                            == crate::core::conflict::PeerImageEvidence::tombstone_digest()
+                        {
+                            return Err(SyncError::ConflictPending(
+                                "unverified tombstone digest without peer generation cannot prove peer absence"
+                                    .into(),
+                            ));
+                        }
+                        if peer.image_digest
+                            != crate::core::conflict::PeerImageEvidence::absent_digest()
+                        {
+                            return Err(SyncError::PayloadVerificationFailed(
+                                "absent peer baseline must carry the absent digest".into(),
+                            ));
+                        }
+                        peer.verify_absent_proof(
+                            &self.apply.scope.pipeline_id,
+                            self.target_node_id(),
+                            &event.table_name,
+                            &evidence.key,
+                        )?;
+                    } else {
+                        if peer.absent_proof.is_some() {
+                            return Err(SyncError::PayloadVerificationFailed(
+                                "replicated peer tombstone cannot carry an unseeded absent proof"
+                                    .into(),
+                            ));
+                        }
+                        if peer.image_digest
+                            != crate::core::conflict::PeerImageEvidence::tombstone_digest()
+                        {
+                            return Err(SyncError::PayloadVerificationFailed(
+                                "missing peer row must carry the tombstone digest".into(),
+                            ));
+                        }
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Promotes an unknown peer baseline (`peer_image: None`) to confirmed-absent `(0, 0)` after
+    /// verifying on the target database that `key` has no existing row.
+    pub fn confirm_absent_peer(
+        &self,
+        event: &mut OutboxEvent,
+        key: &PkPayload,
+        proof: crate::core::conflict::PeerImageEvidence,
+    ) -> SyncResult<()> {
+        if proof.row.is_some()
+            || proof.image_digest != crate::core::conflict::PeerImageEvidence::absent_digest()
+        {
+            return Err(SyncError::PayloadVerificationFailed(
+                "confirmed peer absence requires the absent digest and no row image".into(),
+            ));
+        }
+        proof.verify_absent_proof(
+            &self.apply.scope.pipeline_id,
+            self.target_node_id(),
+            &event.table_name,
+            key,
+        )?;
+        let causality = event.causality.as_mut().ok_or_else(|| {
+            SyncError::ConflictPending("event lacks causal metadata for absence proof".into())
+        })?;
+        let evidence = causality
+            .keys
+            .iter_mut()
+            .find(|entry| &entry.key == key)
+            .ok_or_else(|| {
+                SyncError::ConflictPending(
+                    "absent peer key is not present in event causal evidence".into(),
+                )
+            })?;
+        if evidence.baseline.contains_key(self.target_node_id()) || evidence.peer_image.is_some() {
+            return Err(SyncError::ConflictPending(
+                "cannot overwrite an existing peer baseline with an absent proof".into(),
+            ));
+        }
+        evidence.baseline.insert(
+            self.target_node_id().to_owned(),
+            RowVersion {
+                generation: 0,
+                version: 0,
+            },
+        );
+        evidence.peer_image = Some(proof);
         Ok(())
     }
 }
@@ -1124,6 +1208,7 @@ mod tests {
                         mapping_fingerprint: MappingFingerprint([0; 32]),
                         image_digest: crate::core::conflict::PeerImageEvidence::tombstone_digest(),
                         row: None,
+                        absent_proof: None,
                     }),
                     new_version: 2,
                 })
@@ -1162,6 +1247,74 @@ mod tests {
             context.validate_event(&missing_key),
             Err(SyncError::ConflictPending(_))
         ));
+
+        // Unknown peer state (`peer_image: None`) and unverified (0,0) tombstone MUST fail closed.
+        let mut unknown_peer = event.clone();
+        let entry = &mut unknown_peer.causality.as_mut().unwrap().keys[0];
+        let unknown_key = entry.key.clone();
+        entry.baseline.remove("mysql");
+        entry.peer_image = None;
+        assert!(matches!(
+            context.validate_event(&unknown_peer),
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        let mut fabricated_tombstone = unknown_peer.clone();
+        let fabricated_entry = &mut fabricated_tombstone.causality.as_mut().unwrap().keys[0];
+        fabricated_entry.baseline.insert(
+            "mysql".into(),
+            RowVersion {
+                generation: 0,
+                version: 0,
+            },
+        );
+        fabricated_entry.peer_image = Some(crate::core::conflict::PeerImageEvidence {
+            mapping_fingerprint: MappingFingerprint([0; 32]),
+            image_digest: crate::core::conflict::PeerImageEvidence::tombstone_digest(),
+            row: None,
+            absent_proof: None,
+        });
+        assert!(matches!(
+            context.validate_event(&fabricated_tombstone),
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        let mut unverified_absent_digest = fabricated_tombstone.clone();
+        unverified_absent_digest.causality.as_mut().unwrap().keys[0]
+            .peer_image
+            .as_mut()
+            .unwrap()
+            .image_digest = crate::core::conflict::PeerImageEvidence::absent_digest();
+        assert!(matches!(
+            context.validate_event(&unverified_absent_digest),
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        let wrong_table_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
+            "sync",
+            "mysql",
+            "other_table",
+            &unknown_key,
+            MappingFingerprint([0; 32]),
+        )
+        .unwrap();
+        assert!(matches!(
+            context.confirm_absent_peer(&mut unknown_peer.clone(), &unknown_key, wrong_table_proof),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+
+        let valid_absent_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
+            "sync",
+            "mysql",
+            "items",
+            &unknown_key,
+            MappingFingerprint([0; 32]),
+        )
+        .unwrap();
+        context
+            .confirm_absent_peer(&mut unknown_peer, &unknown_key, valid_absent_proof)
+            .unwrap();
+        context.validate_event(&unknown_peer).unwrap();
 
         let batch = ApplyBatch::new(
             apply.scope.clone(),

@@ -61,17 +61,96 @@ pub struct KeyVersionEvidence {
     pub new_version: u64,
 }
 
+/// Proof constructed only after explicitly confirming against the target database that a key does
+/// not exist (`RowVersion { generation: 0, version: 0 }`). Distinct from unknown/NULL capture state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedAbsentProof([u8; 32]);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerImageEvidence {
     pub mapping_fingerprint: MappingFingerprint,
     pub image_digest: [u8; 32],
     pub row: Option<RowPayload>,
+    pub absent_proof: Option<ConfirmedAbsentProof>,
 }
 
 impl PeerImageEvidence {
     pub fn tombstone_digest() -> [u8; 32] {
         Sha256::digest(b"bifrost/tombstone/v1").into()
     }
+
+    pub fn absent_digest() -> [u8; 32] {
+        Sha256::digest(b"bifrost/absent/v1").into()
+    }
+
+    /// Construct confirmed-absent peer baseline evidence for `(pipeline_id, target_node_id, table, key)`.
+    /// Callers must only build this after querying the target store and proving zero matching rows exist.
+    pub fn confirmed_absent(
+        pipeline_id: &str,
+        target_node_id: &str,
+        table: &str,
+        key: &PkPayload,
+        mapping_fingerprint: MappingFingerprint,
+    ) -> SyncResult<Self> {
+        let proof_digest =
+            absent_proof_digest(pipeline_id, target_node_id, table, key, mapping_fingerprint)?;
+        Ok(Self {
+            mapping_fingerprint,
+            image_digest: Self::absent_digest(),
+            row: None,
+            absent_proof: Some(ConfirmedAbsentProof(proof_digest)),
+        })
+    }
+
+    pub fn verify_absent_proof(
+        &self,
+        pipeline_id: &str,
+        target_node_id: &str,
+        table: &str,
+        key: &PkPayload,
+    ) -> SyncResult<()> {
+        let Some(proof) = &self.absent_proof else {
+            return Err(SyncError::ConflictPending(
+                "absent peer baseline lacks target-verified absence proof".into(),
+            ));
+        };
+        let expected = absent_proof_digest(
+            pipeline_id,
+            target_node_id,
+            table,
+            key,
+            self.mapping_fingerprint,
+        )?;
+        if proof.0 != expected {
+            return Err(SyncError::PayloadVerificationFailed(
+                "confirmed peer absence proof does not match the target key or mapping".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn absent_proof_digest(
+    pipeline_id: &str,
+    target_node_id: &str,
+    table: &str,
+    key: &PkPayload,
+    mapping_fingerprint: MappingFingerprint,
+) -> SyncResult<[u8; 32]> {
+    let encoded_pk = key.encode()?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"bifrost/absent-proof/v1");
+    for part in [
+        pipeline_id.as_bytes(),
+        target_node_id.as_bytes(),
+        table.as_bytes(),
+        encoded_pk.as_slice(),
+        &mapping_fingerprint.0,
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    Ok(hasher.finalize().into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

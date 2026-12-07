@@ -167,16 +167,20 @@ pub async fn execute_guarded_transaction_with_fault(
     };
     match write {
         Ok(affected) => {
-            if fault == Some(GuardFault::UncertainCommit) {
-                let _ = conn.disconnect().await;
-                return Err(SyncError::TransactionError {
-                    kind: TransactionKind::Other,
-                    message: "MySQL guarded commit outcome is uncertain; connection evicted".into(),
-                });
-            }
             if let Err(error) = conn.query_drop("COMMIT").await {
                 let _ = conn.disconnect().await;
                 return Err(mysql_error("commit MySQL guarded transaction", error));
+            }
+            if fault == Some(GuardFault::UncertainCommit) {
+                // Inject connection/result loss AFTER COMMIT was sent and executed on MySQL,
+                // modeling uncertain commit outcome where caller cannot trust or ACK and must
+                // evict the connection from the pool.
+                let _ = conn.disconnect().await;
+                return Err(SyncError::TransactionError {
+                    kind: TransactionKind::Other,
+                    message: "MySQL guarded commit outcome is uncertain after COMMIT dispatch; connection evicted"
+                        .into(),
+                });
             }
             Ok((conn, Ok(affected)))
         }

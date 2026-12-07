@@ -1526,8 +1526,13 @@ async fn pg_chunked_read_and_verify(
     Ok(assembled)
 }
 
+fn allow_global_packet_mutation() -> bool {
+    env::var("BIFROST_POC_ALLOW_GLOBAL").ok().as_deref() == Some("1")
+}
+
 #[tokio::test]
 async fn poc_bi_2_row_payload_codec_and_large_columns() -> Result<()> {
+    let allow_global = allow_global_packet_mutation();
     let _guard = db_lock().lock().await;
     let env = DualDbEnv::from_env();
     let scope = IsolatedPocScope::new("bi2");
@@ -1542,23 +1547,23 @@ async fn poc_bi_2_row_payload_codec_and_large_columns() -> Result<()> {
         let mut lock_conn = lock_pool.get_conn().await?;
         configure_mysql_session(&mut lock_conn).await?;
 
-        let acquired: Option<u64> = lock_conn
-            .query_first("SELECT GET_LOCK('bifrost_test_global_packet_lock', 30)")
-            .await?;
-        ensure!(
-            acquired == Some(1),
-            "failed to acquire MySQL global packet test lock"
-        );
+        let mut holds_packet_lock = false;
+        if allow_global {
+            let acquired: Option<u64> = lock_conn
+                .query_first("SELECT GET_LOCK('bifrost_test_global_packet_lock', 30)")
+                .await?;
+            ensure!(
+                acquired == Some(1),
+                "failed to acquire MySQL global packet test lock"
+            );
+            holds_packet_lock = true;
+        }
 
         let inner_res: Result<()> = async {
             let orig_global_packet: u64 = lock_conn
                 .query_first("SELECT @@global.max_allowed_packet")
                 .await?
                 .context("read @@global.max_allowed_packet")?;
-            ensure!(
-                orig_global_packet == CAPTURE_PACKET_BUDGET_BYTES,
-                "expected default MySQL 5.5 max_allowed_packet = 1 MiB (1048576), got {orig_global_packet}"
-            );
 
             let env_task = env.clone();
             let scope_task = scope.clone();
@@ -1570,7 +1575,14 @@ async fn poc_bi_2_row_payload_codec_and_large_columns() -> Result<()> {
                 );
                 let mut mysql_root = inner_pool.get_conn().await?;
                 configure_mysql_session(&mut mysql_root).await?;
-                let res = poc_bi_2_inner(&env_task, &scope_task, &mut mysql_root, orig_global_packet).await;
+                let res = poc_bi_2_inner(
+                    &env_task,
+                    &scope_task,
+                    &mut mysql_root,
+                    orig_global_packet,
+                    allow_global,
+                )
+                .await;
                 drop(mysql_root);
                 let _ = inner_pool.disconnect().await;
                 res
@@ -1581,29 +1593,34 @@ async fn poc_bi_2_row_payload_codec_and_large_columns() -> Result<()> {
                 Err(join_err) => Err(anyhow!("poc_bi_2 panicked: {join_err}")),
             };
 
-            // Always restore original GLOBAL max_allowed_packet before exiting (even on panic).
-            let restore_res = lock_conn
-                .query_drop(format!(
-                    "SET GLOBAL max_allowed_packet = {orig_global_packet}"
-                ))
-                .await;
-            let verify_pkt: u64 = lock_conn
-                .query_first("SELECT @@global.max_allowed_packet")
-                .await?
-                .unwrap_or(0);
-            restore_res?;
-            ensure!(
-                verify_pkt == orig_global_packet,
-                "failed to restore @@global.max_allowed_packet"
-            );
+            if allow_global {
+                let restore_res = lock_conn
+                    .query_drop(format!(
+                        "SET GLOBAL max_allowed_packet = {orig_global_packet}"
+                    ))
+                    .await;
+                let verify_pkt: u64 = lock_conn
+                    .query_first("SELECT @@global.max_allowed_packet")
+                    .await?
+                    .unwrap_or(0);
+                restore_res?;
+                ensure!(
+                    verify_pkt == orig_global_packet,
+                    "failed to restore @@global.max_allowed_packet"
+                );
+            }
             result
         }
         .await;
 
-        let unlock_res = lock_conn
-            .query_drop("SELECT RELEASE_LOCK('bifrost_test_global_packet_lock')")
-            .await
-            .context("release MySQL global packet test lock");
+        let unlock_res = if holds_packet_lock {
+            lock_conn
+                .query_drop("SELECT RELEASE_LOCK('bifrost_test_global_packet_lock')")
+                .await
+                .context("release MySQL global packet test lock")
+        } else {
+            Ok(())
+        };
         drop(lock_conn);
         lock_pool.disconnect().await?;
         inner_res.and(unlock_res)
@@ -1619,6 +1636,7 @@ async fn poc_bi_2_inner(
     scope: &IsolatedPocScope,
     mysql_root: &mut MySqlConn,
     orig_global_packet: u64,
+    allow_global: bool,
 ) -> Result<()> {
     let schema = scope.schema.as_str();
     let pipeline_id = scope.pipeline_id.as_str();
@@ -2123,12 +2141,21 @@ async fn poc_bi_2_inner(
     assert!(big_blob_v1.len() > CAPTURE_PACKET_BUDGET_BYTES as usize);
     assert!(big_text_v1.len() > CAPTURE_PACKET_BUDGET_BYTES as usize);
 
+    if orig_global_packet < 8_388_608 && !allow_global {
+        println!(
+            "[PoC-BI-2.B SKIPPED] server @@GLOBAL.max_allowed_packet={orig_global_packet} < 8388608 and BIFROST_POC_ALLOW_GLOBAL != 1; refusing temporary SET GLOBAL max_allowed_packet mutation"
+        );
+        return Ok(());
+    }
+
     // 1. Open a legitimate business writer connection with 8 MiB packet budget (so inserting > 1 MiB
     //    BLOB+TEXT is itself a valid business write), then immediately restore GLOBAL max_allowed_packet
     //    back to 1 MiB so the consumer/reader and target applier connections run under the 1 MiB budget!
-    mysql_root
-        .query_drop("SET GLOBAL max_allowed_packet = 8388608")
-        .await?;
+    if allow_global {
+        mysql_root
+            .query_drop("SET GLOBAL max_allowed_packet = 8388608")
+            .await?;
+    }
     let writer_pool =
         env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, Some(schema));
     let mut mysql_writer = writer_pool.get_conn().await?;
@@ -2137,14 +2164,16 @@ async fn poc_bi_2_inner(
         .query_first("SELECT @@max_allowed_packet")
         .await?
         .unwrap_or(0);
-    assert_eq!(writer_pkt, 8_388_608);
+    ensure!(writer_pkt >= 8_388_608);
 
-    // Restore GLOBAL max_allowed_packet to 1 MiB (1048576) before opening 1 MiB consumer/reader connections.
-    mysql_root
-        .query_drop(format!(
-            "SET GLOBAL max_allowed_packet = {orig_global_packet}"
-        ))
-        .await?;
+    // Restore GLOBAL max_allowed_packet to original (1 MiB) before opening 1 MiB consumer/reader connections.
+    if allow_global {
+        mysql_root
+            .query_drop(format!(
+                "SET GLOBAL max_allowed_packet = {orig_global_packet}"
+            ))
+            .await?;
+    }
     let reader_1m_pool =
         env.mysql_pool_for(&env.mysql_root_user, &env.mysql_root_password, Some(schema));
     let mut mysql_reader_1m = reader_1m_pool.get_conn().await?;
@@ -2153,9 +2182,9 @@ async fn poc_bi_2_inner(
         .query_first("SELECT @@max_allowed_packet")
         .await?
         .unwrap_or(0);
-    assert_eq!(
-        reader_pkt, CAPTURE_PACKET_BUDGET_BYTES,
-        "consumer/reader connection must run under 1 MiB max_allowed_packet"
+    ensure!(
+        reader_pkt == orig_global_packet,
+        "consumer/reader connection packet mismatch ({reader_pkt} vs {orig_global_packet})"
     );
 
     // Measure baseline small-row insert vs >1 MiB external_digest trigger transaction cost.
@@ -3315,11 +3344,11 @@ async fn recover_handoff_from_durable_records(
         )
         .await?;
     ensure!(
-        p_outbox
-            .as_ref()
-            .map(|r| (r.get::<_, i16>(0), r.get::<_, i64>(1)))
-            == Some((0, pg_generation)),
-        "PG outbox event must still be pending in the expected generation"
+        matches!(
+            p_outbox.as_ref().map(|r| (r.get::<_, i16>(0), r.get::<_, i64>(1))),
+            Some((0 | 1, g)) if g == pg_generation
+        ),
+        "PG outbox event must belong to the expected generation for durable handoff recovery"
     );
 
     let live_pg_lease: i64 = pg
@@ -3432,21 +3461,14 @@ async fn ack_recovered_conflict(
         "generation mismatch blocks ACK"
     );
 
-    let mysql_lease: Option<(i64, i64)> = mysql
-        .exec_first(
-            "SELECT source_generation, lease_epoch FROM sync_pipeline_state_bi3 WHERE pipeline_id = ?",
-            (pipeline_id,),
-        )
-        .await?;
-    ensure!(
-        mysql_lease == Some((expected_generation, lease_epoch)),
-        "stale MySQL lease or generation blocks ACK"
-    );
-    let pg_lease = pg
+    // Single PG transaction: lock pipeline state + audit proof + outbox row together to avoid TOCTOU,
+    // and accept an already-ACKed PG row during partial-ACK recovery.
+    let pg_tx = pg.transaction().await?;
+    let pg_lease = pg_tx
         .query_one(
             &format!(
                 "SELECT source_generation, lease_epoch FROM {schema}.sync_pipeline_state_bi3 \
-                 WHERE pipeline_id = $1"
+                 WHERE pipeline_id = $1 FOR UPDATE"
             ),
             &[&pipeline_id],
         )
@@ -3456,12 +3478,11 @@ async fn ack_recovered_conflict(
             == (expected_generation, lease_epoch),
         "stale PG lease or generation blocks ACK"
     );
-
-    let audit = pg
+    let audit = pg_tx
         .query_opt(
             &format!(
                 "SELECT resolution_status, mysql_repaired, pg_repaired \
-                 FROM {schema}.sync_conflict_audit WHERE resolution_id = $1"
+                 FROM {schema}.sync_conflict_audit WHERE resolution_id = $1 FOR SHARE"
             ),
             &[&resolution_id],
         )
@@ -3474,39 +3495,115 @@ async fn ack_recovered_conflict(
         )) == Some(("RESOLVED".into(), true, true)),
         "PG conflict audit completion proof required before ACK"
     );
-
-    let pg_updated = pg
-        .execute(
+    let pg_outbox = pg_tx
+        .query_opt(
             &format!(
-                "UPDATE {schema}.sync_outbox_bi3 SET status = 1 \
-                 WHERE id = $1 AND capture_generation = $2 AND status = 0"
+                "SELECT status, capture_generation FROM {schema}.sync_outbox_bi3 \
+                 WHERE id = $1 FOR UPDATE"
             ),
-            &[&p_id, &expected_generation],
+            &[&p_id],
         )
         .await?;
-    ensure!(pg_updated == 1, "PG outbox ACK did not match active row");
-    mysql
-        .exec_drop(
-            "UPDATE sync_outbox_bi3 AS o \
-             JOIN sync_conflict_handoff AS h ON h.resolution_id = ? \
-             JOIN sync_pipeline_state_bi3 AS s ON s.pipeline_id = h.pipeline_id \
-             SET o.status = 1 \
-             WHERE o.id = ? AND o.capture_generation = ? AND o.status = 0 \
-               AND h.mysql_applied = 1 AND h.pg_audit_synced = 1 \
-               AND s.lease_epoch = ? AND s.source_generation = ?",
-            (
-                resolution_id,
-                m_id,
-                expected_generation,
-                lease_epoch,
-                expected_generation,
-            ),
-        )
-        .await?;
+    let (pg_status, pg_cap_gen) = pg_outbox
+        .map(|r| (r.get::<_, i16>(0), r.get::<_, i64>(1)))
+        .context("missing PG outbox row for ACK")?;
     ensure!(
-        mysql.affected_rows() == 1,
-        "MySQL outbox ACK did not match active row"
+        pg_cap_gen == expected_generation,
+        "PG outbox generation mismatch blocks ACK"
     );
+    if pg_status == 0 {
+        let pg_updated = pg_tx
+            .execute(
+                &format!(
+                    "UPDATE {schema}.sync_outbox_bi3 SET status = 1 \
+                     WHERE id = $1 AND capture_generation = $2 AND status = 0"
+                ),
+                &[&p_id, &expected_generation],
+            )
+            .await?;
+        ensure!(pg_updated == 1, "PG outbox ACK did not match active row");
+    } else {
+        ensure!(
+            pg_status == 1,
+            "PG outbox row in unexpected status {pg_status}"
+        );
+    }
+
+    // Complete MySQL ACK inside one locked transaction before committing PG ACK if PG was still pending.
+    mysql.query_drop("START TRANSACTION").await?;
+    let mysql_res: Result<()> = async {
+        let mysql_lease: Option<(i64, i64)> = mysql
+            .exec_first(
+                "SELECT source_generation, lease_epoch FROM sync_pipeline_state_bi3 \
+                 WHERE pipeline_id = ? FOR UPDATE",
+                (pipeline_id,),
+            )
+            .await?;
+        ensure!(
+            mysql_lease == Some((expected_generation, lease_epoch)),
+            "stale MySQL lease or generation blocks ACK"
+        );
+        let locked_handoff: Option<(u8, u8)> = mysql
+            .exec_first(
+                "SELECT mysql_applied, pg_audit_synced FROM sync_conflict_handoff \
+                 WHERE resolution_id = ? FOR UPDATE",
+                (resolution_id,),
+            )
+            .await?;
+        ensure!(
+            locked_handoff == Some((1, 1)),
+            "locked handoff proof missing for MySQL ACK"
+        );
+        let m_state: Option<(u8, i64)> = mysql
+            .exec_first(
+                "SELECT status, capture_generation FROM sync_outbox_bi3 WHERE id = ? FOR UPDATE",
+                (m_id,),
+            )
+            .await?;
+        let (m_status, m_cap_gen) = m_state.context("missing MySQL outbox row for ACK")?;
+        ensure!(
+            m_cap_gen == expected_generation,
+            "MySQL outbox generation mismatch blocks ACK"
+        );
+        if m_status == 0 {
+            mysql
+                .exec_drop(
+                    "UPDATE sync_outbox_bi3 AS o \
+                     JOIN sync_conflict_handoff AS h ON h.resolution_id = ? \
+                     JOIN sync_pipeline_state_bi3 AS s ON s.pipeline_id = h.pipeline_id \
+                     SET o.status = 1 \
+                     WHERE o.id = ? AND o.capture_generation = ? AND o.status = 0 \
+                       AND h.mysql_applied = 1 AND h.pg_audit_synced = 1 \
+                       AND s.lease_epoch = ? AND s.source_generation = ?",
+                    (
+                        resolution_id,
+                        m_id,
+                        expected_generation,
+                        lease_epoch,
+                        expected_generation,
+                    ),
+                )
+                .await?;
+            ensure!(
+                mysql.affected_rows() == 1,
+                "MySQL outbox ACK did not match active row"
+            );
+        } else {
+            ensure!(
+                m_status == 1,
+                "MySQL outbox row in unexpected status {m_status}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = mysql_res {
+        let _ = mysql.query_drop("ROLLBACK").await;
+        let _ = pg_tx.rollback().await;
+        return Err(err);
+    }
+    mysql.query_drop("COMMIT").await?;
+    pg_tx.commit().await?;
     Ok(())
 }
 
@@ -4985,8 +5082,125 @@ async fn poc_bi_3_inner(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()>
         fetch_pg_account(&pg, scope, 3006).await?.unwrap().balance,
         Decimal::new(62000, 2)
     );
+
+    // Partial ACK recovery test (M4): simulate PG committing its outbox ACK (status = 1) right
+    // before crashing BEFORE MySQL outbox status = 1, then recover cleanly from durable records.
+    {
+        let acct_3010 = AccountRow {
+            id: 3010,
+            owner_name: "PartialAckUser".into(),
+            balance: Decimal::new(40000, 2),
+            status: "ACTIVE".into(),
+            note: Some("partial_ack_seed".into()),
+        };
+        seed_converged_account(&mut mysql, &mut pg, scope, &acct_3010).await?;
+        mysql
+            .exec_drop(
+                "UPDATE poc_bi3_accounts SET balance = ? WHERE id = ?",
+                (Decimal::new(45000, 2), 3010i64),
+            )
+            .await?;
+        pg.execute(
+            &format!("UPDATE {schema}.poc_bi3_accounts SET balance = $1 WHERE id = $2"),
+            &[&Decimal::new(41000, 2), &3010i64],
+        )
+        .await?;
+        let m_ev_10 = poll_mysql_bi3_event(&mut mysql, &acct_fp, 3010).await?;
+        let p_ev_10 = poll_pg_bi3_event(&pg, scope, &acct_fp, 3010).await?;
+        let policy_10 = ConflictPolicyConfig {
+            detect_type: DetectType::ChangedData,
+            resolve_type: ResolveType::NodePriority,
+            preferred_node: MYSQL_NODE_ID.into(),
+            max_clock_skew_secs: 0,
+        };
+        let res_10 = resolve_concurrent_pair(&m_ev_10, &p_ev_10, &policy_10, 0)?;
+        let ResolvedOutcome::ConvergedRow {
+            row: win_10,
+            winner_node: win_node_10,
+            conflict_type: ctype_10,
+            changed_cols: cols_10,
+        } = res_10
+        else {
+            panic!("expected ConvergedRow for 3010");
+        };
+        let res_id_10 = deterministic_resolution_id(
+            &audit_key,
+            scope,
+            "poc_bi3_accounts",
+            3010,
+            (
+                m_ev_10.source_gen,
+                m_ev_10.event_ver,
+                p_ev_10.source_gen,
+                p_ev_10.event_ver,
+            ),
+            &policy_10,
+        );
+        let wire_10 = encode_account_row(&acct_fp, &win_10)?;
+        let cols_10_str = cols_10.join(",");
+        persist_mysql_repair_with_durable_handoff(
+            &mut mysql,
+            scope,
+            &DurableHandoffInput {
+                resolution_id: &res_id_10,
+                direction: "mysql_to_pg",
+                table_name: "poc_bi3_accounts",
+                pk_id: 3010,
+                mysql_outbox_id: m_ev_10.outbox_id,
+                pg_outbox_id: p_ev_10.outbox_id,
+                mysql_generation: 1,
+                mysql_version: m_ev_10.event_ver,
+                pg_generation: 1,
+                pg_version: p_ev_10.event_ver,
+                conflict_type: &ctype_10,
+                detect_type: "use_changed_data",
+                resolve_type: "node_priority",
+                preferred_node: Some(MYSQL_NODE_ID),
+                winner_node: Some(win_node_10.as_str()),
+                changed_columns: &cols_10_str,
+                resolved_row: Some(&win_10),
+                resolved_row_payload: Some(wire_10.as_slice()),
+                lease_epoch: 2,
+            },
+        )
+        .await?;
+        recover_handoff_from_durable_records(
+            &mut mysql, &mut pg, scope, &audit_key, &acct_fp, 3010, 2,
+        )
+        .await?;
+        // Simulate partial ACK crash: PG outbox status = 1 committed, MySQL outbox still status = 0!
+        pg.execute(
+            &format!("UPDATE {schema}.sync_outbox_bi3 SET status = 1 WHERE id = $1"),
+            &[&(p_ev_10.outbox_id as i64)],
+        )
+        .await?;
+        drop(mysql);
+        drop(pg);
+        mysql = mysql_pool.get_conn().await?;
+        configure_mysql_session(&mut mysql).await?;
+        pg = env
+            .pg_connect(&env.pg_admin_user, &env.pg_admin_password)
+            .await?;
+        recover_handoff_from_durable_records(
+            &mut mysql, &mut pg, scope, &audit_key, &acct_fp, 3010, 2,
+        )
+        .await?;
+        ack_recovered_conflict(&mut mysql, &mut pg, scope, &res_id_10, 2, 1).await?;
+        let m_status_10: Option<u8> = mysql
+            .exec_first(
+                "SELECT status FROM sync_outbox_bi3 WHERE id = ?",
+                (m_ev_10.outbox_id,),
+            )
+            .await?;
+        assert_eq!(
+            m_status_10,
+            Some(1),
+            "partial PG-first ACK recovery must complete MySQL outbox ACK"
+        );
+    }
+
     println!(
-        "[PoC-BI-3D] Durable restart recovery, newer-version refusal, stale lease/generation ACK refusal, and evidence-gated ACK (1 audit row, converged at 620.00) (PASS)"
+        "[PoC-BI-3D] Durable restart recovery, partial PG-first ACK recovery, newer-version refusal, stale lease/generation ACK refusal, and evidence-gated ACK (1 audit row, converged at 620.00) (PASS)"
     );
 
     // ------------------------------------------------------------------------
