@@ -206,7 +206,7 @@ impl MySql55MetadataInspector {
             return Err(SyncError::PayloadLimitExceeded("MySQL local and peer image pairs plus the protocol envelope exceed max_allowed_packet; configure external digests or a larger packet budget".into()));
         }
         config.payload.check_mysql_packet_budget(limits, budget)?;
-        VerifiedMysqlPacketBudget::new(limits, budget)
+        VerifiedMysqlPacketBudget::from_preflight(limits, budget)
     }
 
     /// Verifies that no non-Bifrost trigger on `table` mutates an unguarded table or calls an
@@ -877,7 +877,17 @@ fn validate_fk_actions(
     Ok(())
 }
 
-async fn show_grants(conn: &mut Conn, deadline: Duration) -> SyncResult<Vec<String>> {
+pub(crate) async fn ensure_table_trigger_privilege(
+    conn: &mut Conn,
+    deadline: Duration,
+    schema: &str,
+    table: &str,
+) -> SyncResult<()> {
+    let grants = show_grants(conn, deadline).await?;
+    require_grants(&grants, schema, table, &["TRIGGER"])
+}
+
+pub(crate) async fn show_grants(conn: &mut Conn, deadline: Duration) -> SyncResult<Vec<String>> {
     run(
         deadline,
         "read MySQL account grants",
@@ -886,7 +896,7 @@ async fn show_grants(conn: &mut Conn, deadline: Duration) -> SyncResult<Vec<Stri
     .await
 }
 
-fn require_grants(
+pub(crate) fn require_grants(
     grants: &[String],
     schema: &str,
     table: &str,

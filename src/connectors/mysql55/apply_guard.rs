@@ -3,13 +3,18 @@
 use mysql_async::{Conn, Params, Row, Value, prelude::Queryable};
 use sha2::{Digest, Sha256};
 
-use crate::core::conflict::PeerImageEvidence;
+use crate::core::conflict::{GuardedAbsentObservation, PeerImageEvidence};
 use crate::core::errors::{SyncError, SyncResult, TransactionKind};
-use crate::core::models::{OpType, PkPayload, RowVersion};
+use crate::core::metadata::{MappingFingerprint, TableSchema};
+use crate::core::models::{BidirectionalApplyContext, OpType, OutboxEvent, PkPayload, RowVersion};
 use crate::core::row_payload::RowPayloadLimits;
 use crate::core::traits::DdlDialect;
 
-use super::{dialect::MySql55Dialect, mysql_error};
+use super::{
+    dialect::{MySql55Dialect, PIPELINE_STATE_TABLE},
+    mysql_error,
+    reader::row_key_predicate,
+};
 
 const SELECT_CONTEXT: &str = "SELECT @bifrost_applying, @bifrost_origin_node, @bifrost_apply_table, \
     @bifrost_apply_op, @bifrost_apply_old_pk, @bifrost_apply_new_pk, @bifrost_peer_baseline, @bifrost_peer_row_payload";
@@ -290,6 +295,133 @@ impl ApplyStatement<'_> {
             bytes.into(),
         ])
     }
+}
+
+/// Locks `sync_pipeline_state` for `pipeline_id` (`SELECT ... FOR UPDATE`), verifies its live
+/// `(source_generation, lease_epoch)` against `context`, and returns `(source_generation, lease_epoch, fence_seq)`.
+async fn lock_and_read_pipeline_fence(
+    conn: &mut Conn,
+    pipeline_schema: &str,
+    context: &BidirectionalApplyContext,
+) -> SyncResult<(u64, u64, u64)> {
+    let Some(expected_gen) = context.target_generation() else {
+        return Err(SyncError::ConflictPending(
+            "target apply context lacks configured target generation for fence verification".into(),
+        ));
+    };
+    let expected_epoch = context.apply_context().lease_epoch.0;
+    let state_table = MySql55Dialect.qualified_name(pipeline_schema, PIPELINE_STATE_TABLE)?;
+    let row: Option<(u64, u64, u64)> = conn
+        .exec_first(
+            format!(
+                "SELECT `source_generation`, `lease_epoch`, `fence_seq` FROM {state_table} \
+                 WHERE BINARY `pipeline_id` = BINARY ? FOR UPDATE"
+            ),
+            (&context.apply_context().scope.pipeline_id,),
+        )
+        .await
+        .map_err(|e| mysql_error("lock MySQL pipeline fence state", e))?;
+    let Some((live_gen, live_epoch, fence_seq)) = row else {
+        return Err(SyncError::LeaseLost(format!(
+            "missing sync_pipeline_state fence row for pipeline {:?}",
+            context.apply_context().scope.pipeline_id
+        )));
+    };
+    if live_gen != expected_gen || live_epoch != expected_epoch || fence_seq == 0 {
+        return Err(SyncError::LeaseLost(format!(
+            "target pipeline fence mismatch: live=({live_gen}, {live_epoch}, {fence_seq}), expected=({expected_gen}, {expected_epoch})"
+        )));
+    }
+    Ok((live_gen, live_epoch, fence_seq))
+}
+
+/// Locks both `sync_pipeline_state` and the target primary key row/gap inside the caller's open
+/// transaction (`START TRANSACTION`), proves zero matching rows exist on `target_table`, and
+/// attaches an internal HMAC-signed `ConfirmedAbsentProof` bound to `event.event_id`,
+/// `(live_gen, live_epoch, live_fence_seq)`, and target PK.
+pub async fn observe_absent_peer_in_tx(
+    conn: &mut Conn,
+    pipeline_schema: &str,
+    target_schema: &str,
+    target_table: &TableSchema,
+    context: &BidirectionalApplyContext,
+    mapping_fingerprint: MappingFingerprint,
+    event: &mut OutboxEvent,
+) -> SyncResult<()> {
+    let Some(proof_key) = context.absent_proof_key() else {
+        return Err(SyncError::ConflictPending(
+            "cannot observe target peer absence without configured HMAC proof key".into(),
+        ));
+    };
+    let (live_gen, live_epoch, fence_seq) =
+        lock_and_read_pipeline_fence(conn, pipeline_schema, context).await?;
+    let tx_conn_id: u64 = conn
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .map_err(|e| mysql_error("read target guard connection id", e))?
+        .ok_or_else(|| {
+            SyncError::LoopGuardViolation("missing target guard connection id".into())
+        })?;
+    let fence_token =
+        format!("mysql-tx:{tx_conn_id}:gen:{live_gen}:ep:{live_epoch}:seq:{fence_seq}");
+
+    let keys_to_confirm: Vec<PkPayload> = event
+        .causality
+        .as_ref()
+        .map(|causality| {
+            causality
+                .keys
+                .iter()
+                .filter(|entry| {
+                    entry.peer_image.is_none()
+                        || !entry.baseline.contains_key(context.target_node_id())
+                })
+                .map(|entry| entry.key.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for key in keys_to_confirm {
+        let (qualified_target, predicate, params) =
+            row_key_predicate(target_schema, target_table, &key)?;
+        let count: Option<u64> = conn
+            .exec_first(
+                format!("SELECT COUNT(*) FROM {qualified_target} WHERE {predicate} FOR UPDATE"),
+                Params::Positional(params),
+            )
+            .await
+            .map_err(|e| mysql_error("lock and check target primary key absence", e))?;
+        let observed = count.ok_or_else(|| {
+            SyncError::SchemaMismatch("target primary key absence query returned no count".into())
+        })?;
+        let obs =
+            GuardedAbsentObservation::new(live_gen, live_epoch, fence_seq, &fence_token, observed)?;
+        let proof = PeerImageEvidence::confirmed_absent(
+            proof_key,
+            context.target_node_id(),
+            event.event_id,
+            &event.table_name,
+            &key,
+            mapping_fingerprint,
+            obs,
+        )?;
+        context.confirm_absent_peer(event, &key, proof)?;
+    }
+    Ok(())
+}
+
+/// Re-reads and locks `sync_pipeline_state` inside the active target apply transaction and checks
+/// every `(0, 0)` absent proof on `event` against the live DB `(source_generation, lease_epoch,
+/// fence_seq)` and `event.event_id`.
+pub async fn verify_event_absent_fences_in_tx(
+    conn: &mut Conn,
+    pipeline_schema: &str,
+    context: &BidirectionalApplyContext,
+    event: &OutboxEvent,
+) -> SyncResult<()> {
+    let (live_gen, live_epoch, fence_seq) =
+        lock_and_read_pipeline_fence(conn, pipeline_schema, context).await?;
+    context.verify_absent_proofs_against_fence(event, live_gen, live_epoch, fence_seq)
 }
 
 fn has_active_applying(previous: &[Value]) -> bool {

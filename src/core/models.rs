@@ -738,11 +738,15 @@ impl BidirectionalApplyContext {
                         };
                         peer.verify_absent_proof(
                             proof_key,
-                            self.target_node_id(),
-                            &event.table_name,
-                            &evidence.key,
-                            expected_target_gen,
-                            self.apply.lease_epoch.0,
+                            &crate::core::conflict::AbsentProofExpectation {
+                                target_node_id: self.target_node_id(),
+                                expected_event_id: event.event_id,
+                                table: &event.table_name,
+                                key: &evidence.key,
+                                expected_target_generation: expected_target_gen,
+                                expected_lease_epoch: self.apply.lease_epoch.0,
+                                expected_fence_seq: None,
+                            },
                         )?;
                     } else {
                         if peer.absent_proof.is_some() {
@@ -766,8 +770,9 @@ impl BidirectionalApplyContext {
     }
 
     /// Promotes an unknown peer baseline (`peer_image: None`) to confirmed-absent `(0, 0)` after
-    /// verifying on the target database that `key` has no existing row.
-    pub fn confirm_absent_peer(
+    /// verifying on the target database inside a locked transaction that `key` has no existing row.
+    /// Restricted to `pub(crate)` so callers outside the engine cannot supply external observations.
+    pub(crate) fn confirm_absent_peer(
         &self,
         event: &mut OutboxEvent,
         key: &PkPayload,
@@ -790,11 +795,15 @@ impl BidirectionalApplyContext {
         };
         proof.verify_absent_proof(
             proof_key,
-            self.target_node_id(),
-            &event.table_name,
-            key,
-            expected_target_gen,
-            self.apply.lease_epoch.0,
+            &crate::core::conflict::AbsentProofExpectation {
+                target_node_id: self.target_node_id(),
+                expected_event_id: event.event_id,
+                table: &event.table_name,
+                key,
+                expected_target_generation: expected_target_gen,
+                expected_lease_epoch: self.apply.lease_epoch.0,
+                expected_fence_seq: None,
+            },
         )?;
         let causality = event.causality.as_mut().ok_or_else(|| {
             SyncError::ConflictPending("event lacks causal metadata for absence proof".into())
@@ -821,6 +830,59 @@ impl BidirectionalApplyContext {
             },
         );
         evidence.peer_image = Some(proof);
+        Ok(())
+    }
+
+    /// Re-verifies every `(0, 0)` absent proof on `event` against the live `(generation,
+    /// lease_epoch, fence_seq)` read from `sync_pipeline_state FOR UPDATE` inside the apply tx.
+    pub(crate) fn verify_absent_proofs_against_fence(
+        &self,
+        event: &OutboxEvent,
+        live_generation: SourceGeneration,
+        live_lease_epoch: u64,
+        live_fence_seq: u64,
+    ) -> SyncResult<()> {
+        let (Some(proof_key), Some(expected_target_gen)) =
+            (self.absent_proof_key.as_ref(), self.target_generation)
+        else {
+            return Err(SyncError::ConflictPending(
+                "absent peer baseline cannot be verified without target authority".into(),
+            ));
+        };
+        if live_generation != expected_target_gen || live_lease_epoch != self.apply.lease_epoch.0 {
+            return Err(SyncError::LeaseLost(format!(
+                "live target fence ({live_generation}, {live_lease_epoch}) diverges from context ({expected_target_gen}, {})",
+                self.apply.lease_epoch.0
+            )));
+        }
+        if let Some(causality) = event.causality.as_ref() {
+            for evidence in &causality.keys {
+                let Some(peer_ver) = evidence.baseline.get(self.target_node_id()) else {
+                    return Err(SyncError::ConflictPending(
+                        "event lacks peer baseline version for target fence verification".into(),
+                    ));
+                };
+                if peer_ver.generation == 0 {
+                    let Some(peer) = evidence.peer_image.as_ref() else {
+                        return Err(SyncError::ConflictPending(
+                            "event lacks peer image evidence for target fence verification".into(),
+                        ));
+                    };
+                    peer.verify_absent_proof(
+                        proof_key,
+                        &crate::core::conflict::AbsentProofExpectation {
+                            target_node_id: self.target_node_id(),
+                            expected_event_id: event.event_id,
+                            table: &event.table_name,
+                            key: &evidence.key,
+                            expected_target_generation: live_generation,
+                            expected_lease_epoch: live_lease_epoch,
+                            expected_fence_seq: Some(live_fence_seq),
+                        },
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1349,6 +1411,7 @@ mod tests {
         let valid_obs = crate::core::conflict::GuardedAbsentObservation::new(
             4,
             apply.lease_epoch.0,
+            11,
             "mysql-tx-fence-1",
             0,
         )
@@ -1357,6 +1420,7 @@ mod tests {
             crate::core::conflict::GuardedAbsentObservation::new(
                 4,
                 apply.lease_epoch.0,
+                11,
                 "mysql-tx-fence-1",
                 1
             ),
@@ -1366,6 +1430,7 @@ mod tests {
         let wrong_table_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
             &proof_key,
             "mysql",
+            unknown_peer.event_id,
             "other_table",
             &unknown_key,
             MappingFingerprint([0; 32]),
@@ -1382,6 +1447,7 @@ mod tests {
         let forged_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
             &forged_key,
             "mysql",
+            unknown_peer.event_id,
             "items",
             &unknown_key,
             MappingFingerprint([0; 32]),
@@ -1396,6 +1462,7 @@ mod tests {
         let stale_gen_obs = crate::core::conflict::GuardedAbsentObservation::new(
             3,
             apply.lease_epoch.0,
+            11,
             "mysql-tx-fence-1",
             0,
         )
@@ -1403,6 +1470,7 @@ mod tests {
         let stale_gen_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
             &proof_key,
             "mysql",
+            unknown_peer.event_id,
             "items",
             &unknown_key,
             MappingFingerprint([0; 32]),
@@ -1417,6 +1485,7 @@ mod tests {
         let stale_epoch_obs = crate::core::conflict::GuardedAbsentObservation::new(
             4,
             apply.lease_epoch.0 + 1,
+            11,
             "mysql-tx-fence-1",
             0,
         )
@@ -1424,6 +1493,7 @@ mod tests {
         let stale_epoch_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
             &proof_key,
             "mysql",
+            unknown_peer.event_id,
             "items",
             &unknown_key,
             MappingFingerprint([0; 32]),
@@ -1438,6 +1508,7 @@ mod tests {
         let valid_absent_proof = crate::core::conflict::PeerImageEvidence::confirmed_absent(
             &proof_key,
             "mysql",
+            unknown_peer.event_id,
             "items",
             &unknown_key,
             MappingFingerprint([0; 32]),
@@ -1463,6 +1534,22 @@ mod tests {
             Err(SyncError::ConflictPending(_))
         ));
         context.validate_event(&unknown_peer).unwrap();
+        context
+            .verify_absent_proofs_against_fence(&unknown_peer, 4, apply.lease_epoch.0, 11)
+            .unwrap();
+        // Same generation & epoch, changed fence_seq -> rejected with LeaseLost.
+        assert!(matches!(
+            context.verify_absent_proofs_against_fence(&unknown_peer, 4, apply.lease_epoch.0, 12),
+            Err(SyncError::LeaseLost(_))
+        ));
+        // Same generation & epoch & fence_seq, replayed onto a different event_id -> rejected.
+        let mut replayed_event = unknown_peer.clone();
+        replayed_event.event_id += 1;
+        replayed_event.causality.as_mut().unwrap().keys[0].new_version += 1;
+        assert!(matches!(
+            context.validate_event(&replayed_event),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
 
         let batch = ApplyBatch::new(
             apply.scope.clone(),

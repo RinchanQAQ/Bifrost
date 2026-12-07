@@ -12,6 +12,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
 use indexmap::IndexMap;
@@ -75,9 +79,6 @@ pub struct MySql55ReaderConfig {
     pub session_offset: FixedOffset,
     /// Preflight-verified paired packet budget required in bidirectional mode (`min(read, write)`).
     pub verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
-    /// Optional paired writer session `max_allowed_packet` ceiling so asymmetric read/write
-    /// sessions enforce `min(read, write)` during polling and external reads.
-    pub write_max_allowed_packet: Option<u64>,
 }
 
 impl MySql55ReaderConfig {
@@ -93,7 +94,6 @@ impl MySql55ReaderConfig {
             bool_columns: HashMap::new(),
             session_offset: FixedOffset::east_opt(0).expect("UTC offset +00:00 is always valid"),
             verified_packet_budget: None,
-            write_max_allowed_packet: None,
         }
     }
 
@@ -188,12 +188,6 @@ impl MySql55ReaderConfig {
         self.outbox_meta_table = outbox_meta_table.into();
         self
     }
-
-    /// Constrains packet budget checks to `min(read_session, global, write_session)`.
-    pub fn with_write_max_allowed_packet(mut self, max_allowed_packet: u64) -> Self {
-        self.write_max_allowed_packet = Some(max_allowed_packet);
-        self
-    }
 }
 
 /// Singleton metadata record stored in `sync_outbox_meta` (`WHERE id = 1`).
@@ -221,6 +215,23 @@ pub struct RawOutboxRow {
     pub created_at: Value,
 }
 
+#[derive(Debug)]
+struct ReconnectPacketState {
+    last_pool_epoch: AtomicU64,
+    live_packet_limit: AtomicU64,
+    reconnect_requeries: AtomicU64,
+}
+
+impl ReconnectPacketState {
+    fn new(initial_epoch: u64) -> Self {
+        Self {
+            last_pool_epoch: AtomicU64::new(initial_epoch),
+            live_packet_limit: AtomicU64::new(0),
+            reconnect_requeries: AtomicU64::new(0),
+        }
+    }
+}
+
 /// MySQL 5.5 Outbox polling, row resolution, and watermark queries.
 #[derive(Debug, Clone)]
 pub struct MySql55Reader {
@@ -234,7 +245,7 @@ pub struct MySql55Reader {
     bool_columns: HashMap<String, HashSet<String>>,
     session_offset: FixedOffset,
     verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
-    write_max_allowed_packet: Option<u64>,
+    reconnect_state: Arc<ReconnectPacketState>,
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +312,10 @@ impl MySql55Reader {
             return Err(SyncError::ConfigurationError("bidirectional reader requires a capture layout with preflight-verified packet budget for each mapped table and the standard Outbox tables".into()));
         }
 
+        let initial_epoch = match &connection {
+            ReaderConnection::Connector(connector) => connector.pool_epoch(),
+            ReaderConnection::Pool(_) => 0,
+        };
         Ok(Self {
             connection,
             schema_name: config.schema_name,
@@ -312,7 +327,7 @@ impl MySql55Reader {
             bool_columns: config.bool_columns,
             session_offset: config.session_offset,
             verified_packet_budget: config.verified_packet_budget,
-            write_max_allowed_packet: config.write_max_allowed_packet,
+            reconnect_state: Arc::new(ReconnectPacketState::new(initial_epoch)),
         })
     }
 
@@ -744,6 +759,31 @@ impl MySql55Reader {
         Ok(())
     }
 
+    /// Re-queries live `@@SESSION.max_allowed_packet` and `@@GLOBAL.max_allowed_packet` against
+    /// a connection (picking up any pool replacement after `reconnect()`) and returns the
+    /// effective minimum with the preflight-verified packet budget.
+    pub async fn refresh_packet_limit(&self) -> SyncResult<u64> {
+        let mut conn = self.get_conn().await?;
+        self.effective_packet_limit(&mut conn).await
+    }
+
+    pub fn last_live_packet_limit(&self) -> Option<u64> {
+        match self
+            .reconnect_state
+            .live_packet_limit
+            .load(Ordering::Acquire)
+        {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
+    pub fn reconnect_requery_count(&self) -> u64 {
+        self.reconnect_state
+            .reconnect_requeries
+            .load(Ordering::Acquire)
+    }
+
     async fn effective_packet_limit(&self, conn: &mut impl Queryable) -> SyncResult<u64> {
         let verified_budget = if self.is_bidirectional() {
             Some(
@@ -765,10 +805,23 @@ impl MySql55Reader {
             .await
             .map_err(map_mysql_error)?
             .ok_or_else(|| SyncError::SchemaMismatch("missing MySQL packet limit".into()))?;
-        Ok(session_packet
-            .min(global_packet)
-            .min(verified_budget.unwrap_or(u64::MAX))
-            .min(self.write_max_allowed_packet.unwrap_or(u64::MAX)))
+        let live = session_packet.min(global_packet);
+        self.reconnect_state
+            .live_packet_limit
+            .store(live, Ordering::Release);
+        if let ReaderConnection::Connector(connector) = &self.connection {
+            let current_epoch = connector.pool_epoch();
+            let prev = self
+                .reconnect_state
+                .last_pool_epoch
+                .swap(current_epoch, Ordering::AcqRel);
+            if current_epoch != prev {
+                self.reconnect_state
+                    .reconnect_requeries
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Ok(live.min(verified_budget.unwrap_or(u64::MAX)))
     }
 
     /// Converts a bidirectional [`OutboxEvent`] returned by [`Self::poll_bidirectional`] into
@@ -1219,7 +1272,7 @@ pub fn build_row_lookup_query(
     Ok(LookupQuery { sql, params })
 }
 
-fn row_key_predicate(
+pub(crate) fn row_key_predicate(
     default_schema: &str,
     table: &TableSchema,
     pk: &PkPayload,

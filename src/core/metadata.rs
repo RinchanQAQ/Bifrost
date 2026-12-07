@@ -135,8 +135,12 @@ pub struct VerifiedMysqlPacketBudget {
 }
 
 impl VerifiedMysqlPacketBudget {
-    /// Construct a verified packet budget after checking live read and write packet ceilings.
-    pub fn new(limits: MysqlPacketLimits, budget: MysqlPayloadBudget) -> SyncResult<Self> {
+    /// Internal preflight constructor: callable only after querying live read and write MySQL
+    /// sessions and verifying payload and transport headroom.
+    pub(crate) fn from_preflight(
+        limits: MysqlPacketLimits,
+        budget: MysqlPayloadBudget,
+    ) -> SyncResult<Self> {
         let shared_max_allowed_packet = limits
             .source_max_allowed_packet
             .min(limits.target_max_allowed_packet);
@@ -150,6 +154,14 @@ impl VerifiedMysqlPacketBudget {
             shared_max_allowed_packet,
             budget,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        limits: MysqlPacketLimits,
+        budget: MysqlPayloadBudget,
+    ) -> SyncResult<Self> {
+        Self::from_preflight(limits, budget)
     }
 
     pub const fn limits(&self) -> MysqlPacketLimits {

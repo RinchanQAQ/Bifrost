@@ -25,10 +25,11 @@ use bifrost::connectors::mysql55::{
     apply_guard::{
         ApplyStatement, GuardFault, execute_guarded_statement,
         execute_guarded_statement_with_fault, execute_guarded_transaction_with_fault,
+        observe_absent_peer_in_tx, verify_event_absent_fences_in_tx,
     },
     dialect::{
         BIDIRECTIONAL_OUTBOX_COLUMNS, CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout,
-        OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE,
+        OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, TRIGGER_REGISTRY_TABLE,
     },
     reader::{MySql55Reader, MySql55ReaderConfig},
     trigger::{
@@ -37,12 +38,12 @@ use bifrost::connectors::mysql55::{
     },
 };
 use bifrost::core::conflict::{
-    AuditKey, ConflictDetectType, ConflictPolicy, ConflictResolveType, GuardedAbsentObservation,
-    NodePriority, PeerImageEvidence,
+    AuditKey, ConflictDetectType, ConflictPolicy, ConflictResolveType, NodePriority,
+    PeerImageEvidence,
 };
 use bifrost::core::errors::{SyncError, TransactionKind};
 use bifrost::core::metadata::{
-    MappingFingerprint, MysqlPacketLimits, MysqlPayloadBudget, PrimaryKeyGeneration, TableSchema,
+    MappingFingerprint, MysqlPayloadBudget, PrimaryKeyGeneration, TableSchema,
     VerifiedMysqlPacketBudget,
 };
 use bifrost::core::models::{
@@ -228,6 +229,16 @@ async fn exercise_bidirectional_fixture(
         let capture = BidirectionalCapture { layout: layout.clone(), peer_node_id: "pg".into(), apply_username: writer.clone() };
         let manager = TriggerManager::new(schema)?.with_bidirectional_capture(capture.clone());
         let installed = exercise_capture_migration(&manager, &mut install, &table, &scope).await?;
+        install
+            .exec_drop(
+                format!(
+                    "INSERT INTO {PIPELINE_STATE_TABLE} (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`) \
+                     VALUES (?, 4, 1, 1) \
+                     ON DUPLICATE KEY UPDATE `source_generation` = VALUES(`source_generation`), `lease_epoch` = VALUES(`lease_epoch`)"
+                ),
+                (schema,),
+            )
+            .await?;
         ensure!(inspector.inspect_table(schema, CAPTURE_VERSIONS_TABLE).await?.storage_engine.as_deref() == Some("InnoDB"));
         ensure!(installed.len() == 3 && manager.install(&mut install, &table, &scope).await? == installed);
         let incompatible = TriggerManager::new(schema)?.with_bidirectional_capture(BidirectionalCapture { peer_node_id: "other".into(), ..capture.clone() });
@@ -247,6 +258,7 @@ async fn exercise_bidirectional_fixture(
         let source = connector.source_reader(MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout).with_row_layout(nested_layout), context.apply_context().clone(), lease, 1).await?;
         let mut business = connector.get_conn().await?;
         let mut target = connector.get_conn().await?;
+        let target_table_schema = inspector.preflight_table(schema, "peer_items").await?;
         let writer_options = OptsBuilder::default().ip_or_hostname(&local.mysql_host).tcp_port(local.mysql_port)
             .prefer_socket(false).db_name(Some(schema)).user(Some(writer)).pass(Some(password));
         verify_paired_packet_budget(&source, &context, &mut business).await?;
@@ -254,9 +266,8 @@ async fn exercise_bidirectional_fixture(
         let outcome = exercise_bidirectional_capture(
             &source,
             &context,
-            admin,
+            (&mut *admin, &mut target, &target_table_schema),
             &mut business,
-            &mut target,
             &writer_pool,
             fingerprint,
         )
@@ -281,12 +292,12 @@ async fn exercise_bidirectional_fixture(
 async fn exercise_bidirectional_capture(
     source: &bifrost::connectors::mysql55::MySql55SourceReader,
     context: &BidirectionalApplyContext,
-    admin: &mut Conn,
+    target_guard: (&mut Conn, &mut Conn, &TableSchema),
     business: &mut Conn,
-    target: &mut Conn,
     writer_pool: &Pool,
     fingerprint: MappingFingerprint,
 ) -> Result<()> {
+    let (admin, target, target_table) = target_guard;
     let mut applying = writer_pool.get_conn().await?;
     applying.query_drop("SET @bifrost_applying = 1").await?;
     let bytes: Vec<u8> = (0..770).map(|n| n as u8).collect();
@@ -319,7 +330,7 @@ async fn exercise_bidirectional_capture(
         context.validate_event(event),
         Err(SyncError::ConflictPending(_))
     ));
-    validate_reader_output(source, context, target, "peer_items", event).await?;
+    validate_reader_output(source, context, target, Some(admin), target_table, event).await?;
     let sha256 = Sha256::digest(&bytes).into();
     let expected = RowPayload::new(
         fingerprint,
@@ -520,7 +531,7 @@ async fn exercise_bidirectional_capture(
         evidence.baseline["pg"] == guard.peer_version
             && evidence.peer_image.as_ref() == Some(&peer_image)
     );
-    validate_reader_output(source, context, target, "peer_items", &captured).await?;
+    validate_reader_output(source, context, target, None, target_table, &captured).await?;
     let mut tampered_digest = captured.clone();
     tampered_digest.causality.as_mut().unwrap().keys[0]
         .peer_image
@@ -647,7 +658,7 @@ async fn exercise_bidirectional_capture(
         .await?;
     let events = source.poll_bidirectional(context, 10).await?;
     let moved = events.last().context("capture primary-key move")?;
-    validate_reader_output(source, context, target, "peer_items", moved).await?;
+    validate_reader_output(source, context, target, None, target_table, moved).await?;
     ensure!(
         moved.affected_keys()?.count() == 2
             && moved
@@ -737,7 +748,7 @@ async fn exercise_bidirectional_capture(
         reborn_ev.baseline.get("pg") == Some(&delete_guard.peer_version)
             && reborn_ev.peer_image.as_ref() == Some(&tombstone_evidence)
     );
-    validate_reader_output(source, context, target, "peer_items", reborn).await?;
+    validate_reader_output(source, context, target, None, target_table, reborn).await?;
 
     applying.query_drop("SET @bifrost_applying = 0").await?;
     let origin: Option<String> = applying.query_first("SELECT @bifrost_origin_node").await?;
@@ -1056,14 +1067,56 @@ fn confirmed_peer_image(row: RowPayload, encoded: &[u8]) -> PeerImageEvidence {
 /// 2. Builds [`ApplyBatch`] + [`BidirectionalApplyBatch`] and validates causality/policy.
 /// 3. Executes and commits a real target transaction on `target_table` BEFORE constructing a
 ///    [`CommittedEvents`] ACK receipt.
+async fn preflight_budget_for(
+    connector: &MySql55Connector,
+    write_connector: Option<&MySql55Connector>,
+    table: &TableSchema,
+    payload: &PayloadConfig,
+    encoded_row_bytes: u64,
+    outbox_schema: &str,
+) -> Result<VerifiedMysqlPacketBudget> {
+    let mut cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+    cfg.pipeline.mode = SyncMode::Bidirectional;
+    cfg.pipeline.acknowledge_shared_pk_collision_risk = true;
+    cfg.payload = payload.clone();
+    let empty = std::collections::BTreeSet::new();
+    Ok(connector
+        .metadata()
+        .check_bidirectional_preflight_with_side_effects(
+            &cfg,
+            table,
+            &PrimaryKeyGeneration {
+                generated_columns: Vec::new(),
+            },
+            MysqlPayloadBudget {
+                encoded_row_bytes,
+                trigger_intermediate_bytes: 4096,
+                outbox_packet_bytes: 8192,
+                external_read_packet_bytes: (payload.large_columns == LargeColumns::ExternalDigest)
+                    .then_some(payload.external_read_chunk_bytes as u64 + 64),
+                target_write_packet_bytes: 4096,
+            },
+            bifrost::connectors::mysql55::metadata::BidirectionalPreflightOptions {
+                outbox_schema,
+                allowed_side_effect_tables: &empty,
+                allowed_routines: &empty,
+                write_connector,
+                source_generation: None,
+            },
+        )
+        .await?)
+}
+
 async fn validate_reader_output(
     source: &bifrost::connectors::mysql55::MySql55SourceReader,
     context: &BidirectionalApplyContext,
     target: &mut Conn,
-    target_table: &str,
+    mut admin_for_fence_test: Option<&mut Conn>,
+    target_table: &TableSchema,
     event: &OutboxEvent,
 ) -> Result<()> {
-    let quoted_target = MySql55Dialect.quote_identifier(target_table)?;
+    let pipeline_schema = &target_table.schema_name;
+    let quoted_target = MySql55Dialect.quote_identifier(&target_table.table_name)?;
     let mut validated_event = event.clone();
     let target_changes = source.bidirectional_changes(event)?;
     let needs_absence_check = event.causality.as_ref().is_some_and(|causality| {
@@ -1072,145 +1125,85 @@ async fn validate_reader_output(
             .iter()
             .any(|e| e.peer_image.is_none() || !e.baseline.contains_key(context.target_node_id()))
     });
+    let fp = event
+        .new_row_payload
+        .as_ref()
+        .or(event.old_row_payload.as_ref())
+        .context("event row image for fingerprint")?
+        .mapping_fingerprint();
 
-    // Execute both guarded absence observation (SELECT ... FOR UPDATE) and target DML inside one
-    // locked target transaction before constructing any `CommittedEvents` receipt.
+    // When testing mid-flight fence change, first confirm absence inside Tx A, then mutate
+    // `sync_pipeline_state.fence_seq` on an independent connection before apply Tx B checks fence.
+    if needs_absence_check && let Some(ref mut admin) = admin_for_fence_test {
+        let mut stale_ev = event.clone();
+        target.query_drop("START TRANSACTION").await?;
+        observe_absent_peer_in_tx(
+            target,
+            pipeline_schema,
+            pipeline_schema,
+            target_table,
+            context,
+            fp,
+            &mut stale_ev,
+        )
+        .await?;
+        target.query_drop("ROLLBACK").await?;
+
+        // Same generation & lease_epoch, but replayed against another event_id -> rejected!
+        let mut replay_ev = stale_ev.clone();
+        replay_ev.event_id += 1;
+        replay_ev.causality.as_mut().unwrap().keys[0].new_version += 1;
+        ensure!(matches!(
+            context.validate_event(&replay_ev),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+
+        admin
+            .exec_drop(
+                format!(
+                    "UPDATE `{pipeline_schema}`.`{PIPELINE_STATE_TABLE}` \
+                     SET `fence_seq` = `fence_seq` + 1 WHERE BINARY `pipeline_id` = BINARY ?"
+                ),
+                (&context.apply_context().scope.pipeline_id,),
+            )
+            .await?;
+
+        target.query_drop("START TRANSACTION").await?;
+        let fence_mismatch =
+            verify_event_absent_fences_in_tx(target, pipeline_schema, context, &stale_ev).await;
+        let _ = target.query_drop("ROLLBACK").await;
+        ensure!(
+            matches!(fence_mismatch, Err(SyncError::LeaseLost(_))),
+            "apply tx must reject proof from previous fence_seq even in same generation/epoch, got {fence_mismatch:?}"
+        );
+    }
+
+    // Real guarded target transaction: lock sync_pipeline_state FOR UPDATE, lock target PK FOR UPDATE,
+    // generate internal HMAC absent proof (if unknown), re-verify fence against live DB, apply DML, COMMIT.
     target.query_drop("START TRANSACTION").await?;
     let mut validated_guarded: Option<BidirectionalApplyBatch> = None;
     let tx_res: Result<()> = async {
-        let tx_conn_id: u64 = target
-            .query_first("SELECT CONNECTION_ID()")
-            .await?
-            .context("target guard connection id")?;
-        if let Some(causality) = event.causality.as_ref()
-            && needs_absence_check
-        {
-            let proof_key = context
-                .absent_proof_key()
-                .context("target absent HMAC proof key must be configured")?;
-            let target_gen = context
-                .target_generation()
-                .context("target generation must be configured")?;
-            let lease_epoch = context.apply_context().lease_epoch.0;
-            for entry in &causality.keys {
-                if entry.peer_image.is_none()
-                    || !entry.baseline.contains_key(context.target_node_id())
-                {
-                    ensure!(
-                        matches!(
-                            context.validate_event(event),
-                            Err(SyncError::ConflictPending(_))
-                        ),
-                        "unknown peer baseline must fail closed before target verification"
-                    );
-                    let PkComponent::I64(pk_id) = entry.key.components[0] else {
-                        anyhow::bail!("unexpected fixture PK component in {target_table}");
-                    };
-                    let existing: Option<u64> = target
-                        .exec_first(
-                            format!(
-                                "SELECT COUNT(*) FROM {quoted_target} WHERE `id` = ? FOR UPDATE"
-                            ),
-                            (pk_id,),
-                        )
-                        .await?;
-                    let observed = existing.context("guarded target absence count")?;
-                    ensure!(
-                        observed == 0,
-                        "target table `{target_table}` already contains id={pk_id}; cannot forge absent proof"
-                    );
-                    let fp = validated_event
-                        .new_row_payload
-                        .as_ref()
-                        .or(validated_event.old_row_payload.as_ref())
-                        .context("event row image for fingerprint")?
-                        .mapping_fingerprint();
-                    let fence_token = format!("mysql-tx-conn:{tx_conn_id}:gen:{target_gen}:ep:{lease_epoch}");
-
-                    // Verify stale generation, stale epoch, and forged HMAC proofs fail closed.
-                    let stale_gen_obs = GuardedAbsentObservation::new(
-                        target_gen.saturating_sub(1).max(1) + u64::from(target_gen <= 1),
-                        lease_epoch,
-                        &fence_token,
-                        observed,
-                    )?;
-                    let stale_gen_proof = PeerImageEvidence::confirmed_absent(
-                        proof_key,
-                        context.target_node_id(),
-                        &event.table_name,
-                        &entry.key,
-                        fp,
-                        stale_gen_obs,
-                    )?;
-                    ensure!(matches!(
-                        context.confirm_absent_peer(
-                            &mut validated_event.clone(),
-                            &entry.key,
-                            stale_gen_proof
-                        ),
-                        Err(SyncError::LeaseLost(_))
-                    ));
-
-                    let stale_ep_obs = GuardedAbsentObservation::new(
-                        target_gen,
-                        lease_epoch + 1,
-                        &fence_token,
-                        observed,
-                    )?;
-                    let stale_ep_proof = PeerImageEvidence::confirmed_absent(
-                        proof_key,
-                        context.target_node_id(),
-                        &event.table_name,
-                        &entry.key,
-                        fp,
-                        stale_ep_obs,
-                    )?;
-                    ensure!(matches!(
-                        context.confirm_absent_peer(
-                            &mut validated_event.clone(),
-                            &entry.key,
-                            stale_ep_proof
-                        ),
-                        Err(SyncError::LeaseLost(_))
-                    ));
-
-                    let forged_key =
-                        AuditKey::for_pipeline(&[0x7f_u8; 32], proof_key.pipeline())?;
-                    let obs = GuardedAbsentObservation::new(
-                        target_gen,
-                        lease_epoch,
-                        &fence_token,
-                        observed,
-                    )?;
-                    let forged_proof = PeerImageEvidence::confirmed_absent(
-                        &forged_key,
-                        context.target_node_id(),
-                        &event.table_name,
-                        &entry.key,
-                        fp,
-                        obs.clone(),
-                    )?;
-                    ensure!(matches!(
-                        context.confirm_absent_peer(
-                            &mut validated_event.clone(),
-                            &entry.key,
-                            forged_proof
-                        ),
-                        Err(SyncError::PayloadVerificationFailed(_))
-                    ));
-
-                    let proof = PeerImageEvidence::confirmed_absent(
-                        proof_key,
-                        context.target_node_id(),
-                        &event.table_name,
-                        &entry.key,
-                        fp,
-                        obs,
-                    )?;
-                    context.confirm_absent_peer(&mut validated_event, &entry.key, proof)?;
-                }
-            }
+        if needs_absence_check {
+            ensure!(
+                matches!(
+                    context.validate_event(event),
+                    Err(SyncError::ConflictPending(_))
+                ),
+                "unknown peer baseline must fail closed before target verification"
+            );
+            observe_absent_peer_in_tx(
+                target,
+                pipeline_schema,
+                pipeline_schema,
+                target_table,
+                context,
+                fp,
+                &mut validated_event,
+            )
+            .await?;
             context.validate_event(&validated_event)?;
+            verify_event_absent_fences_in_tx(target, pipeline_schema, context, &validated_event)
+                .await?;
         }
 
         let batch = ApplyBatch::new(
@@ -2155,17 +2148,15 @@ async fn setup_one_way_upgrade_fixture(
         .preflight_table(schema, "items")
         .await?;
     let payload = PayloadConfig::default();
-    let paired_limits = connector.metadata().inspect_mysql_packet_limits().await?;
-    let verified_budget = VerifiedMysqlPacketBudget::new(
-        paired_limits,
-        MysqlPayloadBudget {
-            encoded_row_bytes: payload.max_inline_row_bytes as u64,
-            trigger_intermediate_bytes: 4096,
-            outbox_packet_bytes: 8192,
-            external_read_packet_bytes: None,
-            target_write_packet_bytes: 4096,
-        },
-    )?;
+    let verified_budget = preflight_budget_for(
+        &connector,
+        None,
+        &table,
+        &payload,
+        payload.max_inline_row_bytes.min(4_096) as u64,
+        schema,
+    )
+    .await?;
     let layout = MySql55RowLayout::new(
         &table,
         &["id", "label"],
@@ -2500,6 +2491,17 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         install
             .query_drop("CREATE TABLE peer_items (id BIGINT NOT NULL PRIMARY KEY) ENGINE=InnoDB")
             .await?;
+        let target_table = connector.metadata().preflight_table(&db.schema, "peer_items").await?;
+        install
+            .exec_drop(
+                format!(
+                    "INSERT INTO {PIPELINE_STATE_TABLE} (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`) \
+                     VALUES (?, 3, 1, 1) \
+                     ON DUPLICATE KEY UPDATE `source_generation` = VALUES(`source_generation`), `lease_epoch` = VALUES(`lease_epoch`)"
+                ),
+                (&new_scope.pipeline_id,),
+            )
+            .await?;
         let mut business = connector.get_conn().await?;
         business
             .query_drop("INSERT INTO items (id, label) VALUES (503, 'gen2-bi')")
@@ -2527,7 +2529,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         ensure!(events[0].source_generation == new_scope.source_generation);
         ensure!(events[0].origin_node_id.as_deref() == Some(new_scope.source_node_id.as_str()));
         let mut target = connector.get_conn().await?;
-        validate_reader_output(&source, &context, &mut target, "peer_items", &events[0]).await?;
+        validate_reader_output(&source, &context, &mut target, Some(&mut db.admin), &target_table, &events[0]).await?;
         drop(target);
         drop(source);
         drop(business);
@@ -2614,6 +2616,25 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .await?;
 
             let targets = [(&table_a, &capture_a), (&table_b, &capture_b)];
+            // Fresh DB-derived manifest rejection: even before any interrupted upgrade exists,
+            // calling upgrade with only `[table_a]` while `[table_a, table_b]` both have legacy
+            // one-way triggers in DB MUST fail closed BEFORE switching generation or mutating state!
+            let fresh_partial_err = bi_mgr
+                .upgrade_pipeline_one_way_to_bidirectional(
+                    &mut install,
+                    &[(&table_a, &capture_a)],
+                    &plan,
+                )
+                .await;
+            ensure!(
+                fresh_partial_err.is_err(),
+                "passing partial table subset when DB has legacy triggers on both items and items_b must fail"
+            );
+            let pre_gen: Option<u64> = install
+                .query_first("SELECT source_generation FROM sync_outbox_meta WHERE id = 1")
+                .await?;
+            ensure!(pre_gen == Some(1), "fresh partial rejection must keep generation at 1");
+
             for (fault_tbl, fault) in [
                 (None, TriggerLifecycleFault::AfterOwnershipVerified),
                 (
@@ -2720,6 +2741,49 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 partial_after_done.is_err(),
                 "even after COMPLETED, mismatched table subset must fail"
             );
+
+            // Residual old one-way trigger check: create another table with a legacy one-way
+            // trigger in the schema and verify any gen2->gen3 completion attempt refuses to mark COMPLETED.
+            install
+                .query_drop(
+                    "CREATE TABLE items_c (id BIGINT NOT NULL PRIMARY KEY, code VARCHAR(16)) ENGINE=InnoDB",
+                )
+                .await?;
+            let table_c = connector
+                .metadata()
+                .preflight_table(&db.schema, "items_c")
+                .await?;
+            let extra_scope = EventScope {
+                source_generation: 3,
+                ..plan.new_scope.clone()
+            };
+            legacy_mgr.install(&mut install, &table_c, &plan.new_scope).await?;
+            let gen3_plan = CaptureUpgradePlan {
+                old_scope: plan.new_scope.clone(),
+                new_scope: extra_scope,
+                outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
+            };
+            let residual_err = bi_mgr
+                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &gen3_plan)
+                .await;
+            ensure!(
+                residual_err.is_err(),
+                "residual legacy one-way trigger on items_c must prevent COMPLETED"
+            );
+            let gen3_phase: Option<String> = install
+                .exec_first(
+                    "SELECT `phase` FROM sync_capture_upgrade_state WHERE `pipeline_id` = ? AND `table_name` = '*' AND `to_generation` = 3",
+                    (&gen3_plan.new_scope.pipeline_id,),
+                )
+                .await?;
+            ensure!(
+                gen3_phase.as_deref() != Some("COMPLETED"),
+                "residual legacy trigger must block COMPLETED, got {gen3_phase:?}"
+            );
+            legacy_mgr
+                .uninstall(&mut install, &db.schema, "items_c", &plan.new_scope)
+                .await?;
+            install.query_drop("DROP TABLE items_c").await?;
             ensure!(installed.len() == 6);
             ensure!(
                 bi_mgr
@@ -2925,6 +2989,46 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             .await?;
         let fn_mgr = registered_mgr.with_allowed_routine(&db.schema, "side_effect_fn");
         fn_mgr.verify(&mut install, &table, &scope).await?;
+
+        // M3 (low-privilege account lacking TRIGGER privilege must fail closed instead of trusting empty INFORMATION_SCHEMA.TRIGGERS):
+        let low_priv = format!("lp_{writer}");
+        db.admin
+            .query_drop(format!("CREATE USER '{low_priv}'@'%' IDENTIFIED BY '{password}'"))
+            .await?;
+        db.admin
+            .query_drop(format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON {}.* TO '{low_priv}'@'%'",
+                db.quoted
+            ))
+            .await?;
+        let mut low_priv_cfg = node_config(
+            &db.local,
+            &db.schema,
+            low_priv.clone(),
+            password.clone(),
+        );
+        low_priv_cfg.install_credentials = None;
+        let low_priv_conn = MySql55Connector::new(low_priv_cfg)?;
+        low_priv_conn.connect().await?;
+        let low_priv_side_effect = low_priv_conn
+            .metadata()
+            .check_trigger_side_effects(&db.schema, &table, &allowed, &allowed_fn_set, &scope)
+            .await;
+        ensure!(
+            matches!(low_priv_side_effect, Err(SyncError::AuthenticationError(_))),
+            "account lacking TRIGGER privilege must fail closed instead of returning Ok on empty metadata, got {low_priv_side_effect:?}"
+        );
+        let low_priv_preflight = low_priv_conn
+            .metadata()
+            .check_bidirectional_preflight(&sync_cfg, &table, &peer_key, budget)
+            .await;
+        ensure!(
+            matches!(low_priv_preflight, Err(SyncError::AuthenticationError(_))),
+            "preflight without TRIGGER privilege must fail closed, got {low_priv_preflight:?}"
+        );
+        low_priv_conn.close().await?;
+        drop_test_users(&mut db.admin, &[&low_priv]).await?;
+
         drop(install);
         connector.close().await?;
         Ok(())
@@ -3057,39 +3161,32 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             max_inline_row_bytes: 16_384,
             external_read_chunk_bytes: 524_288,
         };
-        let asymmetric_limits = MysqlPacketLimits {
-            source_max_allowed_packet: 65_536,
-            target_max_allowed_packet: 1_048_576,
-        };
-        let asymmetric_payload = PayloadConfig {
-            large_columns: LargeColumns::ExternalDigest,
-            max_inline_row_bytes: 250_000,
-            external_read_chunk_bytes: 16_384,
-        };
-        let asymmetric_budget = VerifiedMysqlPacketBudget::new(
-            asymmetric_limits,
-            MysqlPayloadBudget {
-                encoded_row_bytes: 8_192,
-                trigger_intermediate_bytes: 4_096,
-                outbox_packet_bytes: 8_192,
-                external_read_packet_bytes: Some(16_384 + 64),
-                target_write_packet_bytes: 4_096,
-            },
-        )?;
-        let asym_layout = MySql55RowLayout::new(
+        let verified_budget = preflight_budget_for(
+            &read_conn_mgr,
+            Some(&write_conn_mgr),
+            &table,
+            &payload,
+            16_384,
+            &db.schema,
+        )
+        .await?;
+        let layout = MySql55RowLayout::new(
             &table,
             &["id", "doc_blob", "doc_text"],
             MappingFingerprint([0xd7; 32]),
-            asymmetric_payload,
-            asymmetric_budget,
+            payload,
+            verified_budget,
         )?;
         let row_sql = MySql55Dialect.row_payload_sql(
             bifrost::connectors::mysql55::dialect::TriggerRow::New,
-            &asym_layout,
+            &layout,
         )?;
+        let expected_limit = verified_budget.shared_max_allowed_packet();
         ensure!(
-            row_sql.contains("LEAST(65536, CAST(@@SESSION.max_allowed_packet AS SIGNED), CAST(@@GLOBAL.max_allowed_packet AS SIGNED))"),
-            "dialect row_payload_sql must enforce min(read, write, session, global), got {row_sql}"
+            row_sql.contains(&format!(
+                "LEAST({expected_limit}, CAST(@@SESSION.max_allowed_packet AS SIGNED), CAST(@@GLOBAL.max_allowed_packet AS SIGNED))"
+            )),
+            "dialect row_payload_sql must enforce preflight verified min(read, write, session, global), got {row_sql}"
         );
 
         let scope = EventScope {
@@ -3097,58 +3194,6 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             source_node_id: "mysql".into(),
             source_generation: 1,
         };
-        let asym_capture = BidirectionalCapture {
-            layout: asym_layout.clone(),
-            peer_node_id: "pg".into(),
-            apply_username: writer.clone(),
-        };
-        let asym_mgr = TriggerManager::new(&db.schema)?.with_bidirectional_capture(asym_capture);
-        asym_mgr.install(&mut install, &table, &scope).await?;
-        let mid_blob = vec![0xab_u8; 30_720];
-        let mut biz_small_read = read_conn_mgr.get_conn().await?;
-        biz_small_read
-            .exec_drop(
-                "INSERT INTO big_docs (id, doc_blob, doc_text) VALUES (77, ?, 'ok')",
-                (mid_blob.as_slice(),),
-            )
-            .await?;
-        let outbox_bytes: Option<Vec<u8>> = biz_small_read
-            .exec_first(
-                "SELECT `new_row_payload` FROM `sync_outbox` WHERE `table_name` = 'big_docs' ORDER BY id DESC LIMIT 1",
-                (),
-            )
-            .await?;
-        let outbox_len = outbox_bytes.context("asymmetric outbox row")?.len();
-        ensure!(
-            outbox_len < 1_024,
-            "when read packet ceiling (64 KiB) < write limit (1 MiB) and max_inline=250 KiB, trigger must spill 30 KiB column to ExternalDigest instead of exceeding read ceiling (got {outbox_len} B)"
-        );
-        drop(biz_small_read);
-        asym_mgr
-            .uninstall(&mut install, &db.schema, "big_docs", &scope)
-            .await?;
-        install.query_drop("DELETE FROM big_docs WHERE id = 77").await?;
-        install.query_drop("DELETE FROM sync_outbox WHERE table_name = 'big_docs'").await?;
-
-        let layout = MySql55RowLayout::new(
-            &table,
-            &["id", "doc_blob", "doc_text"],
-            MappingFingerprint([0xd7; 32]),
-            payload,
-            VerifiedMysqlPacketBudget::new(
-                MysqlPacketLimits {
-                    source_max_allowed_packet: 1_048_576,
-                    target_max_allowed_packet: 8_388_608,
-                },
-                MysqlPayloadBudget {
-                    encoded_row_bytes: 16_384,
-                    trigger_intermediate_bytes: 4_096,
-                    outbox_packet_bytes: 8_192,
-                    external_read_packet_bytes: Some(524_288 + 64),
-                    target_write_packet_bytes: 4_096,
-                },
-            )?,
-        )?;
         let context = BidirectionalApplyContext::new(
             ApplyContext {
                 scope: scope.clone(),
@@ -3159,9 +3204,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         let constrained_lease = read_conn_mgr.acquire_lease(&scope.pipeline_id).await?;
         let constrained_source = read_conn_mgr
             .source_reader(
-                MySql55ReaderConfig::new(&db.schema, 1)
-                    .with_row_layout(layout.clone())
-                    .with_write_max_allowed_packet(1_024),
+                MySql55ReaderConfig::new(&db.schema, 1).with_row_layout(layout.clone()),
                 context.apply_context().clone(),
                 constrained_lease,
                 1,
@@ -3182,8 +3225,41 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         }
         .identity();
         absent_identity.event_id = 999_999;
+        // Request chunk = expected_limit - 32 (so chunk + 64 overhead > live max_allowed_packet) to prove
+        // pre-query PayloadLimitExceeded without any separate write_max_allowed_packet override.
+        let oversized_layout = MySql55RowLayout::new(
+            &table,
+            &["id", "doc_blob", "doc_text"],
+            MappingFingerprint([0xd7; 32]),
+            PayloadConfig {
+                large_columns: LargeColumns::ExternalDigest,
+                max_inline_row_bytes: 16_384,
+                external_read_chunk_bytes: expected_limit as usize,
+            },
+            verified_budget,
+        )?;
+        let oversized_lease = read_conn_mgr.acquire_lease(&format!("{}_big_over", db.schema)).await?;
+        let oversized_reader = read_conn_mgr
+            .source_reader(
+                MySql55ReaderConfig::new(&db.schema, 1).with_row_layout(oversized_layout),
+                ApplyContext {
+                    scope: EventScope {
+                        pipeline_id: format!("{}_big_over", db.schema),
+                        source_node_id: "mysql".into(),
+                        source_generation: 1,
+                    },
+                    lease_epoch: LeaseEpoch(1),
+                },
+                oversized_lease,
+                1,
+            )
+            .await?;
         let absent_over_budget = ExternalColumnRead {
-            scope: scope.clone(),
+            scope: EventScope {
+                pipeline_id: format!("{}_big_over", db.schema),
+                source_node_id: "mysql".into(),
+                source_generation: 1,
+            },
             key: AffectedKey {
                 table_name: "big_docs".into(),
                 pk: PkPayload::new(vec![PkComponent::I64(1)]),
@@ -3195,18 +3271,19 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
                 generation: 1,
                 version: 999_999,
             },
-            byte_len: 4_096,
+            byte_len: expected_limit + 4096,
             sha256: [0; 32],
-            chunk_bytes: NonZeroUsize::new(1_000).unwrap(),
+            chunk_bytes: NonZeroUsize::new((expected_limit - 32) as usize).unwrap(),
         };
         let mut sink = Vec::new();
-        let pre_err = constrained_source
+        let pre_err = oversized_reader
             .read_external_column(&absent_over_budget, &mut sink)
             .await;
         ensure!(
             matches!(pre_err, Err(SyncError::PayloadLimitExceeded(_))),
             "expected PayloadLimitExceeded before querying sync_outbox, got {pre_err:?}"
         );
+        drop(oversized_reader);
         drop(constrained_source);
         drop(install);
         read_conn_mgr.close().await?;
@@ -3292,9 +3369,95 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         ensure!(limits_wr.source_max_allowed_packet == 1_048_576);
         ensure!(limits_wr.target_max_allowed_packet == 1_048_576);
 
+        // Phase A2 (live asymmetric read 1 MiB < write 8 MiB capture + preflight):
+        // Preflight between `low_connector` (1 MiB) and `high_connector` (8 MiB) must return
+        // VerifiedMysqlPacketBudget == 1 MiB, and triggers installed via high_connector must spill a
+        // 350 KiB column (smaller than max_inline 512 KiB & 8 MiB write, yet > 260 KiB read limit)
+        // to ExternalDigest so low_connector never gets an oversized inline packet!
+        let mut asym_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+        asym_cfg.pipeline.mode = SyncMode::Bidirectional;
+        asym_cfg.pipeline.acknowledge_shared_pk_collision_risk = true;
+        asym_cfg.payload = PayloadConfig {
+            large_columns: LargeColumns::ExternalDigest,
+            max_inline_row_bytes: 524_288,
+            external_read_chunk_bytes: 65_536,
+        };
+        let asym_table = high_connector.metadata().preflight_table(&db.schema, "big_docs").await?;
+        let asym_empty = std::collections::BTreeSet::new();
+        let asym_preflight = low_connector
+            .metadata()
+            .check_bidirectional_preflight_with_side_effects(
+                &asym_cfg,
+                &asym_table,
+                &PrimaryKeyGeneration { generated_columns: vec![] },
+                MysqlPayloadBudget {
+                    encoded_row_bytes: 200_000,
+                    trigger_intermediate_bytes: 4_096,
+                    outbox_packet_bytes: 8_192,
+                    external_read_packet_bytes: Some(65_536 + 64),
+                    target_write_packet_bytes: 4_096,
+                },
+                bifrost::connectors::mysql55::metadata::BidirectionalPreflightOptions {
+                    outbox_schema: &db.schema,
+                    allowed_side_effect_tables: &asym_empty,
+                    allowed_routines: &asym_empty,
+                    write_connector: Some(&high_connector),
+                    source_generation: None,
+                },
+            )
+            .await?;
+        ensure!(asym_preflight.shared_max_allowed_packet() == 1_048_576);
+        let asym_layout = MySql55RowLayout::new(
+            &asym_table,
+            &["id", "doc_blob", "doc_text"],
+            MappingFingerprint([0xd7; 32]),
+            asym_cfg.payload.clone(),
+            asym_preflight,
+        )?;
+        let asym_scope = EventScope {
+            pipeline_id: format!("{}_asym", db.schema),
+            source_node_id: "mysql".into(),
+            source_generation: 1,
+        };
+        let asym_mgr = TriggerManager::new(&db.schema)?.with_bidirectional_capture(BidirectionalCapture {
+            layout: asym_layout,
+            peer_node_id: "pg".into(),
+            apply_username: reader_user.clone(),
+        });
+        let mut install_asym = high_connector.installation_conn().await?;
+        asym_mgr.install(&mut install_asym, &asym_table, &asym_scope).await?;
+        let mut high_write = high_connector.get_conn().await?;
+        let mid_blob_350k = vec![0xcd_u8; 358_400];
+        high_write
+            .exec_drop(
+                "INSERT INTO big_docs (id, doc_blob, doc_text) VALUES (88, ?, 'asym')",
+                (mid_blob_350k.as_slice(),),
+            )
+            .await?;
+        let outbox_asym: Option<Vec<u8>> = low_connector
+            .get_conn()
+            .await?
+            .exec_first(
+                "SELECT `new_row_payload` FROM `sync_outbox` WHERE `table_name` = 'big_docs' ORDER BY id DESC LIMIT 1",
+                (),
+            )
+            .await?;
+        ensure!(
+            outbox_asym.context("asym outbox payload")?.len() < 1_024,
+            "when read (1 MiB) < write (8 MiB), capture must spill 350 KiB column to ExternalDigest"
+        );
+        asym_mgr
+            .uninstall(&mut install_asym, &db.schema, "big_docs", &asym_scope)
+            .await?;
+        install_asym.query_drop("DELETE FROM big_docs WHERE id = 88").await?;
+        install_asym.query_drop("DELETE FROM sync_outbox WHERE table_name = 'big_docs'").await?;
+        drop(high_write);
+        drop(install_asym);
+
         db.admin
             .query_drop("SET GLOBAL max_allowed_packet = 8388608")
             .await?;
+        high_connector.reconnect().await?;
         low_connector.close().await?;
 
         // Phase B: Prepare bidirectional triggers on `big_docs` and write > 1 MiB BLOB + TEXT.
@@ -3308,20 +3471,16 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             max_inline_row_bytes: 16_384,
             external_read_chunk_bytes: 524_288,
         };
-        let part2_limits = high_connector
-            .metadata()
-            .inspect_mysql_packet_limits()
-            .await?;
-        let part2_budget = VerifiedMysqlPacketBudget::new(
-            part2_limits,
-            MysqlPayloadBudget {
-                encoded_row_bytes: 16_384,
-                trigger_intermediate_bytes: 4_096,
-                outbox_packet_bytes: 8_192,
-                external_read_packet_bytes: Some(524_288 + 64),
-                target_write_packet_bytes: 4_096,
-            },
-        )?;
+        let part2_budget = preflight_budget_for(
+            &high_connector,
+            None,
+            &table,
+            &payload_part2,
+            16_384,
+            &db.schema,
+        )
+        .await?;
+        ensure!(part2_budget.shared_max_allowed_packet() == 8_388_608);
         let layout = MySql55RowLayout::new(
             &table,
             &["id", "doc_blob", "doc_text"],
@@ -3439,6 +3598,23 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             .read_external_column(&text_req, &mut streamed_text)
             .await?;
         ensure!(streamed_text == big_text_bytes);
+
+        // Verify reconnect re-query: while connected at 8 MiB, drop GLOBAL max_allowed_packet to
+        // 1 MiB and call high_connector.reconnect(). Next reader query must re-query the new
+        // session limit (1 MiB) and advance reconnect_requery_count.
+        let before_limit = source.refresh_packet_limit().await?;
+        ensure!(before_limit == 8_388_608);
+        db.admin
+            .query_drop("SET GLOBAL max_allowed_packet = 1048576")
+            .await?;
+        high_connector.reconnect().await?;
+        let after_limit = source.refresh_packet_limit().await?;
+        ensure!(
+            after_limit == 1_048_576 && source.reconnect_requery_count() >= 1,
+            "after reconnect under 1 MiB GLOBAL, reader must re-query and tighten to 1_048_576 (got {after_limit}, count={})",
+            source.reconnect_requery_count()
+        );
+
         drop(source);
         high_connector.close().await?;
         Ok(())

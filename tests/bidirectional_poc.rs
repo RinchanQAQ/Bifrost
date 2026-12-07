@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use bifrost::config::{LargeColumns, PayloadConfig, SecretString, SyncConfig};
+use bifrost::config::{LargeColumns, PayloadConfig, SecretString, SyncConfig, SyncMode};
 use bifrost::connectors::mysql55::{
     MySql55Connector,
     dialect::{MySql55Dialect, MySql55RowLayout, TriggerRow},
@@ -29,7 +29,10 @@ use bifrost::connectors::mysql55::{
     trigger::{BidirectionalCapture, TriggerManager},
 };
 use bifrost::core::conflict::AuditKey;
-use bifrost::core::metadata::{MappingFingerprint, MysqlPayloadBudget, VerifiedMysqlPacketBudget};
+use bifrost::core::metadata::{
+    MappingFingerprint, MysqlPayloadBudget, PrimaryKeyGeneration, TableSchema,
+    VerifiedMysqlPacketBudget,
+};
 use bifrost::core::models::{EventScope, RowPayload};
 use bifrost::core::row_payload::{RowColumn, RowColumnValue, RowPayloadLimits, RowTypeTag};
 use bifrost::core::traits::{DbConnector, DdlDialect, SchemaInspector};
@@ -53,20 +56,31 @@ static POC_SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 async fn verified_poc_packet_budget(
     connector: &MySql55Connector,
+    table: &TableSchema,
     payload: &PayloadConfig,
 ) -> Result<VerifiedMysqlPacketBudget> {
-    let limits = connector.metadata().inspect_mysql_packet_limits().await?;
-    Ok(VerifiedMysqlPacketBudget::new(
-        limits,
-        MysqlPayloadBudget {
-            encoded_row_bytes: payload.max_inline_row_bytes as u64,
-            trigger_intermediate_bytes: 4096,
-            outbox_packet_bytes: 8192,
-            external_read_packet_bytes: (payload.large_columns == LargeColumns::ExternalDigest)
-                .then_some(payload.external_read_chunk_bytes as u64 + 64),
-            target_write_packet_bytes: 4096,
-        },
-    )?)
+    let mut cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+    cfg.pipeline.mode = SyncMode::Bidirectional;
+    cfg.pipeline.acknowledge_shared_pk_collision_risk = true;
+    cfg.payload = payload.clone();
+    Ok(connector
+        .metadata()
+        .check_bidirectional_preflight(
+            &cfg,
+            table,
+            &PrimaryKeyGeneration {
+                generated_columns: Vec::new(),
+            },
+            MysqlPayloadBudget {
+                encoded_row_bytes: payload.max_inline_row_bytes.min(16_384) as u64,
+                trigger_intermediate_bytes: 4096,
+                outbox_packet_bytes: 8192,
+                external_read_packet_bytes: (payload.large_columns == LargeColumns::ExternalDigest)
+                    .then_some(payload.external_read_chunk_bytes as u64 + 64),
+                target_write_packet_bytes: 4096,
+            },
+        )
+        .await?)
 }
 
 #[derive(Debug, Clone)]
@@ -1710,7 +1724,8 @@ async fn poc_bi_2_inner(
         source_generation: 1,
     };
     let regular_payload = PayloadConfig::default();
-    let regular_budget = verified_poc_packet_budget(&connector, &regular_payload).await?;
+    let regular_budget =
+        verified_poc_packet_budget(&connector, &regular_table, &regular_payload).await?;
     let regular_layout = MySql55RowLayout::new(
         &regular_table,
         &[
@@ -2060,7 +2075,7 @@ async fn poc_bi_2_inner(
         large_columns: LargeColumns::ExternalDigest,
         ..PayloadConfig::default()
     };
-    let large_budget = verified_poc_packet_budget(&connector, &large_payload).await?;
+    let large_budget = verified_poc_packet_budget(&connector, &table, &large_payload).await?;
     let large_layout = MySql55RowLayout::new(
         &table,
         &large_cols,
@@ -4113,7 +4128,7 @@ async fn poc_bi_3_inner(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()>
         .inspect_table(schema, "poc_bi3_accounts")
         .await?;
     let acct_payload = PayloadConfig::default();
-    let acct_budget = verified_poc_packet_budget(&connector, &acct_payload).await?;
+    let acct_budget = verified_poc_packet_budget(&connector, &table, &acct_payload).await?;
     let layout = MySql55RowLayout::new(
         &table,
         &["id", "owner_name", "balance", "status", "note"],

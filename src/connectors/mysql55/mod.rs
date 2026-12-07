@@ -7,7 +7,17 @@ pub mod metadata;
 pub mod reader;
 pub mod trigger;
 
-use std::{fmt, future::Future, io::Write, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    io::Write,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
@@ -35,6 +45,7 @@ pub struct MySql55Connector {
     config: Arc<NodeConfig>,
     opts: Opts,
     pool: Arc<Mutex<Option<Pool>>>,
+    pool_epoch: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for MySql55Connector {
@@ -106,7 +117,12 @@ impl MySql55Connector {
             config: Arc::new(config),
             opts,
             pool: Arc::default(),
+            pool_epoch: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub(crate) fn pool_epoch(&self) -> u64 {
+        self.pool_epoch.load(Ordering::Acquire)
     }
 
     pub fn metadata(&self) -> MySql55MetadataInspector {
@@ -201,6 +217,7 @@ impl MySql55Connector {
             let _ = self.disconnect_pool(old).await;
         }
         *pool = Some(self.open_pool().await?);
+        self.pool_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -575,6 +592,14 @@ impl MySql55SourceReader {
         event: &OutboxEvent,
     ) -> SyncResult<Vec<EventChangeMapping>> {
         self.reader.bidirectional_changes(event)
+    }
+
+    pub async fn refresh_packet_limit(&self) -> SyncResult<u64> {
+        self.reader.refresh_packet_limit().await
+    }
+
+    pub fn reconnect_requery_count(&self) -> u64 {
+        self.reader.reconnect_requery_count()
     }
 
     pub async fn release(self) -> SyncResult<()> {

@@ -18,6 +18,7 @@ pub const OUTBOX_TABLE: &str = "sync_outbox";
 pub const OUTBOX_META_TABLE: &str = "sync_outbox_meta";
 pub const TRIGGER_REGISTRY_TABLE: &str = "sync_trigger_registry";
 pub const CAPTURE_VERSIONS_TABLE: &str = "sync_capture_versions";
+pub const PIPELINE_STATE_TABLE: &str = "sync_pipeline_state";
 pub const BIDIRECTIONAL_OUTBOX_COLUMNS: &[(&str, &str)] = &[
     ("origin_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
     ("peer_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
@@ -231,6 +232,7 @@ impl MySql55Dialect {
         ];
         if bidirectional {
             let versions = self.qualified_name(schema_name, CAPTURE_VERSIONS_TABLE)?;
+            let pipeline_state = self.qualified_name(schema_name, PIPELINE_STATE_TABLE)?;
             statements.push(format!(
                 "CREATE TABLE IF NOT EXISTS {versions} (
    `table_name` VARBINARY(256) NOT NULL,
@@ -243,6 +245,15 @@ impl MySql55Dialect {
    `peer_row_payload` LONGBLOB NULL,
    PRIMARY KEY (`table_name`, `key_digest`)
 ) ENGINE=InnoDB"
+            ));
+            statements.push(format!(
+                "CREATE TABLE IF NOT EXISTS {pipeline_state} (
+   `pipeline_id` VARCHAR(128) NOT NULL,
+   `source_generation` BIGINT UNSIGNED NOT NULL,
+   `lease_epoch` BIGINT UNSIGNED NOT NULL,
+   `fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1,
+   PRIMARY KEY (`pipeline_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
             ));
         }
         Ok(statements)
@@ -543,7 +554,7 @@ mod tests {
             foreign_keys: vec![],
             storage_engine: Some("InnoDB".into()),
         };
-        let baseline_budget = crate::core::metadata::VerifiedMysqlPacketBudget::new(
+        let baseline_budget = crate::core::metadata::VerifiedMysqlPacketBudget::new_for_test(
             crate::core::metadata::MysqlPacketLimits {
                 source_max_allowed_packet: 4_194_304,
                 target_max_allowed_packet: 4_194_304,
@@ -570,7 +581,7 @@ mod tests {
             .unwrap();
         assert!(default_sql.contains("LEAST(4194304, CAST(@@SESSION.max_allowed_packet AS SIGNED), CAST(@@GLOBAL.max_allowed_packet AS SIGNED))"));
 
-        let asymmetric_budget = crate::core::metadata::VerifiedMysqlPacketBudget::new(
+        let asymmetric_budget = crate::core::metadata::VerifiedMysqlPacketBudget::new_for_test(
             crate::core::metadata::MysqlPacketLimits {
                 source_max_allowed_packet: 1_048_576,
                 target_max_allowed_packet: 8_388_608,

@@ -815,6 +815,9 @@ impl TriggerManager {
         plan.validate()?;
         let mut seen_tables = HashSet::new();
         let mut batch_targets = BTreeSet::new();
+        let mut caller_keys = BTreeSet::new();
+        let mut caller_schemas = BTreeSet::new();
+        caller_schemas.insert(self.outbox_schema.clone());
         for (table, _) in tables {
             if table.table_name == UPGRADE_PIPELINE_SENTINEL {
                 return Err(SyncError::ConfigurationError(
@@ -830,6 +833,8 @@ impl TriggerManager {
                 .into());
             }
             batch_targets.insert((table.schema_name.clone(), table.table_name.clone()));
+            caller_keys.insert((table.schema_name.clone(), table.table_name.clone()));
+            caller_schemas.insert(table.schema_name.clone());
         }
 
         // Stage 1: Quiesce writes & validate prerequisites across all system + mapped tables.
@@ -837,6 +842,19 @@ impl TriggerManager {
             require_innodb(conn, &self.outbox_schema, system_table).await?;
         }
         configure_install_session(conn).await?;
+
+        // System-derive the live set of managed & legacy-triggered tables from the DB so a
+        // caller passing only a partial subset is rejected BEFORE any generation switch or DDL.
+        let db_discovered = self
+            .discover_pipeline_tables_from_db(conn, plan, &caller_schemas)
+            .await?;
+        if !caller_keys.is_superset(&db_discovered) {
+            let missing: Vec<_> = db_discovered.difference(&caller_keys).cloned().collect();
+            return Err(SyncError::SchemaMismatch(format!(
+                "bidirectional pipeline upgrade manifest must include all database-discovered managed/legacy tables; omitted: {missing:?}"
+            ))
+            .into());
+        }
 
         let legacy = Self::new(&self.outbox_schema)?;
         let mut table_plans = Vec::with_capacity(tables.len());
@@ -1048,6 +1066,11 @@ impl TriggerManager {
                 }
             }
 
+            // Re-scan database BEFORE switching shared source_generation: refuse if ANY old
+            // one-way trigger or prior-generation trigger still remains in the pipeline schemas.
+            self.assert_no_legacy_triggers_remain(conn, plan, &caller_schemas)
+                .await?;
+
             if plan.outbox_policy == LegacyOutboxPolicy::IsolateLegacyGeneration {
                 self.isolate_legacy_generation_tx(conn, plan).await?;
                 phase = "GENERATION_SWITCHED".into();
@@ -1104,7 +1127,7 @@ impl TriggerManager {
             self.set_table_upgrade_phase(conn, plan, table, "VERIFIED", &manifest)
                 .await?;
         }
-        self.mark_pipeline_upgrade_completed(conn, plan, &manifest)
+        self.mark_pipeline_upgrade_completed(conn, plan, &manifest, &caller_schemas)
             .await?;
         Ok(installed)
     }
@@ -1419,12 +1442,188 @@ impl TriggerManager {
         Ok(())
     }
 
+    async fn discover_pipeline_tables_from_db(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        schemas: &BTreeSet<String>,
+    ) -> TriggerResult<BTreeSet<(String, String)>> {
+        let mut discovered = BTreeSet::new();
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        let reg_rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
+            .query(format!(
+                "SELECT `trigger_schema`, `trigger_name`, `fingerprint` FROM {registry}"
+            ))
+            .await
+            .map_err(|e| database("scan trigger registry for pipeline upgrade manifest", e))?;
+        let mut foreign_triggers = HashSet::new();
+        for (schema_bytes, name_bytes, fp) in reg_rows {
+            let Ok(trig_schema) = String::from_utf8(schema_bytes) else {
+                continue;
+            };
+            let Ok(trig_name) = String::from_utf8(name_bytes) else {
+                continue;
+            };
+            if let Some((_tag, _gen, pipeline_id, node_id)) = registration_scope_header(&fp) {
+                if pipeline_id == plan.old_scope.pipeline_id
+                    && node_id == plan.old_scope.source_node_id
+                {
+                    let target: Option<(String, String)> = conn
+                        .exec_first(
+                            "SELECT EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE \
+                             FROM INFORMATION_SCHEMA.TRIGGERS \
+                             WHERE BINARY TRIGGER_SCHEMA = BINARY ? AND BINARY TRIGGER_NAME = BINARY ?",
+                            (&trig_schema, &trig_name),
+                        )
+                        .await
+                        .map_err(|e| {
+                            database("resolve registered pipeline trigger target table", e)
+                        })?;
+                    if let Some((ts, tn)) = target {
+                        discovered.insert((ts, tn));
+                    }
+                } else {
+                    foreign_triggers.insert((trig_schema, trig_name));
+                }
+            }
+        }
+
+        for schema in schemas {
+            let live_triggers: Vec<TriggerInfo> = conn
+                .exec_map(
+                    format!(
+                        "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
+                         WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? ORDER BY TRIGGER_NAME"
+                    ),
+                    (schema,),
+                    trigger_from_row,
+                )
+                .await
+                .map_err(|e| {
+                    database("scan live schema triggers for pipeline upgrade manifest", e)
+                })?;
+            for trig in live_triggers {
+                let is_bifrost_trigger = trig.timing == TriggerTiming::After
+                    && trig.events.len() == 1
+                    && trig.name == trigger_name(&trig.table_name, trig.events[0])
+                    && trig.definition.contains(OUTBOX_TABLE);
+                if is_bifrost_trigger
+                    && !foreign_triggers.contains(&(trig.schema_name.clone(), trig.name.clone()))
+                {
+                    discovered.insert((trig.table_schema, trig.table_name));
+                }
+            }
+        }
+
+        let upgrade_state_exists: Option<u8> = conn
+            .exec_first(
+                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_NAME = ?",
+                (&self.outbox_schema, UPGRADE_STATE_TABLE),
+            )
+            .await
+            .map_err(|e| database("check capture upgrade state existence", e))?;
+        if upgrade_state_exists.is_some() {
+            let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
+            let persisted: Vec<(String, String)> = conn
+                .exec(
+                    format!(
+                        "SELECT `table_schema`, `table_name` FROM {upgrade_state} \
+                         WHERE `pipeline_id` = ? AND `table_name` <> ?"
+                    ),
+                    (&plan.new_scope.pipeline_id, UPGRADE_PIPELINE_SENTINEL),
+                )
+                .await
+                .map_err(|e| database("read persisted manifest tables during DB discovery", e))?;
+            for (ts, tn) in persisted {
+                discovered.insert((ts, tn));
+            }
+        }
+        Ok(discovered)
+    }
+
+    async fn assert_no_legacy_triggers_remain(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        schemas: &BTreeSet<String>,
+    ) -> TriggerResult<()> {
+        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+        let mut all_schemas = schemas.clone();
+        all_schemas.insert(self.outbox_schema.clone());
+        for schema in all_schemas {
+            let live_triggers: Vec<TriggerInfo> = conn
+                .exec_map(
+                    format!(
+                        "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
+                         WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? ORDER BY TRIGGER_NAME"
+                    ),
+                    (&schema,),
+                    trigger_from_row,
+                )
+                .await
+                .map_err(|e| database("re-scan live triggers for residual legacy capture", e))?;
+            for trig in live_triggers {
+                let is_bifrost_trigger = trig.timing == TriggerTiming::After
+                    && trig.events.len() == 1
+                    && trig.name == trigger_name(&trig.table_name, trig.events[0])
+                    && trig.definition.contains(OUTBOX_TABLE);
+                if !is_bifrost_trigger {
+                    continue;
+                }
+                let reg = self.registration(conn, &trig).await?;
+                if let Some(bytes) = reg.as_deref()
+                    && let Some((_tag, reg_gen, reg_pipe, reg_node)) =
+                        registration_scope_header(bytes)
+                {
+                    if reg_pipe != plan.old_scope.pipeline_id
+                        || reg_node != plan.old_scope.source_node_id
+                    {
+                        continue;
+                    }
+                    if (plan.old_scope != plan.new_scope
+                        && reg_gen == plan.old_scope.source_generation)
+                        || !trig.definition.contains("Bifrost writer scope mismatch")
+                        || !matches_active_registration(&plan.new_scope, &trig, Some(bytes))
+                    {
+                        return Err(SyncError::SchemaMismatch(format!(
+                            "residual legacy or un-upgraded trigger `{}`.`{}` on `{}`.`{}` (gen {reg_gen}) blocks pipeline completion",
+                            trig.schema_name, trig.name, trig.table_schema, trig.table_name
+                        ))
+                        .into());
+                    }
+                } else {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "unregistered residual Bifrost trigger `{}`.`{}` on `{}`.`{}` blocks pipeline completion",
+                        trig.schema_name, trig.name, trig.table_schema, trig.table_name
+                    ))
+                    .into());
+                }
+            }
+        }
+        let _ = registry;
+        Ok(())
+    }
+
     async fn mark_pipeline_upgrade_completed(
         &self,
         conn: &mut Conn,
         plan: &CaptureUpgradePlan,
         manifest: &UpgradeManifest,
+        schemas: &BTreeSet<String>,
     ) -> TriggerResult<()> {
+        let db_discovered = self
+            .discover_pipeline_tables_from_db(conn, plan, schemas)
+            .await?;
+        if db_discovered != manifest.table_keys {
+            return Err(SyncError::SchemaMismatch(format!(
+                "cannot mark capture upgrade COMPLETED: DB-discovered tables {db_discovered:?} differ from manifest {:?}",
+                manifest.table_keys
+            ))
+            .into());
+        }
+        self.assert_no_legacy_triggers_remain(conn, plan, schemas)
+            .await?;
         self.verify_persisted_manifest_rows(conn, plan, manifest)
             .await?;
         let verified_count = self
@@ -2485,23 +2684,24 @@ fn matches_owned_registration(
             || pending_fingerprint_bytes(&fingerprint).as_deref() == registered)
 }
 
-fn registration_belongs_to_pipeline(scope: &EventScope, registered: &[u8]) -> bool {
-    let Some((&tag, rest)) = registered.split_first() else {
-        return false;
-    };
+fn registration_scope_header(registered: &[u8]) -> Option<(u8, u64, &str, &str)> {
+    let (&tag, rest) = registered.split_first()?;
     if tag != TRIGGER_FINGERPRINT_ACTIVE_TAG && tag != TRIGGER_FINGERPRINT_PENDING_TAG {
-        return false;
+        return None;
     }
-    let Some(after_gen) = rest.get(8..) else {
-        return false;
-    };
-    let Some((pipeline, after_pipeline)) = read_part(after_gen) else {
-        return false;
-    };
-    let Some((node, _)) = read_part(after_pipeline) else {
-        return false;
-    };
-    pipeline == scope.pipeline_id.as_bytes() && node == scope.source_node_id.as_bytes()
+    let (gen_bytes, after_gen) = rest.split_first_chunk::<8>()?;
+    let generation = u64::from_be_bytes(*gen_bytes);
+    let (pipeline_bytes, after_pipeline) = read_part(after_gen)?;
+    let (node_bytes, _) = read_part(after_pipeline)?;
+    let pipeline = std::str::from_utf8(pipeline_bytes).ok()?;
+    let node = std::str::from_utf8(node_bytes).ok()?;
+    Some((tag, generation, pipeline, node))
+}
+
+fn registration_belongs_to_pipeline(scope: &EventScope, registered: &[u8]) -> bool {
+    registration_scope_header(registered).is_some_and(|(_, _, pipeline, node)| {
+        pipeline == scope.pipeline_id && node == scope.source_node_id
+    })
 }
 
 fn read_part(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -2654,7 +2854,6 @@ fn normalize_action(sql: &str) -> Vec<String> {
                     | ('>', '>')
                     | ('|', '|')
                     | ('&', '&')
-                    | ('-', '-')
                     | ('/', '*')
             )
         }) {
@@ -2769,52 +2968,103 @@ fn build_upgrade_manifest(
 
 fn strip_sql_comments(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
-        if matches!(c, '\'' | '"' | '`') {
-            out.push(c);
-            while let Some(next) = chars.next() {
+    let mut i = 0;
+    let bytes = sql.as_bytes();
+    while i < bytes.len() {
+        let ch = sql[i..].chars().next().expect("valid utf8 boundary");
+        if matches!(ch, '\'' | '"' | '`') {
+            let quote = ch;
+            out.push(quote);
+            i += quote.len_utf8();
+            while i < bytes.len() {
+                let next = sql[i..].chars().next().expect("valid utf8 boundary");
                 out.push(next);
-                if next == '\\' && c != '`' {
-                    if let Some(escaped) = chars.next() {
+                i += next.len_utf8();
+                if next == '\\' && quote != '`' {
+                    if i < bytes.len() {
+                        let escaped = sql[i..].chars().next().expect("valid utf8 boundary");
                         out.push(escaped);
+                        i += escaped.len_utf8();
                     }
                     continue;
                 }
-                if next == c {
-                    if chars.next_if_eq(&c).is_some() {
-                        out.push(c);
+                if next == quote {
+                    if sql[i..].starts_with(quote) {
+                        out.push(quote);
+                        i += quote.len_utf8();
                     } else {
                         break;
                     }
                 }
             }
-        } else if c == '-' && chars.peek() == Some(&'-') {
-            chars.next();
-            for next in chars.by_ref() {
-                if next == '\n' {
+        } else if sql[i..].starts_with("--") {
+            let after = sql[i + 2..].chars().next();
+            if after.is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()) {
+                i += 2;
+                while i < bytes.len() {
+                    let next = sql[i..].chars().next().expect("valid utf8 boundary");
+                    i += next.len_utf8();
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+                if !out.ends_with('\n') {
                     out.push(' ');
-                    break;
                 }
+            } else {
+                // MySQL only treats `--` as a comment when followed by whitespace/control or EOF.
+                // `a--b` / `a--f()` is subtraction of a negated expression.
+                out.push_str("--");
+                i += 2;
             }
-        } else if c == '#' {
-            for next in chars.by_ref() {
+        } else if ch == '#' {
+            i += 1;
+            while i < bytes.len() {
+                let next = sql[i..].chars().next().expect("valid utf8 boundary");
+                i += next.len_utf8();
                 if next == '\n' {
-                    out.push(' ');
+                    out.push('\n');
                     break;
                 }
             }
-        } else if c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    break;
-                }
+            if !out.ends_with('\n') {
+                out.push(' ');
             }
-            out.push(' ');
+        } else if sql[i..].starts_with("/*") {
+            if sql[i + 2..].starts_with('!') {
+                // Executable conditional comment `/*!50000 ... */`: unwrap content so writes or
+                // function calls inside it are analyzed instead of masked.
+                i += 3;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                out.push(' ');
+                while i < bytes.len() {
+                    if sql[i..].starts_with("*/") {
+                        i += 2;
+                        out.push(' ');
+                        break;
+                    }
+                    let next = sql[i..].chars().next().expect("valid utf8 boundary");
+                    out.push(next);
+                    i += next.len_utf8();
+                }
+            } else {
+                i += 2;
+                while i < bytes.len() {
+                    if sql[i..].starts_with("*/") {
+                        i += 2;
+                        break;
+                    }
+                    let next = sql[i..].chars().next().expect("valid utf8 boundary");
+                    i += next.len_utf8();
+                }
+                out.push(' ');
+            }
         } else {
-            out.push(c);
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -3148,6 +3398,13 @@ async fn is_table_bidirectionally_guarded(
     if scopes.is_empty() {
         return Ok(false);
     }
+    super::metadata::ensure_table_trigger_privilege(
+        conn,
+        std::time::Duration::from_secs(10),
+        target_schema,
+        target_table,
+    )
+    .await?;
     let registry_exists: Option<u8> = conn
         .exec_first(
             "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
@@ -3213,6 +3470,15 @@ pub(crate) async fn check_cross_table_trigger_side_effects(
             "trigger side-effect verification requires at least one pipeline scope".into(),
         ));
     }
+    // Fail closed if the current MySQL account lacks TRIGGER privilege on the inspected table,
+    // because MySQL hides INFORMATION_SCHEMA.TRIGGERS rows by returning an empty set instead of an error.
+    super::metadata::ensure_table_trigger_privilege(
+        conn,
+        std::time::Duration::from_secs(10),
+        &table.schema_name,
+        &table.table_name,
+    )
+    .await?;
     let sql = format!(
         "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
          WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? \
@@ -3659,8 +3925,55 @@ mod tests {
     }
 
     #[test]
+    fn strip_sql_comments_matches_mysql_dash_dash_and_quote_rules() {
+        assert_eq!(
+            detect_trigger_side_effect_targets("app", "SET NEW.x = a--f()"),
+            vec![TriggerSideEffectTarget::Function {
+                schema: "app".into(),
+                name: "f".into(),
+            }]
+        );
+        assert!(detect_trigger_side_effect_targets("app", "SET NEW.x = a-- f()").is_empty());
+        assert_eq!(
+            detect_trigger_side_effect_targets("app", "SET NEW.x = a --\nf()"),
+            vec![TriggerSideEffectTarget::Function {
+                schema: "app".into(),
+                name: "f".into(),
+            }]
+        );
+        assert!(
+            detect_trigger_side_effect_targets(
+                "app",
+                "SET NEW.x = /* INSERT INTO bad VALUES (1); */ 1"
+            )
+            .is_empty()
+        );
+        assert!(
+            detect_trigger_side_effect_targets(
+                "app",
+                "SET NEW.x = 1 # hidden f()\n; SET NEW.y = 2"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            detect_trigger_side_effect_targets("app", "SET NEW.x = 1 # comment\nf()"),
+            vec![TriggerSideEffectTarget::Function {
+                schema: "app".into(),
+                name: "f".into(),
+            }]
+        );
+        assert!(
+            detect_trigger_side_effect_targets(
+                "app",
+                "SET NEW.note = 'a-- f() /* keep */ # keep f() --'"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn upgrade_manifest_binds_table_set_and_policy_deterministically() {
-        let verified = crate::core::metadata::VerifiedMysqlPacketBudget::new(
+        let verified = crate::core::metadata::VerifiedMysqlPacketBudget::new_for_test(
             crate::core::metadata::MysqlPacketLimits {
                 source_max_allowed_packet: 1_048_576,
                 target_max_allowed_packet: 8_388_608,
