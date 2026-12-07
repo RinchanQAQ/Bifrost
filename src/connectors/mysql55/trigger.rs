@@ -4555,6 +4555,9 @@ mod tests {
             )
             .is_err()
         );
+        // The reviewed grant form GRANT ... ON `db\_%`.* : `\_` is a plain underscore.
+        assert!(grant_schema_pattern_matches(r"db\_%", "db_"));
+        assert!(!grant_schema_pattern_matches(r"db\_%", "dbx"));
         // An escaped underscore is a literal underscore.
         check_trigger_visibility(
             &grants(&[show, r"GRANT TRIGGER ON `db\_%`.* TO 'i'@'%'"]),
@@ -4612,6 +4615,14 @@ mod tests {
             "INSERT INTO app#c\n.sync_outbox VALUES (1)",
             "app"
         ));
+        // The three reviewed forms: `db`.`tbl`, db.tbl, and `db` /* x */ . `tbl`.
+        for body in [
+            "INSERT INTO `app`.`sync_outbox` VALUES (1)",
+            "INSERT INTO app.sync_outbox VALUES (1)",
+            "INSERT INTO `app` /* x */ . `sync_outbox` VALUES (1)",
+        ] {
+            assert!(writes_outbox("x", body, "app"), "{body}");
+        }
         // Unqualified names resolve to the trigger's own schema.
         assert!(writes_outbox(
             "app",
