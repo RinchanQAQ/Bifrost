@@ -1,10 +1,1176 @@
-//! PostgreSQL 18.7 metadata inspector skeleton (`SPEC.md` Sections 8.1, 12, `PLAN.md` Milestone 3.1).
-//!
-//! Inspects target schemas, tables, columns, primary keys, unique constraints,
-//! foreign keys, and required write permissions before sync starts.
+//! PostgreSQL 18.7 schema, constraint, foreign-key, GAP-07 deferrable unique,
+//! string-PK collation, trigger, and privilege metadata inspection
+//! (`SPEC.md` Sections 7.4, 8.1, 10.1, 11, 12, `PLAN.md` Milestone 3.1).
 
-/// Placeholder schema and constraint inspector for PostgreSQL 18.7.
-///
-/// Full `SchemaInspector` implementation is scheduled for Milestone 3.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PostgresMetadataInspector;
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+
+use crate::config::{SyncConfig, SyncMode};
+use crate::core::errors::{SyncError, SyncResult};
+use crate::core::metadata::{
+    ColumnSchema, ForeignKeySchema, PrimaryKeyGeneration, ReferentialAction, SchemaFingerprint,
+    TableSchema, TriggerInfo, TriggerTiming, UniqueConstraint,
+};
+use crate::core::models::{MAX_PK_COMPONENTS, OpType};
+use crate::core::traits::SchemaInspector;
+
+use super::pool::{PgPoolManager, run_pg};
+
+/// Detailed PG column metadata preserving resolved effective collation and identity flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgColumnDetail {
+    pub column: ColumnSchema,
+    pub udt_name: String,
+    pub raw_collation: Option<String>,
+    pub effective_collation: Option<String>,
+    pub collation_provider: Option<String>,
+    pub collation_deterministic: bool,
+    pub is_identity: bool,
+    pub is_generated: bool,
+    pub has_owned_sequence: bool,
+}
+
+/// Detailed PG unique constraint/index metadata used for GAP-07 deferrable validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgUniqueConstraintDetail {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+    pub is_constraint_backed: bool,
+}
+
+/// Incoming or outgoing foreign-key metadata returned by [`PgMetadataInspector`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgIncomingForeignKey {
+    pub schema_name: String,
+    pub table_name: String,
+    pub constraint_name: String,
+    pub columns: Vec<String>,
+    pub referenced_columns: Vec<String>,
+    pub on_update: ReferentialAction,
+    pub on_delete: ReferentialAction,
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+}
+
+/// Full inspected PostgreSQL table metadata including GAP-07, PK collation, and incoming FKs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgTableMetadata {
+    pub oid: u32,
+    pub relkind: String,
+    pub owner: String,
+    pub schema: TableSchema,
+    pub column_details: Vec<PgColumnDetail>,
+    pub pk_constraint_name: Option<String>,
+    pub pk_deferrable: bool,
+    pub pk_initially_deferred: bool,
+    pub unique_details: Vec<PgUniqueConstraintDetail>,
+    pub incoming_foreign_keys: Vec<PgIncomingForeignKey>,
+    pub triggers: Vec<TriggerInfo>,
+}
+
+/// Preflight options specific to PostgreSQL table validation (`PLAN.md` Section 3.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgPreflightOptions {
+    /// When `true`, requires secondary unique constraints to be `DEFERRABLE` (GAP-07, SPEC §11.1).
+    pub allow_secondary_unique_swap: bool,
+    /// When `true`, checks string-PK collation strict byte-order equivalence against peer sources.
+    pub strict_string_pk_collation: bool,
+}
+
+/// Metadata inspector for PostgreSQL 18.7 endpoints.
+#[derive(Clone)]
+pub struct PgMetadataInspector {
+    pool: PgPoolManager,
+}
+
+impl PgMetadataInspector {
+    pub fn new(pool: PgPoolManager) -> Self {
+        Self { pool }
+    }
+
+    /// Inspects full table, column, collation, constraint, incoming/outgoing FK, and trigger state.
+    pub async fn inspect_table_detail(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<PgTableMetadata> {
+        let client = self.pool.get_client_with_reconnect().await?;
+        let deadline = self.pool.query_timeout();
+
+        let rel_row = run_pg(
+            deadline,
+            "inspect PostgreSQL relation",
+            client.query_opt(
+                "SELECT c.oid, c.relkind::text, pg_get_userbyid(c.relowner)
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[&schema_name, &table_name],
+            ),
+        )
+        .await?;
+
+        let Some(rel_row) = rel_row else {
+            return Err(SyncError::SchemaMismatch(format!(
+                "PostgreSQL table {schema_name}.{table_name} does not exist or is not visible"
+            )));
+        };
+        let oid: u32 = rel_row.get(0);
+        let relkind: String = rel_row.get(1);
+        let owner: String = rel_row.get(2);
+        if relkind != "r" && relkind != "p" {
+            return Err(SyncError::SchemaMismatch(format!(
+                "PostgreSQL object {schema_name}.{table_name} has unsupported relkind {relkind:?}"
+            )));
+        }
+
+        let col_rows = run_pg(
+            deadline,
+            "inspect PostgreSQL columns",
+            client.query(
+                "SELECT
+                    a.attname,
+                    format_type(a.atttypid, NULL) AS data_type,
+                    t.typname,
+                    NOT a.attnotnull AS is_nullable,
+                    information_schema._pg_char_max_length(a.atttypid, a.atttypmod)::bigint AS max_length,
+                    information_schema._pg_numeric_precision(a.atttypid, a.atttypmod)::int4 AS numeric_precision,
+                    information_schema._pg_numeric_scale(a.atttypid, a.atttypmod)::int4 AS numeric_scale,
+                    CASE
+                        WHEN a.attcollation = 0 THEN NULL
+                        WHEN col.collname = 'default' THEN (SELECT datcollate FROM pg_database WHERE datname = current_database())
+                        ELSE col.collname
+                    END AS effective_collation,
+                    col.collname AS raw_collation_name,
+                    col.collprovider::text AS collation_provider,
+                    COALESCE(col.collisdeterministic, true) AS collation_deterministic,
+                    a.attidentity::text,
+                    a.attgenerated::text,
+                    pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
+                    EXISTS (
+                        SELECT 1
+                        FROM pg_depend d
+                        JOIN pg_class seq ON seq.oid = d.objid AND seq.relkind = 'S'
+                        WHERE d.refclassid = 'pg_class'::regclass
+                          AND d.refobjid = c.oid
+                          AND d.refobjsubid = a.attnum
+                    ) AS has_owned_sequence
+                 FROM pg_attribute a
+                 JOIN pg_class c ON c.oid = a.attrelid
+                 JOIN pg_type t ON t.oid = a.atttypid
+                 LEFT JOIN pg_collation col ON col.oid = a.attcollation
+                 LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                 WHERE c.oid = $1
+                   AND a.attnum > 0
+                   AND NOT a.attisdropped
+                 ORDER BY a.attnum",
+                &[&oid],
+            ),
+        )
+        .await?;
+
+        if col_rows.is_empty() {
+            return Err(SyncError::SchemaMismatch(format!(
+                "PostgreSQL table {schema_name}.{table_name} has no columns"
+            )));
+        }
+
+        let mut columns = Vec::with_capacity(col_rows.len());
+        let mut column_details = Vec::with_capacity(col_rows.len());
+        for row in col_rows {
+            let name: String = row.get(0);
+            let data_type: String = row.get(1);
+            let udt_name: String = row.get(2);
+            let nullable: bool = row.get(3);
+            let max_length_i64: Option<i64> = row.get(4);
+            let precision_i32: Option<i32> = row.get(5);
+            let scale: Option<i32> = row.get(6);
+            let effective_collation: Option<String> = row.get(7);
+            let raw_collation: Option<String> = row.get(8);
+            let collation_provider: Option<String> = row.get(9);
+            let collation_deterministic: bool = row.get(10);
+            let attidentity: String = row.get(11);
+            let attgenerated: String = row.get(12);
+            let default_expression: Option<String> = row.get(13);
+            let has_owned_sequence: bool = row.get(14);
+
+            let max_length = max_length_i64.and_then(|v| u64::try_from(v).ok());
+            let precision = precision_i32.and_then(|v| u32::try_from(v).ok());
+
+            let col = ColumnSchema {
+                name,
+                data_type,
+                nullable,
+                unsigned: false,
+                max_length,
+                precision,
+                scale,
+                character_set: effective_collation.as_ref().map(|_| "UTF8".to_owned()),
+                collation: effective_collation.clone(),
+                default_expression,
+            };
+            column_details.push(PgColumnDetail {
+                column: col.clone(),
+                udt_name,
+                raw_collation,
+                effective_collation,
+                collation_provider,
+                collation_deterministic,
+                is_identity: !attidentity.is_empty() && attidentity != " ",
+                is_generated: !attgenerated.is_empty() && attgenerated != " ",
+                has_owned_sequence,
+            });
+            columns.push(col);
+        }
+
+        // Primary key & constraint-backed unique constraints (with deferrable status).
+        let constraint_rows = run_pg(
+            deadline,
+            "inspect PostgreSQL PK and unique constraints",
+            client.query(
+                "SELECT
+                    con.conname,
+                    con.contype::text,
+                    con.condeferrable,
+                    con.condeferred,
+                    a.attname,
+                    k.ord::int4
+                 FROM pg_constraint con
+                 CROSS JOIN LATERAL UNNEST(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                 WHERE con.conrelid = $1
+                   AND con.contype IN ('p', 'u')
+                 ORDER BY con.contype, con.conname, k.ord",
+                &[&oid],
+            ),
+        )
+        .await?;
+
+        let mut pk_constraint_name: Option<String> = None;
+        let mut pk_deferrable = false;
+        let mut pk_initially_deferred = false;
+        let mut primary_key = Vec::new();
+        let mut unique_map: BTreeMap<String, PgUniqueConstraintDetail> = BTreeMap::new();
+
+        for row in constraint_rows {
+            let conname: String = row.get(0);
+            let contype: String = row.get(1);
+            let deferrable: bool = row.get(2);
+            let initially_deferred: bool = row.get(3);
+            let colname: String = row.get(4);
+            if contype == "p" {
+                pk_constraint_name = Some(conname);
+                pk_deferrable = deferrable;
+                pk_initially_deferred = initially_deferred;
+                primary_key.push(colname);
+            } else {
+                let entry =
+                    unique_map
+                        .entry(conname.clone())
+                        .or_insert_with(|| PgUniqueConstraintDetail {
+                            name: conname,
+                            columns: Vec::new(),
+                            deferrable,
+                            initially_deferred,
+                            is_constraint_backed: true,
+                        });
+                entry.columns.push(colname);
+            }
+        }
+
+        // Also capture standalone UNIQUE indexes (not backed by a pg_constraint entry).
+        let idx_rows = run_pg(
+            deadline,
+            "inspect PostgreSQL unique indexes",
+            client.query(
+                "SELECT
+                    ic.relname AS index_name,
+                    a.attname,
+                    k.ord::int4
+                 FROM pg_index i
+                 JOIN pg_class ic ON ic.oid = i.indexrelid
+                 CROSS JOIN LATERAL UNNEST(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                 WHERE i.indrelid = $1
+                   AND i.indisunique
+                   AND NOT i.indisprimary
+                   AND i.indpred IS NULL
+                   AND i.indexprs IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_constraint con
+                       WHERE con.conindid = i.indexrelid
+                   )
+                   AND k.ord <= i.indnkeyatts
+                 ORDER BY ic.relname, k.ord",
+                &[&oid],
+            ),
+        )
+        .await?;
+
+        for row in idx_rows {
+            let index_name: String = row.get(0);
+            let colname: String = row.get(1);
+            let entry =
+                unique_map
+                    .entry(index_name.clone())
+                    .or_insert_with(|| PgUniqueConstraintDetail {
+                        name: index_name,
+                        columns: Vec::new(),
+                        deferrable: false,
+                        initially_deferred: false,
+                        is_constraint_backed: false,
+                    });
+            entry.columns.push(colname);
+        }
+
+        let unique_details: Vec<PgUniqueConstraintDetail> = unique_map.into_values().collect();
+        let unique_constraints: Vec<UniqueConstraint> = unique_details
+            .iter()
+            .map(|u| UniqueConstraint {
+                name: u.name.clone(),
+                columns: u.columns.clone(),
+                deferrable: u.deferrable,
+            })
+            .collect();
+
+        // Outgoing foreign keys.
+        let outgoing_fk_rows = run_pg(
+            deadline,
+            "inspect PostgreSQL outgoing foreign keys",
+            client.query(
+                "SELECT
+                    con.conname,
+                    rn.nspname AS ref_schema,
+                    rc.relname AS ref_table,
+                    la.attname AS local_col,
+                    ra.attname AS ref_col,
+                    con.confupdtype::text,
+                    con.confdeltype::text,
+                    con.condeferrable,
+                    con.condeferred
+                 FROM pg_constraint con
+                 JOIN pg_class rc ON rc.oid = con.confrelid
+                 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+                 CROSS JOIN LATERAL UNNEST(con.conkey, con.confkey) WITH ORDINALITY AS k(lnum, rnum, ord)
+                 JOIN pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = k.lnum
+                 JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.rnum
+                 WHERE con.conrelid = $1
+                   AND con.contype = 'f'
+                 ORDER BY con.conname, k.ord",
+                &[&oid],
+            ),
+        )
+        .await?;
+
+        let mut outgoing_fks: BTreeMap<String, ForeignKeySchema> = BTreeMap::new();
+        for row in outgoing_fk_rows {
+            let name: String = row.get(0);
+            let ref_schema: String = row.get(1);
+            let ref_table: String = row.get(2);
+            let local_col: String = row.get(3);
+            let ref_col: String = row.get(4);
+            let on_update = parse_pg_fk_action(row.get::<_, String>(5).as_str())?;
+            let on_delete = parse_pg_fk_action(row.get::<_, String>(6).as_str())?;
+            let deferrable: bool = row.get(7);
+            let initially_deferred: bool = row.get(8);
+            let entry = outgoing_fks
+                .entry(name.clone())
+                .or_insert_with(|| ForeignKeySchema {
+                    name,
+                    columns: Vec::new(),
+                    referenced_schema: ref_schema,
+                    referenced_table: ref_table,
+                    referenced_columns: Vec::new(),
+                    on_update,
+                    on_delete,
+                    deferrable,
+                    initially_deferred,
+                });
+            entry.columns.push(local_col);
+            entry.referenced_columns.push(ref_col);
+        }
+
+        // Incoming foreign keys referencing this table.
+        let incoming_fk_rows = run_pg(
+            deadline,
+            "inspect PostgreSQL incoming foreign keys",
+            client.query(
+                "SELECT
+                    ln.nspname AS child_schema,
+                    lc.relname AS child_table,
+                    con.conname,
+                    la.attname AS child_col,
+                    ra.attname AS parent_col,
+                    con.confupdtype::text,
+                    con.confdeltype::text,
+                    con.condeferrable,
+                    con.condeferred
+                 FROM pg_constraint con
+                 JOIN pg_class lc ON lc.oid = con.conrelid
+                 JOIN pg_namespace ln ON ln.oid = lc.relnamespace
+                 CROSS JOIN LATERAL UNNEST(con.conkey, con.confkey) WITH ORDINALITY AS k(lnum, rnum, ord)
+                 JOIN pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = k.lnum
+                 JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.rnum
+                 WHERE con.confrelid = $1
+                   AND con.contype = 'f'
+                 ORDER BY ln.nspname, lc.relname, con.conname, k.ord",
+                &[&oid],
+            ),
+        )
+        .await?;
+
+        let mut incoming_fks: BTreeMap<(String, String, String), PgIncomingForeignKey> =
+            BTreeMap::new();
+        for row in incoming_fk_rows {
+            let child_schema: String = row.get(0);
+            let child_table: String = row.get(1);
+            let name: String = row.get(2);
+            let child_col: String = row.get(3);
+            let parent_col: String = row.get(4);
+            let on_update = parse_pg_fk_action(row.get::<_, String>(5).as_str())?;
+            let on_delete = parse_pg_fk_action(row.get::<_, String>(6).as_str())?;
+            let deferrable: bool = row.get(7);
+            let initially_deferred: bool = row.get(8);
+            let key = (child_schema.clone(), child_table.clone(), name.clone());
+            let entry = incoming_fks
+                .entry(key)
+                .or_insert_with(|| PgIncomingForeignKey {
+                    schema_name: child_schema,
+                    table_name: child_table,
+                    constraint_name: name,
+                    columns: Vec::new(),
+                    referenced_columns: Vec::new(),
+                    on_update,
+                    on_delete,
+                    deferrable,
+                    initially_deferred,
+                });
+            entry.columns.push(child_col);
+            entry.referenced_columns.push(parent_col);
+        }
+
+        let triggers = self
+            .inspect_triggers_on_oid(&client, schema_name, table_name, oid)
+            .await?;
+
+        let table_schema = TableSchema {
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            storage_engine: Some("postgresql".into()),
+            columns,
+            primary_key,
+            unique_constraints,
+            foreign_keys: outgoing_fks.into_values().collect(),
+        };
+
+        Ok(PgTableMetadata {
+            oid,
+            relkind,
+            owner,
+            schema: table_schema,
+            column_details,
+            pk_constraint_name,
+            pk_deferrable,
+            pk_initially_deferred,
+            unique_details,
+            incoming_foreign_keys: incoming_fks.into_values().collect(),
+            triggers,
+        })
+    }
+
+    /// Inspects table metadata and runs all §3.1 preflight rules (PK, non-deferrable PK,
+    /// FK actions on both directions, string PK collation equivalence, GAP-07 deferrable checks).
+    pub async fn preflight_table(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        options: PgPreflightOptions,
+    ) -> SyncResult<PgTableMetadata> {
+        let meta = self.inspect_table_detail(schema_name, table_name).await?;
+        validate_pg_table_preflight(&meta, options)?;
+        Ok(meta)
+    }
+
+    /// Preflights a PostgreSQL table against a loaded `SyncConfig`, validating mode-aware constraints.
+    pub async fn preflight_table_for_config(
+        &self,
+        config: &SyncConfig,
+        schema_name: &str,
+        table_name: &str,
+        allow_secondary_unique_swap: bool,
+    ) -> SyncResult<PgTableMetadata> {
+        let meta = self.inspect_table_detail(schema_name, table_name).await?;
+        let options = PgPreflightOptions {
+            allow_secondary_unique_swap,
+            strict_string_pk_collation: config.pipeline.mode == SyncMode::Bidirectional
+                || matches!(
+                    config.type_policy.charset_policy,
+                    crate::config::CharsetPolicy::Strict
+                ),
+        };
+        validate_pg_table_preflight(&meta, options)?;
+        Ok(meta)
+    }
+
+    /// Checks runtime and/or installation privileges on the target schema and business tables.
+    pub async fn check_permissions(
+        &self,
+        managed_schema: &str,
+        business_schema: &str,
+        business_tables: &[&str],
+        require_ddl_on_managed_schema: bool,
+    ) -> SyncResult<()> {
+        let client = self.pool.get_client_with_reconnect().await?;
+        let deadline = self.pool.query_timeout();
+
+        let schema_priv = run_pg(
+            deadline,
+            "check PostgreSQL schema privileges",
+            client.query_one(
+                "SELECT
+                    pg_catalog.has_schema_privilege(current_user, $1, 'USAGE'),
+                    pg_catalog.has_schema_privilege(current_user, $1, 'CREATE')",
+                &[&managed_schema],
+            ),
+        )
+        .await?;
+        let has_usage: bool = schema_priv.get(0);
+        let has_create: bool = schema_priv.get(1);
+        if !has_usage || (require_ddl_on_managed_schema && !has_create) {
+            return Err(SyncError::AuthenticationError(format!(
+                "PostgreSQL role lacks required privileges on schema {managed_schema} (USAGE={has_usage}, CREATE={has_create})"
+            )));
+        }
+
+        for table in business_tables {
+            let qualified = format!(
+                "{}.{}",
+                super::schema::quote_pg_identifier(business_schema)?,
+                super::schema::quote_pg_identifier(table)?
+            );
+            let tbl_priv = run_pg(
+                deadline,
+                "check PostgreSQL table privileges",
+                client.query_one(
+                    "SELECT
+                        pg_catalog.has_table_privilege(current_user, $1, 'SELECT'),
+                        pg_catalog.has_table_privilege(current_user, $1, 'INSERT'),
+                        pg_catalog.has_table_privilege(current_user, $1, 'UPDATE'),
+                        pg_catalog.has_table_privilege(current_user, $1, 'DELETE')",
+                    &[&qualified],
+                ),
+            )
+            .await?;
+            let can_rw = tbl_priv.get::<_, bool>(0)
+                && tbl_priv.get::<_, bool>(1)
+                && tbl_priv.get::<_, bool>(2)
+                && tbl_priv.get::<_, bool>(3);
+            if !can_rw {
+                return Err(SyncError::AuthenticationError(format!(
+                    "PostgreSQL role lacks SELECT/INSERT/UPDATE/DELETE privileges on {business_schema}.{table}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn inspect_triggers_on_oid(
+        &self,
+        client: &tokio_postgres::Client,
+        schema_name: &str,
+        table_name: &str,
+        oid: u32,
+    ) -> SyncResult<Vec<TriggerInfo>> {
+        let deadline = self.pool.query_timeout();
+        let rows = run_pg(
+            deadline,
+            "inspect PostgreSQL table triggers",
+            client.query(
+                "SELECT
+                    n.nspname AS trigger_schema,
+                    t.tgname AS trigger_name,
+                    n.nspname AS table_schema,
+                    c.relname AS table_name,
+                    t.tgtype::int4,
+                    pn.nspname AS function_schema,
+                    p.proname AS function_name,
+                    pg_get_triggerdef(t.oid, true) AS trigger_def,
+                    CASE
+                        WHEN l.lanname IN ('sql', 'plpgsql') THEN pg_get_functiondef(p.oid)
+                        ELSE pg_get_triggerdef(t.oid, true)
+                    END AS body_def,
+                    pg_get_userbyid(p.proowner) AS definer
+                 FROM pg_trigger t
+                 JOIN pg_class c ON c.oid = t.tgrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_proc p ON p.oid = t.tgfoid
+                 JOIN pg_namespace pn ON pn.oid = p.pronamespace
+                 JOIN pg_language l ON l.oid = p.prolang
+                 WHERE c.oid = $1
+                   AND NOT t.tgisinternal
+                 ORDER BY t.tgname",
+                &[&oid],
+            ),
+        )
+        .await?;
+
+        let mut triggers = Vec::with_capacity(rows.len());
+        for row in rows {
+            let trigger_schema: String = row.get(0);
+            let name: String = row.get(1);
+            let table_schema_db: String = row.get(2);
+            let table_name_db: String = row.get(3);
+            let tgtype: i32 = row.get(4);
+            let _fn_schema: String = row.get(5);
+            let _fn_name: String = row.get(6);
+            let trigger_def: String = row.get(7);
+            let body_def: String = row.get(8);
+            let definer: String = row.get(9);
+
+            if table_schema_db != schema_name || table_name_db != table_name {
+                return Err(SyncError::SchemaMismatch(
+                    "inspected PostgreSQL trigger table mismatch".into(),
+                ));
+            }
+            let timing = decode_pg_trigger_timing(tgtype)?;
+            let events = decode_pg_trigger_events(tgtype)?;
+            let definition = format!("{trigger_def}\n--\n{body_def}");
+
+            triggers.push(TriggerInfo {
+                schema_name: trigger_schema,
+                name,
+                table_schema: table_schema_db,
+                table_name: table_name_db,
+                timing,
+                events,
+                definition,
+                definer: Some(definer),
+                sql_mode: None,
+                character_set_client: None,
+                collation_connection: None,
+                database_collation: None,
+            });
+        }
+        Ok(triggers)
+    }
+}
+
+#[async_trait]
+impl SchemaInspector for PgMetadataInspector {
+    async fn inspect_table(&self, schema_name: &str, table_name: &str) -> SyncResult<TableSchema> {
+        Ok(self
+            .inspect_table_detail(schema_name, table_name)
+            .await?
+            .schema)
+    }
+
+    async fn inspect_triggers(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<Vec<TriggerInfo>> {
+        let meta = self.inspect_table_detail(schema_name, table_name).await?;
+        Ok(meta.triggers)
+    }
+
+    async fn schema_fingerprint(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<SchemaFingerprint> {
+        let meta = self.inspect_table_detail(schema_name, table_name).await?;
+        compute_pg_schema_fingerprint(&meta)
+    }
+
+    async fn inspect_primary_key_generation(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<PrimaryKeyGeneration> {
+        let meta = self.inspect_table_detail(schema_name, table_name).await?;
+        let pk_set: BTreeSet<&str> = meta.schema.primary_key.iter().map(String::as_str).collect();
+        let generated_columns = meta
+            .column_details
+            .iter()
+            .filter(|col| pk_set.contains(col.column.name.as_str()))
+            .filter(|col| is_generated_pg_column(col))
+            .map(|col| col.column.name.clone())
+            .collect();
+        Ok(PrimaryKeyGeneration { generated_columns })
+    }
+}
+
+/// Validates pure PG schema preflight rules against inspected metadata (usable in unit tests too).
+pub fn validate_pg_table_preflight(
+    meta: &PgTableMetadata,
+    options: PgPreflightOptions,
+) -> SyncResult<()> {
+    let table = &meta.schema;
+    if !(1..=MAX_PK_COMPONENTS).contains(&table.primary_key.len()) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL table {}.{} must have a primary key with 1 to {MAX_PK_COMPONENTS} columns",
+            table.schema_name, table.table_name
+        )));
+    }
+    if meta.pk_deferrable {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL primary key on {}.{} cannot be DEFERRABLE (SPEC §8.2 ON CONFLICT requires immediate PK arbitration)",
+            table.schema_name, table.table_name
+        )));
+    }
+
+    // SPEC §7.4 & §11: reject automatic child-modifying FK actions on both outgoing and incoming FKs.
+    for fk in &table.foreign_keys {
+        validate_pg_fk_actions(&fk.name, fk.on_update, fk.on_delete)?;
+    }
+    for fk in &meta.incoming_foreign_keys {
+        validate_pg_fk_actions(&fk.constraint_name, fk.on_update, fk.on_delete)?;
+    }
+
+    // GAP-07 (SPEC §11.1): secondary unique swaps require every secondary unique constraint to be DEFERRABLE.
+    if options.allow_secondary_unique_swap {
+        if meta.unique_details.is_empty() {
+            return Err(SyncError::SchemaMismatch(format!(
+                "PostgreSQL table {}.{} declared secondary unique swap without any secondary UNIQUE constraint",
+                table.schema_name, table.table_name
+            )));
+        }
+        for uq in &meta.unique_details {
+            if !uq.deferrable {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "PostgreSQL secondary unique constraint {} on {}.{} must be DEFERRABLE for GAP-07 swap support",
+                    uq.name, table.schema_name, table.table_name
+                )));
+            }
+        }
+    }
+
+    // String primary-key collation and equivalence checks.
+    for pk_col in &table.primary_key {
+        let detail = meta
+            .column_details
+            .iter()
+            .find(|c| &c.column.name == pk_col)
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(format!(
+                    "PostgreSQL primary key references missing column {pk_col}"
+                ))
+            })?;
+        validate_string_pk_collation(detail, options.strict_string_pk_collation)?;
+    }
+
+    Ok(())
+}
+
+/// Validates PG string primary-key collation determinism and binary equivalence safety.
+pub fn validate_string_pk_collation(detail: &PgColumnDetail, strict: bool) -> SyncResult<()> {
+    if !is_pg_string_type(&detail.udt_name, &detail.column.data_type) {
+        return Ok(());
+    }
+    if detail.udt_name.eq_ignore_ascii_case("citext") {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL case-insensitive type citext is rejected for primary key column {}",
+            detail.column.name
+        )));
+    }
+    if detail.udt_name.eq_ignore_ascii_case("bpchar") {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL blank-padded CHAR(n) type {} alters trailing-space equality for primary keys",
+            detail.column.name
+        )));
+    }
+    if !detail.collation_deterministic {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL nondeterministic collation {:?} is forbidden on primary key column {}",
+            detail.effective_collation, detail.column.name
+        )));
+    }
+    let collation = detail.effective_collation.as_deref().unwrap_or("unknown");
+    if strict && !is_binary_byte_order_collation(collation) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL string primary key {} uses locale collation {collation:?}; use C / POSIX / C.UTF-8 for cross-engine PK equivalence",
+            detail.column.name
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies cross-engine equivalence between a mapped source string column and a PG string PK column.
+pub fn check_string_pk_equivalence(
+    source_pk: &ColumnSchema,
+    pg_pk: &PgColumnDetail,
+) -> SyncResult<()> {
+    validate_string_pk_collation(pg_pk, true)?;
+    if let Some(src_max) = source_pk.max_length
+        && let Some(pg_max) = pg_pk.column.max_length
+        && pg_max < src_max
+    {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL string PK column {} max_length ({pg_max}) is shorter than source ({src_max})",
+            pg_pk.column.name
+        )));
+    }
+    Ok(())
+}
+
+pub fn compute_pg_schema_fingerprint(meta: &PgTableMetadata) -> SyncResult<SchemaFingerprint> {
+    let cols_repr: Vec<_> = meta
+        .column_details
+        .iter()
+        .map(|c| {
+            (
+                &c.column.name,
+                &c.column.data_type,
+                &c.udt_name,
+                c.column.nullable,
+                c.column.max_length,
+                c.column.precision,
+                c.column.scale,
+                &c.effective_collation,
+                c.collation_deterministic,
+                &c.column.default_expression,
+                c.is_identity,
+                c.is_generated,
+            )
+        })
+        .collect();
+    let unique_repr: Vec<_> = meta
+        .unique_details
+        .iter()
+        .map(|u| {
+            (
+                &u.name,
+                &u.columns,
+                u.deferrable,
+                u.initially_deferred,
+                u.is_constraint_backed,
+            )
+        })
+        .collect();
+    let fk_repr: Vec<_> = meta
+        .schema
+        .foreign_keys
+        .iter()
+        .map(|f| {
+            (
+                &f.name,
+                &f.columns,
+                &f.referenced_schema,
+                &f.referenced_table,
+                &f.referenced_columns,
+                format!("{:?}", f.on_update),
+                format!("{:?}", f.on_delete),
+                f.deferrable,
+                f.initially_deferred,
+            )
+        })
+        .collect();
+    let canonical = serde_json::to_vec(&(
+        &meta.schema.schema_name,
+        &meta.schema.table_name,
+        &meta.relkind,
+        &cols_repr,
+        &meta.schema.primary_key,
+        meta.pk_deferrable,
+        meta.pk_initially_deferred,
+        &unique_repr,
+        &fk_repr,
+    ))
+    .map_err(|err| SyncError::SerializationError(err.into()))?;
+    Ok(SchemaFingerprint(format!(
+        "pg18:v1:sha256:{:x}",
+        Sha256::digest(canonical)
+    )))
+}
+
+fn validate_pg_fk_actions(
+    name: &str,
+    on_update: ReferentialAction,
+    on_delete: ReferentialAction,
+) -> SyncResult<()> {
+    let mutates_children = |action| {
+        matches!(
+            action,
+            ReferentialAction::Cascade | ReferentialAction::SetNull | ReferentialAction::SetDefault
+        )
+    };
+    if mutates_children(on_update) || mutates_children(on_delete) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL foreign key {name} uses disallowed cascading action (on_update={on_update:?}, on_delete={on_delete:?}); V1 requires RESTRICT or NO ACTION"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_pg_fk_action(code: &str) -> SyncResult<ReferentialAction> {
+    match code {
+        "a" => Ok(ReferentialAction::NoAction),
+        "r" => Ok(ReferentialAction::Restrict),
+        "c" => Ok(ReferentialAction::Cascade),
+        "n" => Ok(ReferentialAction::SetNull),
+        "d" => Ok(ReferentialAction::SetDefault),
+        other => Err(SyncError::SchemaMismatch(format!(
+            "unrecognized PostgreSQL foreign-key action code {other:?}"
+        ))),
+    }
+}
+
+fn decode_pg_trigger_timing(tgtype: i32) -> SyncResult<TriggerTiming> {
+    const TRIGGER_TYPE_BEFORE: i32 = 1 << 1;
+    const TRIGGER_TYPE_INSTEAD: i32 = 1 << 6;
+    if tgtype & TRIGGER_TYPE_INSTEAD != 0 {
+        Ok(TriggerTiming::InsteadOf)
+    } else if tgtype & TRIGGER_TYPE_BEFORE != 0 {
+        Ok(TriggerTiming::Before)
+    } else {
+        Ok(TriggerTiming::After)
+    }
+}
+
+fn decode_pg_trigger_events(tgtype: i32) -> SyncResult<Vec<OpType>> {
+    const TRIGGER_TYPE_INSERT: i32 = 1 << 2;
+    const TRIGGER_TYPE_DELETE: i32 = 1 << 3;
+    const TRIGGER_TYPE_UPDATE: i32 = 1 << 4;
+    let mut events = Vec::new();
+    if tgtype & TRIGGER_TYPE_INSERT != 0 {
+        events.push(OpType::Insert);
+    }
+    if tgtype & TRIGGER_TYPE_UPDATE != 0 {
+        events.push(OpType::Update);
+    }
+    if tgtype & TRIGGER_TYPE_DELETE != 0 {
+        events.push(OpType::Delete);
+    }
+    if events.is_empty() {
+        return Err(SyncError::SchemaMismatch(format!(
+            "PostgreSQL trigger has no DML event bits in tgtype={tgtype}"
+        )));
+    }
+    Ok(events)
+}
+
+fn is_generated_pg_column(detail: &PgColumnDetail) -> bool {
+    if detail.is_identity || detail.is_generated || detail.has_owned_sequence {
+        return true;
+    }
+    detail
+        .column
+        .default_expression
+        .as_deref()
+        .is_some_and(|expr| expr.to_ascii_lowercase().contains("nextval("))
+}
+
+fn is_pg_string_type(udt_name: &str, data_type: &str) -> bool {
+    matches!(
+        udt_name.to_ascii_lowercase().as_str(),
+        "varchar" | "text" | "bpchar" | "char" | "citext" | "name"
+    ) || matches!(
+        data_type.to_ascii_lowercase().as_str(),
+        "character varying" | "text" | "character" | "citext" | "name"
+    )
+}
+
+fn is_binary_byte_order_collation(collation: &str) -> bool {
+    let trimmed = collation.trim().trim_matches('"');
+    matches!(trimmed, "C" | "POSIX" | "C.UTF-8" | "C.utf8" | "ucs_basic")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meta() -> PgTableMetadata {
+        PgTableMetadata {
+            oid: 1001,
+            relkind: "r".into(),
+            owner: "bifrost_sync".into(),
+            schema: TableSchema {
+                schema_name: "mirror".into(),
+                table_name: "orders".into(),
+                storage_engine: Some("postgresql".into()),
+                columns: vec![
+                    ColumnSchema {
+                        name: "id".into(),
+                        data_type: "bigint".into(),
+                        nullable: false,
+                        unsigned: false,
+                        max_length: None,
+                        precision: Some(64),
+                        scale: Some(0),
+                        character_set: None,
+                        collation: None,
+                        default_expression: None,
+                    },
+                    ColumnSchema {
+                        name: "code".into(),
+                        data_type: "character varying".into(),
+                        nullable: false,
+                        unsigned: false,
+                        max_length: Some(64),
+                        precision: None,
+                        scale: None,
+                        character_set: Some("UTF8".into()),
+                        collation: Some("C.UTF-8".into()),
+                        default_expression: None,
+                    },
+                ],
+                primary_key: vec!["id".into()],
+                unique_constraints: vec![UniqueConstraint {
+                    name: "uq_orders_code".into(),
+                    columns: vec!["code".into()],
+                    deferrable: false,
+                }],
+                foreign_keys: vec![],
+            },
+            column_details: vec![
+                PgColumnDetail {
+                    column: ColumnSchema {
+                        name: "id".into(),
+                        data_type: "bigint".into(),
+                        nullable: false,
+                        unsigned: false,
+                        max_length: None,
+                        precision: Some(64),
+                        scale: Some(0),
+                        character_set: None,
+                        collation: None,
+                        default_expression: None,
+                    },
+                    udt_name: "int8".into(),
+                    raw_collation: None,
+                    effective_collation: None,
+                    collation_provider: None,
+                    collation_deterministic: true,
+                    is_identity: false,
+                    is_generated: false,
+                    has_owned_sequence: false,
+                },
+                PgColumnDetail {
+                    column: ColumnSchema {
+                        name: "code".into(),
+                        data_type: "character varying".into(),
+                        nullable: false,
+                        unsigned: false,
+                        max_length: Some(64),
+                        precision: None,
+                        scale: None,
+                        character_set: Some("UTF8".into()),
+                        collation: Some("C.UTF-8".into()),
+                        default_expression: None,
+                    },
+                    udt_name: "varchar".into(),
+                    raw_collation: Some("default".into()),
+                    effective_collation: Some("C.UTF-8".into()),
+                    collation_provider: Some("c".into()),
+                    collation_deterministic: true,
+                    is_identity: false,
+                    is_generated: false,
+                    has_owned_sequence: false,
+                },
+            ],
+            pk_constraint_name: Some("orders_pkey".into()),
+            pk_deferrable: false,
+            pk_initially_deferred: false,
+            unique_details: vec![PgUniqueConstraintDetail {
+                name: "uq_orders_code".into(),
+                columns: vec!["code".into()],
+                deferrable: false,
+                initially_deferred: false,
+                is_constraint_backed: true,
+            }],
+            incoming_foreign_keys: vec![],
+            triggers: vec![],
+        }
+    }
+
+    #[test]
+    fn preflight_rejects_cascading_fks_nondeferrable_swap_and_bad_string_pk_collations() {
+        let base = sample_meta();
+        assert!(validate_pg_table_preflight(&base, PgPreflightOptions::default()).is_ok());
+
+        // Reject cascading incoming FK
+        let mut with_incoming_cascade = base.clone();
+        with_incoming_cascade
+            .incoming_foreign_keys
+            .push(PgIncomingForeignKey {
+                schema_name: "mirror".into(),
+                table_name: "order_items".into(),
+                constraint_name: "fk_child".into(),
+                columns: vec!["order_id".into()],
+                referenced_columns: vec!["id".into()],
+                on_update: ReferentialAction::NoAction,
+                on_delete: ReferentialAction::Cascade,
+                deferrable: false,
+                initially_deferred: false,
+            });
+        assert!(matches!(
+            validate_pg_table_preflight(&with_incoming_cascade, PgPreflightOptions::default()),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        // GAP-07: require DEFERRABLE when allow_secondary_unique_swap is true
+        assert!(matches!(
+            validate_pg_table_preflight(
+                &base,
+                PgPreflightOptions {
+                    allow_secondary_unique_swap: true,
+                    strict_string_pk_collation: false,
+                }
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        let mut deferrable_swap = base.clone();
+        deferrable_swap.unique_details[0].deferrable = true;
+        deferrable_swap.schema.unique_constraints[0].deferrable = true;
+        assert!(
+            validate_pg_table_preflight(
+                &deferrable_swap,
+                PgPreflightOptions {
+                    allow_secondary_unique_swap: true,
+                    strict_string_pk_collation: false,
+                }
+            )
+            .is_ok()
+        );
+
+        // String PK collation validation
+        let mut locale_pk = base.clone();
+        locale_pk.schema.primary_key = vec!["code".into()];
+        locale_pk.column_details[1].effective_collation = Some("en_US.utf8".into());
+        assert!(matches!(
+            validate_pg_table_preflight(
+                &locale_pk,
+                PgPreflightOptions {
+                    allow_secondary_unique_swap: false,
+                    strict_string_pk_collation: true,
+                }
+            ),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn trigger_tgtype_decoder_handles_before_after_instead_and_multi_events() {
+        assert_eq!(
+            decode_pg_trigger_timing(2 | 4).unwrap(),
+            TriggerTiming::Before
+        );
+        assert_eq!(
+            decode_pg_trigger_timing(4 | 16).unwrap(),
+            TriggerTiming::After
+        );
+        assert_eq!(
+            decode_pg_trigger_timing(64 | 8).unwrap(),
+            TriggerTiming::InsteadOf
+        );
+        assert_eq!(
+            decode_pg_trigger_events(4 | 8 | 16).unwrap(),
+            vec![OpType::Insert, OpType::Update, OpType::Delete]
+        );
+    }
+}
