@@ -16,7 +16,7 @@ use crate::core::traits::DbConnector;
 
 use self::cleanup::PgCoordinatedCleanup;
 use self::metadata::PgMetadataInspector;
-use self::pool::{PgDedicatedConnection, PgPoolManager, PgServerInfo};
+pub use self::pool::{PgDedicatedConnection, PgPoolManager, PgServerInfo};
 use self::schema::PgSchemaManager;
 
 /// Primary PostgreSQL 18.7 connector entrypoint providing pool management, metadata inspection,
