@@ -14,6 +14,10 @@ use crate::core::errors::SyncResult;
 use crate::core::models::ApplyContext;
 use crate::core::traits::DbConnector;
 
+pub use self::applier::{
+    PEER_BASELINE_BYTES, PgApplierColumnSpec, PgApplierTableSpec, PgApplyReceipt, PgTargetApplier,
+    ROW_STATE_TABLE, decode_peer_baseline, encode_peer_baseline, sync_pg_row_state_ddl,
+};
 pub use self::cleanup::{
     CleanupTargetEndpoint, MySqlEndpointIdentity, PgCoordinatedCleanup, PgEndpointIdentity,
     PgPurgeCandidates, PgSourceAckProof, PgTargetCleanupReceipt, pg_pipeline_advisory_lock_key,
