@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 use crate::config::SyncConfig;
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::{
-    ColumnSchema, ForeignKeySchema, MysqlPacketLimits, MysqlPayloadBudget, PrimaryKeyGeneration,
-    ReferentialAction, SchemaFingerprint, TableSchema, TriggerInfo, TriggerTiming,
-    UniqueConstraint, VerifiedMysqlPacketBudget,
+    ColumnSchema, ForeignKeySchema, MysqlPacketLimits, MysqlPayloadBudget, PacketBudgetBinding,
+    PrimaryKeyGeneration, ReferentialAction, SchemaFingerprint, TableSchema, TriggerInfo,
+    TriggerTiming, UniqueConstraint, VerifiedMysqlPacketBudget,
 };
 use crate::core::models::{EventScope, MAX_PK_COMPONENTS, OpType, SourceGeneration};
 use crate::core::traits::SchemaInspector;
@@ -206,7 +206,15 @@ impl MySql55MetadataInspector {
             return Err(SyncError::PayloadLimitExceeded("MySQL local and peer image pairs plus the protocol envelope exceed max_allowed_packet; configure external digests or a larger packet budget".into()));
         }
         config.payload.check_mysql_packet_budget(limits, budget)?;
-        VerifiedMysqlPacketBudget::from_preflight(limits, budget)
+        let read_pool = self.connector.instance_id();
+        let write_pool = options
+            .write_connector
+            .map_or(read_pool, MySql55Connector::instance_id);
+        VerifiedMysqlPacketBudget::from_preflight(
+            limits,
+            budget,
+            PacketBudgetBinding::new(&preflight_scope.pipeline_id, read_pool, write_pool),
+        )
     }
 
     /// Verifies that no non-Bifrost trigger on `table` mutates an unguarded table or calls an

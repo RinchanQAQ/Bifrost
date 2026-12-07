@@ -46,6 +46,9 @@ pub struct MySql55Connector {
     opts: Opts,
     pool: Arc<Mutex<Option<Pool>>>,
     pool_epoch: Arc<AtomicU64>,
+    /// Random identity of this connector's connection pool (shared by clones). Packet budgets
+    /// record it so a budget measured on another pool cannot be used here.
+    instance_id: u64,
 }
 
 impl fmt::Debug for MySql55Connector {
@@ -113,11 +116,16 @@ impl MySql55Connector {
             .setup(setup)
             .ssl_opts(tls_options(&config.tls)?)
             .into();
+        let mut instance = [0_u8; 8];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut instance).map_err(
+            |_| SyncError::ConfigurationError("could not draw MySQL connector identity".into()),
+        )?;
         Ok(Self {
             config: Arc::new(config),
             opts,
             pool: Arc::default(),
             pool_epoch: Arc::new(AtomicU64::new(0)),
+            instance_id: u64::from_be_bytes(instance),
         })
     }
 
@@ -125,11 +133,17 @@ impl MySql55Connector {
         self.pool_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
     pub fn metadata(&self) -> MySql55MetadataInspector {
         MySql55MetadataInspector::new(self.clone())
     }
 
-    /// Create a reader that follows this connector across pool replacements.
+    /// Create a reader that follows this connector across pool replacements. Bidirectional
+    /// layouts must carry packet budgets measured on this connector's pool; each poll also
+    /// requires them to belong to the polled pipeline.
     pub fn reader(&self, config: MySql55ReaderConfig) -> SyncResult<MySql55Reader> {
         MySql55Reader::from_connector(self.clone(), config)
     }
@@ -155,13 +169,20 @@ impl MySql55Connector {
                 "MySQL outbox retry delay is too large".into(),
             ));
         }
+        // Every capture layout's packet budget must have been measured on this pool for this
+        // pipeline; the reader never accepts a budget from anywhere else.
+        for layout in config.row_layouts.values() {
+            let binding = layout.verified_packet_budget().binding();
+            binding.require_read_pool(self.instance_id)?;
+            binding.require_pipeline(&context.scope.pipeline_id)?;
+        }
         let mut acker = AckerConfig::new(context)?
             .with_schema(&config.schema_name)
             .with_lock_name(lease.lock_name());
         acker.outbox_table.clone_from(&config.outbox_table);
         acker.meta_table.clone_from(&config.outbox_meta_table);
         acker.validate()?;
-        let reader = self.reader(config)?;
+        let reader = MySql55Reader::from_connector(self.clone(), config)?;
         lease.check().await?;
         if reader.is_bidirectional() {
             let conn = lease

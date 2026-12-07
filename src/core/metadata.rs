@@ -125,13 +125,62 @@ pub struct MysqlPayloadBudget {
     pub target_write_packet_bytes: u64,
 }
 
+/// What a preflight-verified packet budget was measured on: the pipeline and the exact read and
+/// write connector instances (process-unique random IDs). A budget only bounds payloads for the
+/// pipeline and connection pools it was measured on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PacketBudgetBinding {
+    pipeline: [u8; 32],
+    read_pool: u64,
+    write_pool: u64,
+}
+
+impl PacketBudgetBinding {
+    pub(crate) fn new(pipeline_id: &str, read_pool: u64, write_pool: u64) -> Self {
+        Self {
+            pipeline: Self::pipeline_digest(pipeline_id),
+            read_pool,
+            write_pool,
+        }
+    }
+
+    fn pipeline_digest(pipeline_id: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"bifrost/packet-budget-pipeline/v1");
+        hasher.update(pipeline_id.as_bytes());
+        hasher.finalize().into()
+    }
+
+    pub(crate) fn require_pipeline(&self, pipeline_id: &str) -> SyncResult<()> {
+        if self.pipeline != Self::pipeline_digest(pipeline_id) {
+            return Err(SyncError::ConfigurationError(format!(
+                "MySQL packet budget was verified for another pipeline than {pipeline_id:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_read_pool(&self, read_pool: u64) -> SyncResult<()> {
+        if self.read_pool != read_pool {
+            return Err(SyncError::ConfigurationError(
+                "MySQL packet budget was verified on another read connection pool".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Preflight-verified MySQL packet ceiling across both read and write connections, plus server
 /// global settings. Capture triggers and external readers require this object to bound payloads.
+/// It is constructed only by the connector preflight and is bound to the pipeline and connection
+/// pools it was measured on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedMysqlPacketBudget {
     limits: MysqlPacketLimits,
     shared_max_allowed_packet: u64,
     budget: MysqlPayloadBudget,
+    binding: PacketBudgetBinding,
 }
 
 impl VerifiedMysqlPacketBudget {
@@ -140,6 +189,7 @@ impl VerifiedMysqlPacketBudget {
     pub(crate) fn from_preflight(
         limits: MysqlPacketLimits,
         budget: MysqlPayloadBudget,
+        binding: PacketBudgetBinding,
     ) -> SyncResult<Self> {
         let shared_max_allowed_packet = limits
             .source_max_allowed_packet
@@ -153,6 +203,7 @@ impl VerifiedMysqlPacketBudget {
             limits,
             shared_max_allowed_packet,
             budget,
+            binding,
         })
     }
 
@@ -161,7 +212,11 @@ impl VerifiedMysqlPacketBudget {
         limits: MysqlPacketLimits,
         budget: MysqlPayloadBudget,
     ) -> SyncResult<Self> {
-        Self::from_preflight(limits, budget)
+        Self::from_preflight(
+            limits,
+            budget,
+            PacketBudgetBinding::new("test-pipeline", 0, 0),
+        )
     }
 
     pub const fn limits(&self) -> MysqlPacketLimits {
@@ -174,5 +229,30 @@ impl VerifiedMysqlPacketBudget {
 
     pub const fn budget(&self) -> MysqlPayloadBudget {
         self.budget
+    }
+
+    pub const fn binding(&self) -> PacketBudgetBinding {
+        self.binding
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_budget_binding_rejects_other_pipelines_and_pools() {
+        let binding = PacketBudgetBinding::new("orders", 7, 9);
+        binding.require_pipeline("orders").unwrap();
+        binding.require_read_pool(7).unwrap();
+        assert!(matches!(
+            binding.require_pipeline("payments"),
+            Err(SyncError::ConfigurationError(_))
+        ));
+        assert!(matches!(
+            binding.require_read_pool(9),
+            Err(SyncError::ConfigurationError(_))
+        ));
+        assert_ne!(binding, PacketBudgetBinding::new("orders", 7, 8));
     }
 }

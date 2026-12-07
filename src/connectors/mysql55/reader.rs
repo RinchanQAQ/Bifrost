@@ -77,8 +77,9 @@ pub struct MySql55ReaderConfig {
     /// Explicit MySQL session timezone offset used to interpret `TIMESTAMP` columns and
     /// `sync_outbox.created_at` (`SPEC.md` Section 10). Defaults to UTC (`+00:00`).
     pub session_offset: FixedOffset,
-    /// Preflight-verified paired packet budget required in bidirectional mode (`min(read, write)`).
-    pub verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
+    /// Strictest packet budget of the registered row layouts. Private: it is derived only from
+    /// preflight-produced layouts, never supplied separately.
+    verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
 }
 
 impl MySql55ReaderConfig {
@@ -117,15 +118,6 @@ impl MySql55ReaderConfig {
             }
             _ => layout_budget,
         });
-        self
-    }
-
-    /// Explicitly binds a preflight-verified paired packet budget.
-    pub fn with_verified_packet_budget(
-        mut self,
-        budget: crate::core::metadata::VerifiedMysqlPacketBudget,
-    ) -> Self {
-        self.verified_packet_budget = Some(budget);
         self
     }
 
@@ -299,6 +291,25 @@ impl MySql55Reader {
             }
             validate_table_schema(schema, &config.schema_name)?;
         }
+        if !config.row_layouts.is_empty() {
+            let ReaderConnection::Connector(connector) = &connection else {
+                return Err(SyncError::ConfigurationError(
+                    "bidirectional MySQL reader must be created by its connector so its packet budget is bound to that pool".into(),
+                ));
+            };
+            for layout in config.row_layouts.values() {
+                layout
+                    .verified_packet_budget()
+                    .binding()
+                    .require_read_pool(connector.instance_id())?;
+            }
+        }
+        // Recompute from the layouts: a budget can never come from anywhere else.
+        let derived_budget = config
+            .row_layouts
+            .values()
+            .map(MySql55RowLayout::verified_packet_budget)
+            .min_by_key(|budget| budget.shared_max_allowed_packet());
         if !config.row_layouts.is_empty()
             && (config.row_layouts.len() != config.table_schemas.len()
                 || config
@@ -326,7 +337,7 @@ impl MySql55Reader {
             row_layouts: config.row_layouts,
             bool_columns: config.bool_columns,
             session_offset: config.session_offset,
-            verified_packet_budget: config.verified_packet_budget,
+            verified_packet_budget: derived_budget,
             reconnect_state: Arc::new(ReconnectPacketState::new(initial_epoch)),
         })
     }
@@ -423,6 +434,12 @@ impl MySql55Reader {
             return Err(SyncError::LeaseLost(
                 "poll scope differs from the active MySQL source".into(),
             ));
+        }
+        for layout in self.row_layouts.values() {
+            layout
+                .verified_packet_budget()
+                .binding()
+                .require_pipeline(&scope.pipeline_id)?;
         }
         if limit == 0 {
             return Ok(Vec::new());

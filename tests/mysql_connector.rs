@@ -193,6 +193,7 @@ async fn exercise_bidirectional_fixture(
         .query_drop(format!("CREATE USER {account} IDENTIFIED BY '{password}'"))
         .await
         .map_err(|_| anyhow::anyhow!("create dedicated writer fixture account"))?;
+    let other_pool_config = config.clone();
     let result = async {
         let connector = MySql55Connector::new(config)?;
         connector.connect().await?;
@@ -223,6 +224,7 @@ async fn exercise_bidirectional_fixture(
         sync.pipeline.acknowledge_shared_pk_collision_risk = true;
         let verified_budget = inspector.check_bidirectional_preflight(&sync, &table, &peer_key, budget).await?;
         let layout = MySql55RowLayout::new(&table, &["id", "label", "note", "body"], fingerprint, payload, verified_budget)?;
+        verify_packet_budget_binding(&connector, other_pool_config, schema, &layout).await?;
         ensure!(matches!(inspector.check_bidirectional_preflight(&sync, &table, &peer_key, MysqlPayloadBudget { target_write_packet_bytes: u64::MAX, ..budget }).await, Err(SyncError::PayloadLimitExceeded(_))));
 
         let scope = EventScope { pipeline_id: schema.into(), source_node_id: "mysql".into(), source_generation: GENERATION };
@@ -285,6 +287,72 @@ async fn exercise_bidirectional_fixture(
         result,
         cleanup.context("drop dedicated writer fixture account"),
     )
+}
+
+/// M6: a preflight budget is bound to the pool and pipeline it was measured on. Readers derive
+/// their budget only from preflight-produced layouts and reject any other binding.
+async fn verify_packet_budget_binding(
+    connector: &MySql55Connector,
+    other_pool_config: NodeConfig,
+    schema: &str,
+    layout: &MySql55RowLayout,
+) -> Result<()> {
+    let reader_config =
+        || MySql55ReaderConfig::new(schema, GENERATION).with_row_layout(layout.clone());
+    let context_for = |pipeline_id: &str| ApplyContext {
+        scope: EventScope {
+            pipeline_id: pipeline_id.into(),
+            source_node_id: "mysql".into(),
+            source_generation: GENERATION,
+        },
+        lease_epoch: LeaseEpoch(1),
+    };
+    // Same server, same credentials, but another connection pool: rejected.
+    let other = MySql55Connector::new(other_pool_config.clone())?;
+    other.connect().await?;
+    let foreign_pool_pipeline = format!("{schema}_foreign_pool");
+    let lease = other.acquire_lease(&foreign_pool_pipeline).await?;
+    let foreign_pool = other
+        .source_reader(
+            reader_config(),
+            context_for(&foreign_pool_pipeline),
+            lease,
+            1,
+        )
+        .await;
+    other.close().await?;
+    ensure!(
+        matches!(&foreign_pool, Err(SyncError::ConfigurationError(message)) if message.contains("another read connection pool")),
+        "a budget measured on another pool must be rejected, got {:?}",
+        foreign_pool.err()
+    );
+    // Same pool, another pipeline: rejected.
+    let foreign_pipeline = format!("{schema}_foreign_pipe");
+    let lease = connector.acquire_lease(&foreign_pipeline).await?;
+    let wrong_pipeline = connector
+        .source_reader(reader_config(), context_for(&foreign_pipeline), lease, 1)
+        .await;
+    ensure!(
+        matches!(&wrong_pipeline, Err(SyncError::ConfigurationError(message)) if message.contains("another pipeline")),
+        "a budget verified for another pipeline must be rejected, got {:?}",
+        wrong_pipeline.err()
+    );
+    // A plain reader on another pool is rejected at construction; on the right pool it still
+    // refuses to poll another pipeline with this budget.
+    let other = MySql55Connector::new(other_pool_config)?;
+    ensure!(matches!(
+        other.reader(reader_config()),
+        Err(SyncError::ConfigurationError(_))
+    ));
+    let plain = connector.reader(reader_config())?;
+    let polled = plain
+        .poll_bidirectional(&context_for(&foreign_pipeline).scope, "pg", 1)
+        .await;
+    ensure!(
+        matches!(&polled, Err(SyncError::ConfigurationError(message)) if message.contains("another pipeline")),
+        "polling another pipeline with this budget must be rejected, got {polled:?}"
+    );
+    Ok(())
 }
 
 async fn exercise_bidirectional_capture(
@@ -1073,8 +1141,10 @@ async fn preflight_budget_for(
     payload: &PayloadConfig,
     encoded_row_bytes: u64,
     outbox_schema: &str,
+    pipeline_id: &str,
 ) -> Result<VerifiedMysqlPacketBudget> {
     let mut cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+    cfg.pipeline.id = pipeline_id.into();
     cfg.pipeline.mode = SyncMode::Bidirectional;
     cfg.pipeline.acknowledge_shared_pk_collision_risk = true;
     cfg.payload = payload.clone();
@@ -2184,6 +2254,7 @@ impl IsolatedMysqlDb {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn setup_one_way_upgrade_fixture(
     admin: &mut Conn,
     local: &PocDbConfig,
@@ -2192,6 +2263,7 @@ async fn setup_one_way_upgrade_fixture(
     writer_user: &str,
     writer_password: &str,
     generation: u64,
+    pipeline_id: &str,
 ) -> Result<(MySql55Connector, Conn, TableSchema, BidirectionalCapture)> {
     let runtime_user = format!("ru_{writer_user}");
     let runtime_pass = writer_password.to_owned();
@@ -2254,6 +2326,7 @@ async fn setup_one_way_upgrade_fixture(
         &payload,
         payload.max_inline_row_bytes.min(4_096) as u64,
         schema,
+        pipeline_id,
     )
     .await?;
     let layout = MySql55RowLayout::new(
@@ -2324,6 +2397,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 &writer,
                 &password,
                 1,
+                &format!("{}_install", db.schema),
             )
             .await?;
             let add_cols: Vec<String> = BIDIRECTIONAL_OUTBOX_COLUMNS
@@ -2413,6 +2487,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 &writer,
                 &password,
                 1,
+                &format!("{}_pipe", db.schema),
             )
             .await?;
             let legacy_mgr = TriggerManager::new(&db.schema)?;
@@ -2515,6 +2590,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             &writer,
             &password,
             1,
+            &format!("{}_pipe", db.schema),
         )
         .await?;
         let legacy_mgr = TriggerManager::new(&db.schema)?;
@@ -2679,6 +2755,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 &writer,
                 &password,
                 1,
+                &format!("{}_multipipe", db.schema),
             )
             .await?;
             install
@@ -3070,6 +3147,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             &writer,
             &password,
             1,
+            &format!("{}_m3", db.schema),
         )
         .await?;
         let add_cols: Vec<String> = BIDIRECTIONAL_OUTBOX_COLUMNS
@@ -3403,6 +3481,18 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             &payload,
             16_384,
             &db.schema,
+            &format!("{}_big", db.schema),
+        )
+        .await?;
+        // The oversized-chunk reader polls its own pipeline, so it needs its own preflight.
+        let over_budget = preflight_budget_for(
+            &read_conn_mgr,
+            Some(&write_conn_mgr),
+            &table,
+            &payload,
+            16_384,
+            &db.schema,
+            &format!("{}_big_over", db.schema),
         )
         .await?;
         let layout = MySql55RowLayout::new(
@@ -3471,7 +3561,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
                 max_inline_row_bytes: 16_384,
                 external_read_chunk_bytes: expected_limit as usize,
             },
-            verified_budget,
+            over_budget,
         )?;
         let oversized_lease = read_conn_mgr.acquire_lease(&format!("{}_big_over", db.schema)).await?;
         let oversized_reader = read_conn_mgr
@@ -3611,6 +3701,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
         // to ExternalDigest so low_connector never gets an oversized inline packet!
         let mut asym_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
         asym_cfg.pipeline.mode = SyncMode::Bidirectional;
+        asym_cfg.pipeline.id = format!("{}_asym", db.schema);
         asym_cfg.pipeline.acknowledge_shared_pk_collision_risk = true;
         asym_cfg.payload = PayloadConfig {
             large_columns: LargeColumns::ExternalDigest,
@@ -3713,6 +3804,7 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             &payload_part2,
             16_384,
             &db.schema,
+            &format!("{}_big", db.schema),
         )
         .await?;
         ensure!(part2_budget.shared_max_allowed_packet() == 8_388_608);

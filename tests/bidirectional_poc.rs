@@ -56,10 +56,13 @@ static POC_SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 async fn verified_poc_packet_budget(
     connector: &MySql55Connector,
+    pipeline_id: &str,
     table: &TableSchema,
     payload: &PayloadConfig,
 ) -> Result<VerifiedMysqlPacketBudget> {
     let mut cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+    // The preflight budget is bound to the pipeline whose capture and reader will use it.
+    cfg.pipeline.id = pipeline_id.into();
     cfg.pipeline.mode = SyncMode::Bidirectional;
     cfg.pipeline.acknowledge_shared_pk_collision_risk = true;
     cfg.payload = payload.clone();
@@ -1725,7 +1728,8 @@ async fn poc_bi_2_inner(
     };
     let regular_payload = PayloadConfig::default();
     let regular_budget =
-        verified_poc_packet_budget(&connector, &regular_table, &regular_payload).await?;
+        verified_poc_packet_budget(&connector, pipeline_id, &regular_table, &regular_payload)
+            .await?;
     let regular_layout = MySql55RowLayout::new(
         &regular_table,
         &[
@@ -2075,7 +2079,8 @@ async fn poc_bi_2_inner(
         large_columns: LargeColumns::ExternalDigest,
         ..PayloadConfig::default()
     };
-    let large_budget = verified_poc_packet_budget(&connector, &table, &large_payload).await?;
+    let large_budget =
+        verified_poc_packet_budget(&connector, pipeline_id, &table, &large_payload).await?;
     let large_layout = MySql55RowLayout::new(
         &table,
         &large_cols,
@@ -4128,7 +4133,8 @@ async fn poc_bi_3_inner(env: &DualDbEnv, scope: &IsolatedPocScope) -> Result<()>
         .inspect_table(schema, "poc_bi3_accounts")
         .await?;
     let acct_payload = PayloadConfig::default();
-    let acct_budget = verified_poc_packet_budget(&connector, &table, &acct_payload).await?;
+    let acct_budget =
+        verified_poc_packet_budget(&connector, pipeline_id, &table, &acct_payload).await?;
     let layout = MySql55RowLayout::new(
         &table,
         &["id", "owner_name", "balance", "status", "note"],

@@ -225,6 +225,11 @@ impl BidirectionalCapture {
                 "invalid MySQL bidirectional capture layout, node IDs or writer account".into(),
             ));
         }
+        // The capture packet cap must come from a preflight of this pipeline.
+        self.layout
+            .verified_packet_budget
+            .binding()
+            .require_pipeline(&scope.pipeline_id)?;
         Ok(())
     }
 }

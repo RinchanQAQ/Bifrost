@@ -103,15 +103,6 @@ impl MySql55RowLayout {
         self.verified_packet_budget
     }
 
-    /// Binds the layout's packet budget to a stricter preflight-verified packet budget.
-    pub fn with_verified_packet_budget(
-        mut self,
-        verified_packet_budget: VerifiedMysqlPacketBudget,
-    ) -> Self {
-        self.verified_packet_budget = verified_packet_budget;
-        self
-    }
-
     pub(crate) fn effective_packet_sql(&self) -> String {
         let session = "CAST(@@SESSION.max_allowed_packet AS SIGNED)";
         let global = "CAST(@@GLOBAL.max_allowed_packet AS SIGNED)";
@@ -589,7 +580,14 @@ mod tests {
             baseline_budget.budget(),
         )
         .unwrap();
-        let paired_layout = default_layout.with_verified_packet_budget(asymmetric_budget);
+        let paired_layout = MySql55RowLayout::new(
+            &table,
+            &["id"],
+            MappingFingerprint([0x11; 32]),
+            PayloadConfig::default(),
+            asymmetric_budget,
+        )
+        .unwrap();
         let paired_sql = MySql55Dialect
             .row_payload_sql(TriggerRow::New, &paired_layout)
             .unwrap();
