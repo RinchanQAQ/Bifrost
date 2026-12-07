@@ -40,6 +40,18 @@ pub struct PgUniqueConstraintDetail {
     pub deferrable: bool,
     pub initially_deferred: bool,
     pub is_constraint_backed: bool,
+    pub is_partial: bool,
+    pub is_expression: bool,
+    pub predicate: Option<String>,
+    pub expression: Option<String>,
+}
+
+/// Foreign key scoped to a specific child relation (root, partition leaf, or inherited child).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgScopedForeignKey {
+    pub child_schema: String,
+    pub child_table: String,
+    pub fk: ForeignKeySchema,
 }
 
 /// Incoming or outgoing foreign-key metadata returned by [`PgMetadataInspector`].
@@ -49,6 +61,8 @@ pub struct PgIncomingForeignKey {
     pub table_name: String,
     pub constraint_name: String,
     pub columns: Vec<String>,
+    pub referenced_schema: String,
+    pub referenced_table: String,
     pub referenced_columns: Vec<String>,
     pub on_update: ReferentialAction,
     pub on_delete: ReferentialAction,
@@ -56,7 +70,7 @@ pub struct PgIncomingForeignKey {
     pub initially_deferred: bool,
 }
 
-/// Full inspected PostgreSQL table metadata including GAP-07, PK collation, and incoming FKs.
+/// Full inspected PostgreSQL table metadata including GAP-07, PK collation, inheritance FKs, and incoming FKs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgTableMetadata {
     pub oid: u32,
@@ -68,17 +82,31 @@ pub struct PgTableMetadata {
     pub pk_deferrable: bool,
     pub pk_initially_deferred: bool,
     pub unique_details: Vec<PgUniqueConstraintDetail>,
+    /// Outgoing FKs declared on descendant partitions / inherited child tables (`pg_inherits`).
+    pub inheritance_outgoing_foreign_keys: Vec<PgScopedForeignKey>,
+    /// Incoming FKs referencing this table or any partition / inherited descendant (`pg_inherits`).
     pub incoming_foreign_keys: Vec<PgIncomingForeignKey>,
     pub triggers: Vec<TriggerInfo>,
 }
 
 /// Preflight options specific to PostgreSQL table validation (`PLAN.md` Section 3.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PgPreflightOptions {
     /// When `true`, requires secondary unique constraints to be `DEFERRABLE` (GAP-07, SPEC §11.1).
     pub allow_secondary_unique_swap: bool,
     /// When `true`, checks string-PK collation strict byte-order equivalence against peer sources.
     pub strict_string_pk_collation: bool,
+    /// Non-standard partial/expression unique index names explicitly acknowledged (forbidden when swap enabled).
+    pub allowed_nonstandard_unique_indexes: BTreeSet<String>,
+}
+
+/// Explicit cross-engine string primary-key collation equivalence policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StringPkEquivalenceOptions {
+    /// Explicitly acknowledge MySQL `PAD SPACE` (e.g. `utf8mb4_bin`) vs PostgreSQL `NO PAD` trailing-space difference.
+    pub allow_pad_space_source: bool,
+    /// Explicitly acknowledge case-insensitive source collation (`*_ci`) vs PostgreSQL byte-order collation.
+    pub allow_case_insensitive_source: bool,
 }
 
 /// Metadata inspector for PostgreSQL 18.7 endpoints.
@@ -277,29 +305,39 @@ impl PgMetadataInspector {
                             deferrable,
                             initially_deferred,
                             is_constraint_backed: true,
+                            is_partial: false,
+                            is_expression: false,
+                            predicate: None,
+                            expression: None,
                         });
                 entry.columns.push(colname);
             }
         }
 
-        // Also capture standalone UNIQUE indexes (not backed by a pg_constraint entry).
+        // Capture ALL standalone UNIQUE indexes (standard, partial `WHERE`, and expression indexes)
+        // not backed by a `pg_constraint` entry so GAP-07 never silently skips them.
         let idx_rows = run_pg(
             deadline,
             "inspect PostgreSQL unique indexes",
             client.query(
                 "SELECT
                     ic.relname AS index_name,
-                    a.attname,
+                    COALESCE(a.attname, '<expr>') AS col_name,
+                    (i.indpred IS NOT NULL) AS is_partial,
+                    (i.indexprs IS NOT NULL) AS is_expression,
+                    pg_get_expr(i.indpred, i.indrelid) AS predicate,
+                    pg_get_expr(i.indexprs, i.indrelid) AS expression,
                     k.ord::int4
                  FROM pg_index i
                  JOIN pg_class ic ON ic.oid = i.indexrelid
                  CROSS JOIN LATERAL UNNEST(i.indkey) WITH ORDINALITY AS k(attnum, ord)
-                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                 LEFT JOIN pg_attribute a
+                   ON a.attrelid = i.indrelid
+                  AND a.attnum = k.attnum
+                  AND k.attnum > 0
                  WHERE i.indrelid = $1
                    AND i.indisunique
                    AND NOT i.indisprimary
-                   AND i.indpred IS NULL
-                   AND i.indexprs IS NULL
                    AND NOT EXISTS (
                        SELECT 1 FROM pg_constraint con
                        WHERE con.conindid = i.indexrelid
@@ -314,6 +352,10 @@ impl PgMetadataInspector {
         for row in idx_rows {
             let index_name: String = row.get(0);
             let colname: String = row.get(1);
+            let is_partial: bool = row.get(2);
+            let is_expression: bool = row.get(3);
+            let predicate: Option<String> = row.get(4);
+            let expression: Option<String> = row.get(5);
             let entry =
                 unique_map
                     .entry(index_name.clone())
@@ -323,6 +365,10 @@ impl PgMetadataInspector {
                         deferrable: false,
                         initially_deferred: false,
                         is_constraint_backed: false,
+                        is_partial,
+                        is_expression,
+                        predicate,
+                        expression,
                     });
             entry.columns.push(colname);
         }
@@ -337,12 +383,33 @@ impl PgMetadataInspector {
             })
             .collect();
 
-        // Outgoing foreign keys.
+        // Outgoing foreign keys across this relation and all recursive pg_inherits descendants/ancestors.
         let outgoing_fk_rows = run_pg(
             deadline,
-            "inspect PostgreSQL outgoing foreign keys",
+            "inspect PostgreSQL outgoing foreign keys across inheritance tree",
             client.query(
-                "SELECT
+                "WITH RECURSIVE inh_desc(oid) AS (
+                    SELECT $1::oid
+                    UNION
+                    SELECT i.inhrelid
+                    FROM pg_inherits i
+                    JOIN inh_desc d ON d.oid = i.inhparent
+                 ),
+                 inh_anc(oid) AS (
+                    SELECT $1::oid
+                    UNION
+                    SELECT i.inhparent
+                    FROM pg_inherits i
+                    JOIN inh_anc a ON a.oid = i.inhrelid
+                 ),
+                 inh_family(oid) AS (
+                    SELECT oid FROM inh_desc
+                    UNION
+                    SELECT oid FROM inh_anc
+                 )
+                 SELECT
+                    ln.nspname AS child_schema,
+                    lc.relname AS child_table,
                     con.conname,
                     rn.nspname AS ref_schema,
                     rc.relname AS ref_table,
@@ -351,59 +418,113 @@ impl PgMetadataInspector {
                     con.confupdtype::text,
                     con.confdeltype::text,
                     con.condeferrable,
-                    con.condeferred
+                    con.condeferred,
+                    (con.conrelid = $1) AS is_root_table
                  FROM pg_constraint con
+                 JOIN pg_class lc ON lc.oid = con.conrelid
+                 JOIN pg_namespace ln ON ln.oid = lc.relnamespace
                  JOIN pg_class rc ON rc.oid = con.confrelid
                  JOIN pg_namespace rn ON rn.oid = rc.relnamespace
                  CROSS JOIN LATERAL UNNEST(con.conkey, con.confkey) WITH ORDINALITY AS k(lnum, rnum, ord)
                  JOIN pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = k.lnum
                  JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.rnum
-                 WHERE con.conrelid = $1
+                 WHERE con.conrelid IN (SELECT oid FROM inh_family)
                    AND con.contype = 'f'
-                 ORDER BY con.conname, k.ord",
+                 ORDER BY (con.conrelid = $1) DESC, ln.nspname, lc.relname, con.conname, k.ord",
                 &[&oid],
             ),
         )
         .await?;
 
-        let mut outgoing_fks: BTreeMap<String, ForeignKeySchema> = BTreeMap::new();
+        let mut root_outgoing_fks: BTreeMap<String, ForeignKeySchema> = BTreeMap::new();
+        let mut inheritance_outgoing_fks: BTreeMap<(String, String, String), PgScopedForeignKey> =
+            BTreeMap::new();
         for row in outgoing_fk_rows {
-            let name: String = row.get(0);
-            let ref_schema: String = row.get(1);
-            let ref_table: String = row.get(2);
-            let local_col: String = row.get(3);
-            let ref_col: String = row.get(4);
-            let on_update = parse_pg_fk_action(row.get::<_, String>(5).as_str())?;
-            let on_delete = parse_pg_fk_action(row.get::<_, String>(6).as_str())?;
-            let deferrable: bool = row.get(7);
-            let initially_deferred: bool = row.get(8);
-            let entry = outgoing_fks
-                .entry(name.clone())
-                .or_insert_with(|| ForeignKeySchema {
-                    name,
-                    columns: Vec::new(),
-                    referenced_schema: ref_schema,
-                    referenced_table: ref_table,
-                    referenced_columns: Vec::new(),
-                    on_update,
-                    on_delete,
-                    deferrable,
-                    initially_deferred,
-                });
-            entry.columns.push(local_col);
-            entry.referenced_columns.push(ref_col);
+            let child_schema: String = row.get(0);
+            let child_table: String = row.get(1);
+            let name: String = row.get(2);
+            let ref_schema: String = row.get(3);
+            let ref_table: String = row.get(4);
+            let local_col: String = row.get(5);
+            let ref_col: String = row.get(6);
+            let on_update = parse_pg_fk_action(row.get::<_, String>(7).as_str())?;
+            let on_delete = parse_pg_fk_action(row.get::<_, String>(8).as_str())?;
+            let deferrable: bool = row.get(9);
+            let initially_deferred: bool = row.get(10);
+            let is_root: bool = row.get(11);
+            if is_root {
+                let entry =
+                    root_outgoing_fks
+                        .entry(name.clone())
+                        .or_insert_with(|| ForeignKeySchema {
+                            name: name.clone(),
+                            columns: Vec::new(),
+                            referenced_schema: ref_schema.clone(),
+                            referenced_table: ref_table.clone(),
+                            referenced_columns: Vec::new(),
+                            on_update,
+                            on_delete,
+                            deferrable,
+                            initially_deferred,
+                        });
+                entry.columns.push(local_col.clone());
+                entry.referenced_columns.push(ref_col.clone());
+            } else {
+                let key = (child_schema.clone(), child_table.clone(), name.clone());
+                let entry =
+                    inheritance_outgoing_fks
+                        .entry(key)
+                        .or_insert_with(|| PgScopedForeignKey {
+                            child_schema,
+                            child_table,
+                            fk: ForeignKeySchema {
+                                name,
+                                columns: Vec::new(),
+                                referenced_schema: ref_schema,
+                                referenced_table: ref_table,
+                                referenced_columns: Vec::new(),
+                                on_update,
+                                on_delete,
+                                deferrable,
+                                initially_deferred,
+                            },
+                        });
+                entry.fk.columns.push(local_col);
+                entry.fk.referenced_columns.push(ref_col);
+            }
         }
 
-        // Incoming foreign keys referencing this table.
+        // Incoming foreign keys referencing this table OR any recursive pg_inherits partition/child/ancestor.
         let incoming_fk_rows = run_pg(
             deadline,
-            "inspect PostgreSQL incoming foreign keys",
+            "inspect PostgreSQL incoming foreign keys across inheritance tree",
             client.query(
-                "SELECT
+                "WITH RECURSIVE inh_desc(oid) AS (
+                    SELECT $1::oid
+                    UNION
+                    SELECT i.inhrelid
+                    FROM pg_inherits i
+                    JOIN inh_desc d ON d.oid = i.inhparent
+                 ),
+                 inh_anc(oid) AS (
+                    SELECT $1::oid
+                    UNION
+                    SELECT i.inhparent
+                    FROM pg_inherits i
+                    JOIN inh_anc a ON a.oid = i.inhrelid
+                 ),
+                 inh_family(oid) AS (
+                    SELECT oid FROM inh_desc
+                    UNION
+                    SELECT oid FROM inh_anc
+                 )
+                 SELECT
                     ln.nspname AS child_schema,
                     lc.relname AS child_table,
                     con.conname,
                     la.attname AS child_col,
+                    rn.nspname AS ref_schema,
+                    rc.relname AS ref_table,
                     ra.attname AS parent_col,
                     con.confupdtype::text,
                     con.confdeltype::text,
@@ -412,30 +533,42 @@ impl PgMetadataInspector {
                  FROM pg_constraint con
                  JOIN pg_class lc ON lc.oid = con.conrelid
                  JOIN pg_namespace ln ON ln.oid = lc.relnamespace
+                 JOIN pg_class rc ON rc.oid = con.confrelid
+                 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
                  CROSS JOIN LATERAL UNNEST(con.conkey, con.confkey) WITH ORDINALITY AS k(lnum, rnum, ord)
                  JOIN pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = k.lnum
                  JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.rnum
-                 WHERE con.confrelid = $1
+                 WHERE con.confrelid IN (SELECT oid FROM inh_family)
                    AND con.contype = 'f'
-                 ORDER BY ln.nspname, lc.relname, con.conname, k.ord",
+                 ORDER BY ln.nspname, lc.relname, rn.nspname, rc.relname, con.conname, k.ord",
                 &[&oid],
             ),
         )
         .await?;
 
-        let mut incoming_fks: BTreeMap<(String, String, String), PgIncomingForeignKey> =
-            BTreeMap::new();
+        let mut incoming_fks: BTreeMap<
+            (String, String, String, String, String),
+            PgIncomingForeignKey,
+        > = BTreeMap::new();
         for row in incoming_fk_rows {
             let child_schema: String = row.get(0);
             let child_table: String = row.get(1);
             let name: String = row.get(2);
             let child_col: String = row.get(3);
-            let parent_col: String = row.get(4);
-            let on_update = parse_pg_fk_action(row.get::<_, String>(5).as_str())?;
-            let on_delete = parse_pg_fk_action(row.get::<_, String>(6).as_str())?;
-            let deferrable: bool = row.get(7);
-            let initially_deferred: bool = row.get(8);
-            let key = (child_schema.clone(), child_table.clone(), name.clone());
+            let ref_schema: String = row.get(4);
+            let ref_table: String = row.get(5);
+            let parent_col: String = row.get(6);
+            let on_update = parse_pg_fk_action(row.get::<_, String>(7).as_str())?;
+            let on_delete = parse_pg_fk_action(row.get::<_, String>(8).as_str())?;
+            let deferrable: bool = row.get(9);
+            let initially_deferred: bool = row.get(10);
+            let key = (
+                child_schema.clone(),
+                child_table.clone(),
+                ref_schema.clone(),
+                ref_table.clone(),
+                name.clone(),
+            );
             let entry = incoming_fks
                 .entry(key)
                 .or_insert_with(|| PgIncomingForeignKey {
@@ -443,6 +576,8 @@ impl PgMetadataInspector {
                     table_name: child_table,
                     constraint_name: name,
                     columns: Vec::new(),
+                    referenced_schema: ref_schema,
+                    referenced_table: ref_table,
                     referenced_columns: Vec::new(),
                     on_update,
                     on_delete,
@@ -464,7 +599,7 @@ impl PgMetadataInspector {
             columns,
             primary_key,
             unique_constraints,
-            foreign_keys: outgoing_fks.into_values().collect(),
+            foreign_keys: root_outgoing_fks.into_values().collect(),
         };
 
         Ok(PgTableMetadata {
@@ -477,13 +612,15 @@ impl PgMetadataInspector {
             pk_deferrable,
             pk_initially_deferred,
             unique_details,
+            inheritance_outgoing_foreign_keys: inheritance_outgoing_fks.into_values().collect(),
             incoming_foreign_keys: incoming_fks.into_values().collect(),
             triggers,
         })
     }
 
     /// Inspects table metadata and runs all §3.1 preflight rules (PK, non-deferrable PK,
-    /// FK actions on both directions, string PK collation equivalence, GAP-07 deferrable checks).
+    /// FK actions on both directions + partitions/inheritance children, string PK collation equivalence,
+    /// and GAP-07 deferrable + partial/expression unique checks).
     pub async fn preflight_table(
         &self,
         schema_name: &str,
@@ -491,7 +628,7 @@ impl PgMetadataInspector {
         options: PgPreflightOptions,
     ) -> SyncResult<PgTableMetadata> {
         let meta = self.inspect_table_detail(schema_name, table_name).await?;
-        validate_pg_table_preflight(&meta, options)?;
+        validate_pg_table_preflight(&meta, &options)?;
         Ok(meta)
     }
 
@@ -511,8 +648,9 @@ impl PgMetadataInspector {
                     config.type_policy.charset_policy,
                     crate::config::CharsetPolicy::Strict
                 ),
+            allowed_nonstandard_unique_indexes: BTreeSet::new(),
         };
-        validate_pg_table_preflight(&meta, options)?;
+        validate_pg_table_preflight(&meta, &options)?;
         Ok(meta)
     }
 
@@ -707,7 +845,7 @@ impl SchemaInspector for PgMetadataInspector {
 /// Validates pure PG schema preflight rules against inspected metadata (usable in unit tests too).
 pub fn validate_pg_table_preflight(
     meta: &PgTableMetadata,
-    options: PgPreflightOptions,
+    options: &PgPreflightOptions,
 ) -> SyncResult<()> {
     let table = &meta.schema;
     if !(1..=MAX_PK_COMPONENTS).contains(&table.primary_key.len()) {
@@ -723,12 +861,45 @@ pub fn validate_pg_table_preflight(
         )));
     }
 
-    // SPEC §7.4 & §11: reject automatic child-modifying FK actions on both outgoing and incoming FKs.
+    // SPEC §7.4 & §11: reject automatic child-modifying FK actions across root, inherited/partition children, and incoming refs.
     for fk in &table.foreign_keys {
         validate_pg_fk_actions(&fk.name, fk.on_update, fk.on_delete)?;
     }
+    for scoped in &meta.inheritance_outgoing_foreign_keys {
+        validate_pg_fk_actions(
+            &format!(
+                "{}.{}.{}",
+                scoped.child_schema, scoped.child_table, scoped.fk.name
+            ),
+            scoped.fk.on_update,
+            scoped.fk.on_delete,
+        )?;
+    }
     for fk in &meta.incoming_foreign_keys {
-        validate_pg_fk_actions(&fk.constraint_name, fk.on_update, fk.on_delete)?;
+        validate_pg_fk_actions(
+            &format!(
+                "{}.{}.{}",
+                fk.schema_name, fk.table_name, fk.constraint_name
+            ),
+            fk.on_update,
+            fk.on_delete,
+        )?;
+    }
+
+    // Reject partial (`WHERE`) and expression unique indexes unless explicitly registered
+    // (and unconditionally reject them under GAP-07 swap mode since PostgreSQL cannot defer them).
+    for uq in &meta.unique_details {
+        if (uq.is_partial || uq.is_expression)
+            && (options.allow_secondary_unique_swap
+                || !options
+                    .allowed_nonstandard_unique_indexes
+                    .contains(&uq.name))
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "PostgreSQL unique index {} on {}.{} is partial/expression (partial={}, expr={}); register explicitly (forbidden under GAP-07 swap mode)",
+                uq.name, table.schema_name, table.table_name, uq.is_partial, uq.is_expression
+            )));
+        }
     }
 
     // GAP-07 (SPEC §11.1): secondary unique swaps require every secondary unique constraint to be DEFERRABLE.
@@ -799,10 +970,13 @@ pub fn validate_string_pk_collation(detail: &PgColumnDetail, strict: bool) -> Sy
     Ok(())
 }
 
-/// Verifies cross-engine equivalence between a mapped source string column and a PG string PK column.
+/// Verifies cross-engine equivalence between a mapped source string column and a PG string PK column,
+/// explicitly rejecting MySQL `PAD SPACE` / case-insensitive vs PostgreSQL `NO PAD` mismatches
+/// unless explicitly permitted via [`StringPkEquivalenceOptions`].
 pub fn check_string_pk_equivalence(
     source_pk: &ColumnSchema,
     pg_pk: &PgColumnDetail,
+    options: StringPkEquivalenceOptions,
 ) -> SyncResult<()> {
     validate_string_pk_collation(pg_pk, true)?;
     if let Some(src_max) = source_pk.max_length
@@ -812,6 +986,38 @@ pub fn check_string_pk_equivalence(
         return Err(SyncError::SchemaMismatch(format!(
             "PostgreSQL string PK column {} max_length ({pg_max}) is shorter than source ({src_max})",
             pg_pk.column.name
+        )));
+    }
+
+    let is_binary_bytes = matches!(
+        source_pk.data_type.to_ascii_lowercase().as_str(),
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bytea"
+    ) && source_pk.collation.is_none()
+        && source_pk.character_set.is_none();
+    if is_binary_bytes {
+        return Ok(());
+    }
+
+    if let Some(src_coll) = source_pk.collation.as_deref() {
+        let lower = src_coll.to_ascii_lowercase();
+        if (lower.ends_with("_ci") || lower == "citext") && !options.allow_case_insensitive_source {
+            return Err(SyncError::SchemaMismatch(format!(
+                "source PK {} uses case-insensitive collation {src_coll:?}, incompatible with PostgreSQL byte-order collation {:?}",
+                source_pk.name, pg_pk.effective_collation
+            )));
+        }
+        // MySQL character collations (including *_bin such as utf8mb4_bin) use PAD SPACE semantics
+        // where `'a' = 'a '`, unlike PG NO PAD (`C`, `POSIX`, `C.UTF-8`). Reject unless explicit opt-in.
+        if !is_binary_byte_order_collation(src_coll) && !options.allow_pad_space_source {
+            return Err(SyncError::SchemaMismatch(format!(
+                "source PK {} uses PAD SPACE/locale collation {src_coll:?}, incompatible with PostgreSQL NO PAD collation {:?} unless explicitly configured",
+                source_pk.name, pg_pk.effective_collation
+            )));
+        }
+    } else if source_pk.character_set.is_some() && !options.allow_pad_space_source {
+        return Err(SyncError::SchemaMismatch(format!(
+            "source string PK {} lacks explicit NO PAD collation metadata",
+            source_pk.name
         )));
     }
     Ok(())
@@ -848,6 +1054,10 @@ pub fn compute_pg_schema_fingerprint(meta: &PgTableMetadata) -> SyncResult<Schem
                 u.deferrable,
                 u.initially_deferred,
                 u.is_constraint_backed,
+                u.is_partial,
+                u.is_expression,
+                &u.predicate,
+                &u.expression,
             )
         })
         .collect();
@@ -1081,7 +1291,12 @@ mod tests {
                 deferrable: false,
                 initially_deferred: false,
                 is_constraint_backed: true,
+                is_partial: false,
+                is_expression: false,
+                predicate: None,
+                expression: None,
             }],
+            inheritance_outgoing_foreign_keys: vec![],
             incoming_foreign_keys: vec![],
             triggers: vec![],
         }
@@ -1090,7 +1305,7 @@ mod tests {
     #[test]
     fn preflight_rejects_cascading_fks_nondeferrable_swap_and_bad_string_pk_collations() {
         let base = sample_meta();
-        assert!(validate_pg_table_preflight(&base, PgPreflightOptions::default()).is_ok());
+        assert!(validate_pg_table_preflight(&base, &PgPreflightOptions::default()).is_ok());
 
         // Reject cascading incoming FK
         let mut with_incoming_cascade = base.clone();
@@ -1101,6 +1316,8 @@ mod tests {
                 table_name: "order_items".into(),
                 constraint_name: "fk_child".into(),
                 columns: vec!["order_id".into()],
+                referenced_schema: "mirror".into(),
+                referenced_table: "orders".into(),
                 referenced_columns: vec!["id".into()],
                 on_update: ReferentialAction::NoAction,
                 on_delete: ReferentialAction::Cascade,
@@ -1108,7 +1325,7 @@ mod tests {
                 initially_deferred: false,
             });
         assert!(matches!(
-            validate_pg_table_preflight(&with_incoming_cascade, PgPreflightOptions::default()),
+            validate_pg_table_preflight(&with_incoming_cascade, &PgPreflightOptions::default()),
             Err(SyncError::SchemaMismatch(_))
         ));
 
@@ -1116,9 +1333,10 @@ mod tests {
         assert!(matches!(
             validate_pg_table_preflight(
                 &base,
-                PgPreflightOptions {
+                &PgPreflightOptions {
                     allow_secondary_unique_swap: true,
                     strict_string_pk_collation: false,
+                    allowed_nonstandard_unique_indexes: BTreeSet::new(),
                 }
             ),
             Err(SyncError::SchemaMismatch(_))
@@ -1130,9 +1348,10 @@ mod tests {
         assert!(
             validate_pg_table_preflight(
                 &deferrable_swap,
-                PgPreflightOptions {
+                &PgPreflightOptions {
                     allow_secondary_unique_swap: true,
                     strict_string_pk_collation: false,
+                    allowed_nonstandard_unique_indexes: BTreeSet::new(),
                 }
             )
             .is_ok()
@@ -1145,9 +1364,10 @@ mod tests {
         assert!(matches!(
             validate_pg_table_preflight(
                 &locale_pk,
-                PgPreflightOptions {
+                &PgPreflightOptions {
                     allow_secondary_unique_swap: false,
                     strict_string_pk_collation: true,
+                    allowed_nonstandard_unique_indexes: BTreeSet::new(),
                 }
             ),
             Err(SyncError::SchemaMismatch(_))

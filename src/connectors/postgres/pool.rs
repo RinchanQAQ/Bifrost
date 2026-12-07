@@ -13,7 +13,8 @@ use std::{
 };
 
 use deadpool_postgres::{
-    Hook, Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime, Timeouts,
+    Hook, Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime, TimeoutType,
+    Timeouts,
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -131,6 +132,7 @@ pub struct PgPoolManager {
     reconnect_lock: Arc<Mutex<()>>,
     pool_epoch: Arc<AtomicU64>,
     reconnect_count: Arc<AtomicU64>,
+    evicted_count: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
 }
 
@@ -204,6 +206,7 @@ impl PgPoolManager {
             reconnect_lock: Arc::new(Mutex::new(())),
             pool_epoch: Arc::new(AtomicU64::new(0)),
             reconnect_count: Arc::new(AtomicU64::new(0)),
+            evicted_count: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -234,6 +237,21 @@ impl PgPoolManager {
 
     pub fn reconnect_count(&self) -> u64 {
         self.reconnect_count.load(Ordering::Acquire)
+    }
+
+    pub fn evicted_count(&self) -> u64 {
+        self.evicted_count.load(Ordering::Acquire)
+    }
+
+    /// Returns `(total_size, available_idle)` for diagnostics when connected.
+    pub async fn pool_status(&self) -> Option<(usize, usize)> {
+        match &*self.state.read().await {
+            PoolState::Connected(pool) => {
+                let status = pool.status();
+                Some((status.size, status.available))
+            }
+            PoolState::Unconnected | PoolState::Closed => None,
+        }
     }
 
     /// Initializes the connection pool, warms minimum connections, and checks server health.
@@ -271,50 +289,85 @@ impl PgPoolManager {
 
     /// Returns a pooled connection without forcing pool replacement on transient failure.
     pub async fn get_client(&self) -> SyncResult<Object> {
-        let pool = {
-            let guard = self.state.read().await;
-            match &*guard {
-                PoolState::Unconnected => {
-                    return Err(SyncError::ConnectionError(
-                        "PostgreSQL pool is not connected".into(),
-                    ));
-                }
-                PoolState::Closed => {
-                    return Err(SyncError::ConnectionError(
-                        "PostgreSQL pool is closed".into(),
-                    ));
-                }
-                PoolState::Connected(pool) => pool.clone(),
-            }
-        };
-        acquire_from_pool(&pool, self.session.acquire_timeout).await
+        self.acquire_attempt()
+            .await
+            .map_err(PoolAcquireError::into_sync_error)
     }
 
-    /// Acquires a verified pooled client, automatically rebuilding the pool on broken backend links.
+    /// Acquires a verified pooled client, evicting broken connections immediately on first failure
+    /// without ever returning a dead connection to the pool or misclassifying pool wait saturation
+    /// (`PoolTimeout`) as a broken connection.
     pub async fn get_client_with_reconnect(&self) -> SyncResult<Object> {
         if !matches!(&*self.state.read().await, PoolState::Connected(_)) {
             return self.get_client().await;
         }
         let epoch_before = self.pool_epoch();
-        match self.get_client().await {
-            Ok(client) => {
-                if !client.is_closed()
-                    && timeout(self.session.query_timeout, client.simple_query("SELECT 1"))
-                        .await
-                        .is_ok_and(|res| res.is_ok())
-                {
-                    return Ok(client);
+        let max_evictions = self.session.max_connections.saturating_add(1);
+        for _ in 0..max_evictions {
+            match self.acquire_attempt().await {
+                Ok(client) => {
+                    if let Ok(healthy) = self.verify_client_or_evict(client).await {
+                        return Ok(healthy);
+                    }
                 }
-                drop(client);
-                self.reconnect_if_epoch(epoch_before).await?;
-                self.get_client().await
+                Err(PoolAcquireError::Saturated(err)) => {
+                    // Pool saturation / wait timeout is NOT a broken connection: do not evict or rebuild.
+                    return Err(err);
+                }
+                Err(PoolAcquireError::BrokenConnection(_)) => {
+                    self.reconnect_if_epoch(epoch_before).await?;
+                    let client = self
+                        .acquire_attempt()
+                        .await
+                        .map_err(PoolAcquireError::into_sync_error)?;
+                    return self.verify_client_or_evict(client).await;
+                }
+                Err(PoolAcquireError::Fatal(err)) => return Err(err),
             }
-            Err(err) if is_recoverable_connection_error(&err) => {
-                self.reconnect_if_epoch(epoch_before).await?;
-                self.get_client().await
-            }
-            Err(err) => Err(err),
         }
+        self.reconnect_if_epoch(epoch_before).await?;
+        let client = self
+            .acquire_attempt()
+            .await
+            .map_err(PoolAcquireError::into_sync_error)?;
+        self.verify_client_or_evict(client).await
+    }
+
+    /// Checks a checked-out connection and immediately evicts it via `Object::take` if dead so it
+    /// is never returned to the pool.
+    pub async fn verify_client_or_evict(&self, client: Object) -> SyncResult<Object> {
+        if !client.is_closed()
+            && timeout(self.session.query_timeout, client.simple_query("SELECT 1"))
+                .await
+                .is_ok_and(|res| res.is_ok())
+        {
+            return Ok(client);
+        }
+        let _taken = Object::take(client);
+        self.evicted_count.fetch_add(1, Ordering::AcqRel);
+        Err(SyncError::ConnectionError(
+            "broken PostgreSQL connection evicted from pool".into(),
+        ))
+    }
+
+    async fn acquire_attempt(&self) -> Result<Object, PoolAcquireError> {
+        let pool = {
+            let guard = self.state.read().await;
+            match &*guard {
+                PoolState::Unconnected => {
+                    return Err(PoolAcquireError::Fatal(SyncError::ConnectionError(
+                        "PostgreSQL pool is not connected".into(),
+                    )));
+                }
+                PoolState::Closed => {
+                    return Err(PoolAcquireError::Fatal(SyncError::ConnectionError(
+                        "PostgreSQL pool is closed".into(),
+                    )));
+                }
+                PoolState::Connected(pool) => pool.clone(),
+            }
+        };
+        acquire_from_pool(&pool, self.session.acquire_timeout).await
     }
 
     /// Closes the current pool, creates a fresh pool, validates health, and bumps `pool_epoch`.
@@ -412,7 +465,9 @@ impl PgPoolManager {
             .min(self.session.max_connections);
         let mut warmed = Vec::with_capacity(warm_count);
         for _ in 0..warm_count.max(1) {
-            let client = acquire_from_pool(&pool, self.session.acquire_timeout).await?;
+            let client = acquire_from_pool(&pool, self.session.acquire_timeout)
+                .await
+                .map_err(PoolAcquireError::into_sync_error)?;
             let info = query_server_info(&client, self.session.query_timeout).await?;
             validate_server_info(&info)?;
             warmed.push(client);
@@ -534,34 +589,69 @@ fn map_pg_error_for(operation: &str, err: &tokio_postgres::Error) -> SyncError {
     SyncError::ConnectionError(format!("{operation}: {sanitized}"))
 }
 
-/// Maps a [`deadpool_postgres::PoolError`] to [`SyncError`].
-pub fn map_pool_error(err: PoolError) -> SyncError {
-    match err {
-        PoolError::Timeout(kind) => {
-            SyncError::ConnectionError(format!("timed out waiting for PostgreSQL pool ({kind:?})"))
-        }
-        PoolError::Closed => SyncError::ConnectionError("PostgreSQL pool is closed".into()),
-        PoolError::NoRuntimeSpecified => {
-            SyncError::ConfigurationError("PostgreSQL pool missing tokio runtime".into())
-        }
-        PoolError::Backend(pg_err) => map_pg_error_for("PostgreSQL pool backend", &pg_err),
-        PoolError::PostCreateHook(hook_err) => {
-            SyncError::ConnectionError(format!("PostgreSQL pool session setup failed: {hook_err}"))
+enum PoolAcquireError {
+    Saturated(SyncError),
+    BrokenConnection(SyncError),
+    Fatal(SyncError),
+}
+
+impl PoolAcquireError {
+    fn into_sync_error(self) -> SyncError {
+        match self {
+            Self::Saturated(err) | Self::BrokenConnection(err) | Self::Fatal(err) => err,
         }
     }
 }
 
-fn is_recoverable_connection_error(err: &SyncError) -> bool {
-    matches!(err, SyncError::ConnectionError(_))
+/// Maps a [`deadpool_postgres::PoolError`] to [`SyncError`], distinguishing pool wait saturation
+/// from broken backend/recycling connections.
+pub fn map_pool_error(err: PoolError) -> SyncError {
+    classify_pool_error(err).into_sync_error()
 }
 
-async fn acquire_from_pool(pool: &Pool, acquire_timeout: Duration) -> SyncResult<Object> {
+fn classify_pool_error(err: PoolError) -> PoolAcquireError {
+    match err {
+        PoolError::Timeout(TimeoutType::Wait) => {
+            PoolAcquireError::Saturated(SyncError::TransactionError {
+                kind: TransactionKind::LockConflict,
+                message: "PostgreSQL connection pool saturated waiting for an available slot"
+                    .into(),
+            })
+        }
+        PoolError::Timeout(kind) => PoolAcquireError::BrokenConnection(SyncError::ConnectionError(
+            format!("timed out during PostgreSQL pool {kind:?}"),
+        )),
+        PoolError::Closed => PoolAcquireError::Fatal(SyncError::ConnectionError(
+            "PostgreSQL pool is closed".into(),
+        )),
+        PoolError::NoRuntimeSpecified => PoolAcquireError::Fatal(SyncError::ConfigurationError(
+            "PostgreSQL pool missing tokio runtime".into(),
+        )),
+        PoolError::Backend(pg_err) => {
+            let mapped = map_pg_error_for("PostgreSQL pool backend", &pg_err);
+            if matches!(mapped, SyncError::ConnectionError(_)) {
+                PoolAcquireError::BrokenConnection(mapped)
+            } else {
+                PoolAcquireError::Fatal(mapped)
+            }
+        }
+        PoolError::PostCreateHook(hook_err) => PoolAcquireError::BrokenConnection(
+            SyncError::ConnectionError(format!("PostgreSQL pool session setup failed: {hook_err}")),
+        ),
+    }
+}
+
+async fn acquire_from_pool(
+    pool: &Pool,
+    acquire_timeout: Duration,
+) -> Result<Object, PoolAcquireError> {
     match timeout(acquire_timeout, pool.get()).await {
         Ok(Ok(client)) => Ok(client),
-        Ok(Err(err)) => Err(map_pool_error(err)),
-        Err(_) => Err(SyncError::ConnectionError(
-            "timed out acquiring PostgreSQL connection from pool".into(),
-        )),
+        Ok(Err(err)) => Err(classify_pool_error(err)),
+        Err(_) => Err(PoolAcquireError::Saturated(SyncError::TransactionError {
+            kind: TransactionKind::LockConflict,
+            message: "PostgreSQL connection pool saturated; acquire wait timed out".into(),
+        })),
     }
 }
 
