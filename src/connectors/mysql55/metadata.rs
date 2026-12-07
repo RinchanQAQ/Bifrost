@@ -45,6 +45,39 @@ impl MySql55MetadataInspector {
         Self { connector }
     }
 
+    /// Reads live `DATABASE()` and `schema_name.table_name` metadata over a single checked-out
+    /// MySQL connection, failing closed if `DATABASE()` diverges from `expected_db`.
+    pub(crate) async fn inspect_table_and_database(
+        &self,
+        expected_db: &str,
+        schema_name: &str,
+        table_name: &str,
+    ) -> SyncResult<(String, TableSchema)> {
+        let mut conn = self.connector.get_conn().await?;
+        let deadline = self.connector.query_timeout();
+        let live_db: Option<String> = run(
+            deadline,
+            "read live MySQL DATABASE()",
+            conn.query_first("SELECT DATABASE()"),
+        )
+        .await?
+        .flatten();
+        let Some(live_db) = live_db.filter(|s| !s.is_empty()) else {
+            return Err(SyncError::SchemaMismatch(
+                "MySQL source connection has no active DATABASE()".into(),
+            ));
+        };
+        if live_db != expected_db {
+            return Err(SyncError::SchemaMismatch(format!(
+                "live MySQL DATABASE() {live_db:?} does not match configured source database {expected_db:?}"
+            )));
+        }
+        let table = RawTable::read(&mut conn, deadline, schema_name, table_name)
+            .await?
+            .to_schema(schema_name, table_name)?;
+        Ok((live_db, table))
+    }
+
     /// Business tables require SELECT. The outbox also requires UPDATE and DELETE.
     pub async fn check_runtime_permissions(
         &self,

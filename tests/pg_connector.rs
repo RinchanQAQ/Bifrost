@@ -19,8 +19,8 @@ use bifrost::connectors::postgres::schema::{
     OUTBOX_TABLE, PIPELINE_STATE_TABLE, U64_MAX_STR, quote_pg_identifier, quote_qualified_pg_table,
 };
 use bifrost::connectors::postgres::{
-    PgDedicatedConnection, PostgresConnector, VerifiedSourceTableSchema,
-    pg_pipeline_advisory_lock_key,
+    CleanupTargetEndpoint, PgCoordinatedCleanup, PgDedicatedConnection, PostgresConnector,
+    VerifiedSourceTableSchema, pg_pipeline_advisory_lock_key,
 };
 use bifrost::core::errors::{SyncError, TransactionKind};
 use bifrost::core::metadata::{ColumnSchema, ReferentialAction, TriggerTiming};
@@ -1193,8 +1193,12 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                     )
                     .await;
                 ensure!(
-                    matches!(src_drift_err, Err(SyncError::SchemaMismatch(_))),
-                    "source-only PK deviation must fail preflight, got {src_drift_err:?}"
+                    matches!(
+                        src_drift_err,
+                        Err(SyncError::SchemaMismatch(ref msg))
+                            if msg.contains("configured source primary key")
+                    ),
+                    "source-only PK deviation must explain source PK mismatch, got {src_drift_err:?}"
                 );
 
                 // 4b) Target-only PK deviation
@@ -1218,8 +1222,12 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                     )
                     .await;
                 ensure!(
-                    matches!(dst_drift_err, Err(SyncError::SchemaMismatch(_))),
-                    "target-only PK deviation must fail preflight, got {dst_drift_err:?}"
+                    matches!(
+                        dst_drift_err,
+                        Err(SyncError::SchemaMismatch(ref msg))
+                            if msg.contains("actual PostgreSQL primary key")
+                    ),
+                    "target-only PK deviation must explain PG PK mismatch, got {dst_drift_err:?}"
                 );
 
                 // 5. Endpoint & inner-table binding tests on real MySQL `VARBINARY(32)` PK (`pk_mysql_rawbin`):
@@ -1275,23 +1283,28 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                 ));
 
                 // 5b) Map key matches `(mysql_db, "pk_mysql_rawbin")`, BUT inner VerifiedSourceTableSchema
-                //     was queried for `(mysql_db, "pk_mysql_bin")` -> MUST reject!
+                //     was queried for `(mysql_db, "pk_mysql_bin")` -> MUST reject with qualified table mismatch!
                 let mut inner_mismatch_map = BTreeMap::new();
                 inner_mismatch_map.insert(
                     (mysql_db.clone(), "pk_mysql_rawbin".into()),
                     mysql_bin_verified,
                 );
-                ensure!(matches!(
-                    inspector
-                        .preflight_config(
-                            &pk_cfg,
-                            Some(&inner_mismatch_map),
-                            &PgPreflightOptions::default(),
-                            StringPkEquivalenceOptions::default(),
-                        )
-                        .await,
-                    Err(SyncError::SchemaMismatch(_))
-                ));
+                let inner_err = inspector
+                    .preflight_config(
+                        &pk_cfg,
+                        Some(&inner_mismatch_map),
+                        &PgPreflightOptions::default(),
+                        StringPkEquivalenceOptions::default(),
+                    )
+                    .await;
+                ensure!(
+                    matches!(
+                        inner_err,
+                        Err(SyncError::SchemaMismatch(ref msg))
+                            if msg.contains("does not match expected qualified table")
+                    ),
+                    "inner table name mismatch must report qualified table reason, got {inner_err:?}"
+                );
 
                 // 5c) Same engine (`Mysql55`) & same `pk_mysql_rawbin` table, BUT inspected from a
                 //     different MySQL endpoint/database (`mysql_db_other`) -> MUST reject!
@@ -1383,6 +1396,23 @@ async fn pg_metadata_inheritance_fks_gap07_partial_expr_and_collation() -> Resul
                         )
                         .await,
                     Err(SyncError::SchemaMismatch(_))
+                ));
+
+                let mut wrong_host_pg_cfg = pg_peer_cfg.clone();
+                wrong_host_pg_cfg.nodes.get_mut("mysql_source").unwrap().host =
+                    "127.0.0.2".into();
+                ensure!(matches!(
+                    inspector
+                        .preflight_config(
+                            &wrong_host_pg_cfg,
+                            Some(&pg_src_map),
+                            &PgPreflightOptions::default(),
+                            StringPkEquivalenceOptions {
+                                allow_compatible_no_pad_aliases: true,
+                            },
+                        )
+                        .await,
+                    Err(SyncError::SchemaMismatch(ref msg)) if msg.contains("endpoint")
                 ));
 
                 ensure!(matches!(
@@ -1645,7 +1675,8 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
             lease_epoch: LeaseEpoch(lease_epoch),
         };
         let cleanup = fixture.admin.cleanup();
-        let target_ep = fixture.admin.inspect_endpoint_identity(target_node).await?;
+        let target_ep =
+            CleanupTargetEndpoint::Postgres(fixture.admin.inspect_endpoint_identity(target_node).await?);
 
         // Acquire a real EXCLUSIVE advisory lease on a dedicated PG connection, plus keep an
         // unlocked dedicated connection and test a SHARED advisory lock connection (`ShareLock`).
@@ -1881,12 +1912,15 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
                     Err(SyncError::LeaseLost(_))
                 ));
 
-                // Mint a valid receipt against wrong_target_ep (same node_id = "mysql"), then try to consume
-                // it on source expecting `target_ep` -> MUST fail with LeaseLost!
-                let wrong_target_ep = wrong_target
-                    .admin
-                    .inspect_endpoint_identity(target_node)
-                    .await?;
+                // Mint a NON-EMPTY valid receipt against wrong_target_ep (same node_id = "mysql"),
+                // then try to consume it on source expecting `target_ep` -> MUST fail with LeaseLost
+                // AND preserve all seeded source outbox rows untouched!
+                let wrong_target_ep = CleanupTargetEndpoint::Postgres(
+                    wrong_target
+                        .admin
+                        .inspect_endpoint_identity(target_node)
+                        .await?,
+                );
                 let wrong_candidates = cleanup
                     .select_pg_outbox_purge_candidates(
                         &mut lease_conn,
@@ -1894,9 +1928,13 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
                         &wrong_target_ep,
                         holder_id,
                         7,
-                        0,
+                        100,
                     )
                     .await?;
+                ensure!(
+                    !wrong_candidates.event_ids().is_empty(),
+                    "wrong-target negative test requires non-empty event_ids"
+                );
                 let wrong_receipt = wrong_target
                     .admin
                     .purge_applied_events(
@@ -1906,6 +1944,7 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
                         wrong_candidates.proof(),
                     )
                     .await?;
+                ensure!(!wrong_receipt.event_ids().is_empty());
                 ensure!(matches!(
                     cleanup
                         .purge_pg_outbox_acked(
@@ -1918,6 +1957,18 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
                         .await,
                     Err(SyncError::LeaseLost(_))
                 ));
+                let outbox_rows_after_reject: Vec<i64> = {
+                    let c = fixture.admin.get_client().await?;
+                    c.query(&format!("SELECT \"id\" FROM {outbox_q} ORDER BY \"id\""), &[])
+                        .await?
+                        .into_iter()
+                        .map(|r| r.get(0))
+                        .collect()
+                };
+                ensure!(
+                    outbox_rows_after_reject == seeded_outbox_ids,
+                    "rejected non-empty wrong-target receipt must preserve all source outbox rows: {outbox_rows_after_reject:?}"
+                );
                 Ok(())
             }
             .await;
@@ -1932,6 +1983,109 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
             .await?;
         ensure!(receipt.deleted_applied_rows() == 2);
         ensure!(receipt.event_ids() == candidates.event_ids());
+
+        // Cross-engine PG -> MySQL target endpoint binding:
+        // inspect real MySQL target endpoint in a MySQL transaction, bind to candidates, verify
+        // PG's purge_applied_events rejects MySQL-targeted proof, verify distinct MySQL DBs
+        // produce unequal CleanupTargetEndpoint::MySql values, and verify source cleanup expecting
+        // MySQL target rejects a PG-bound receipt even with matching node_id ("mysql").
+        {
+            let mysql_ep_db_a = format!("bifrost_m3_pgcore_ep_a_{}", unique_token()?);
+            let mysql_ep_db_b = format!("bifrost_m3_pgcore_ep_b_{}", unique_token()?);
+            let mysql_root = fixture.local.mysql_root_pool();
+            {
+                let mut mc = mysql_root.get_conn().await?;
+                mc.query_drop(format!("CREATE DATABASE `{mysql_ep_db_a}`"))
+                    .await?;
+                mc.query_drop(format!("CREATE DATABASE `{mysql_ep_db_b}`"))
+                    .await?;
+            }
+            let cross_res: Result<()> = async {
+                let mut mysql_node_a = NodeConfig {
+                    driver: DbDriver::Mysql55,
+                    host: fixture.local.mysql_host.clone(),
+                    port: fixture.local.mysql_port,
+                    database: mysql_ep_db_a.clone(),
+                    username: "root".into(),
+                    password: Some(SecretString::new(
+                        fixture.local.mysql_root_password.clone(),
+                    )),
+                    password_env: None,
+                    schema: None,
+                    timezone: Some("+00:00".into()),
+                    charset: Some("utf8mb4".into()),
+                    pool: PoolConfig::default(),
+                    tls: TlsConfig::default(),
+                    timeouts: TimeoutConfig::default(),
+                    install_credentials: None,
+                };
+                let mysql_target_a = PgCoordinatedCleanup::inspect_mysql_target_endpoint(
+                    &mysql_node_a,
+                    &mysql_ep_db_a,
+                    target_node,
+                )
+                .await?;
+                mysql_node_a.database = mysql_ep_db_b.clone();
+                let mysql_target_b = PgCoordinatedCleanup::inspect_mysql_target_endpoint(
+                    &mysql_node_a,
+                    &mysql_ep_db_b,
+                    target_node,
+                )
+                .await?;
+                ensure!(
+                    mysql_target_a != mysql_target_b
+                        && matches!(mysql_target_a, CleanupTargetEndpoint::MySql(_))
+                        && matches!(mysql_target_b, CleanupTargetEndpoint::MySql(_))
+                );
+
+                let mysql_candidates = cleanup
+                    .select_pg_outbox_purge_candidates(
+                        &mut lease_conn,
+                        &valid_ctx,
+                        &mysql_target_a,
+                        holder_id,
+                        7,
+                        100,
+                    )
+                    .await?;
+                ensure!(mysql_candidates.target_endpoint() == &mysql_target_a);
+                ensure!(matches!(
+                    fixture
+                        .admin
+                        .purge_applied_events(
+                            &valid_ctx,
+                            target_node,
+                            holder_id,
+                            mysql_candidates.proof(),
+                        )
+                        .await,
+                    Err(SyncError::LeaseLost(_))
+                ));
+                ensure!(matches!(
+                    cleanup
+                        .purge_pg_outbox_acked(
+                            &mut lease_conn,
+                            &valid_ctx,
+                            &mysql_target_b,
+                            holder_id,
+                            &receipt,
+                        )
+                        .await,
+                    Err(SyncError::LeaseLost(_))
+                ));
+                Ok(())
+            }
+            .await;
+            {
+                let mut mc = mysql_root.get_conn().await?;
+                mc.query_drop(format!("DROP DATABASE IF EXISTS `{mysql_ep_db_a}`"))
+                    .await?;
+                mc.query_drop(format!("DROP DATABASE IF EXISTS `{mysql_ep_db_b}`"))
+                    .await?;
+            }
+            mysql_root.disconnect().await?;
+            cross_res?;
+        }
 
         let remaining_eids: Vec<String> = {
             let client = fixture.admin.get_client().await?;
