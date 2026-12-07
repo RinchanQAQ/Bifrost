@@ -6,6 +6,7 @@ use mysql_async::{Conn, prelude::Queryable};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::config::{DbDriver, SyncConfig};
 use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::metadata::{
     ColumnSchema, TableSchema, TriggerFingerprint, TriggerInfo, TriggerTiming,
@@ -30,6 +31,10 @@ const UPGRADE_STATE_TABLE: &str = "sync_capture_upgrade_state";
 const UPGRADE_PIPELINE_SENTINEL: &str = "*";
 const TRIGGER_FINGERPRINT_ACTIVE_TAG: u8 = 1;
 const TRIGGER_FINGERPRINT_PENDING_TAG: u8 = 2;
+/// Locates engine-managed capture triggers; ownership still requires a registry fingerprint.
+const TRIGGER_NAME_PREFIX: &str = "bifrost_";
+/// Present only in bidirectional capture bodies (the replication-writer scope check).
+const BIDIRECTIONAL_GUARD_MARKER: &str = "Bifrost writer scope mismatch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerLifecycleAction {
@@ -99,12 +104,80 @@ impl CaptureUpgradePlan {
     }
 }
 
+/// Every MySQL table one pipeline manages, derived from the complete configuration rather than
+/// from a caller-chosen subset. Pipeline upgrades combine it with the trigger registry and a
+/// live `bifrost_` prefix scan into the authoritative capture inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredCaptureTables {
+    pipeline_id: String,
+    source_node_id: String,
+    tables: BTreeSet<(String, String)>,
+}
+
+impl ConfiguredCaptureTables {
+    /// Collects the MySQL source table of every `[tables.*]` mapping.
+    pub fn from_config(config: &SyncConfig) -> SyncResult<Self> {
+        if let Some(node) = config.source_node()
+            && node.driver != DbDriver::Mysql55
+        {
+            return Err(SyncError::ConfigurationError(
+                "capture inventory requires a MySQL 5.5 source node".into(),
+            ));
+        }
+        let mut tables = BTreeSet::new();
+        for (name, table) in &config.tables {
+            let schema = config.effective_source_schema(table).ok_or_else(|| {
+                SyncError::ConfigurationError(format!(
+                    "table mapping '{name}' has no resolvable MySQL source schema"
+                ))
+            })?;
+            MySql55Dialect.quote_identifier(schema)?;
+            MySql55Dialect.quote_identifier(&table.source)?;
+            tables.insert((schema.to_owned(), table.source.clone()));
+        }
+        if config.pipeline.id.trim().is_empty()
+            || config.pipeline.source.trim().is_empty()
+            || tables.is_empty()
+        {
+            return Err(SyncError::ConfigurationError(
+                "capture inventory requires a pipeline, source node, and at least one table".into(),
+            ));
+        }
+        Ok(Self {
+            pipeline_id: config.pipeline.id.clone(),
+            source_node_id: config.pipeline.source.clone(),
+            tables,
+        })
+    }
+
+    pub fn pipeline_id(&self) -> &str {
+        &self.pipeline_id
+    }
+
+    pub fn tables(&self) -> &BTreeSet<(String, String)> {
+        &self.tables
+    }
+
+    fn require_plan(&self, plan: &CaptureUpgradePlan) -> SyncResult<()> {
+        if self.pipeline_id != plan.new_scope.pipeline_id
+            || self.source_node_id != plan.new_scope.source_node_id
+        {
+            return Err(SyncError::ConfigurationError(
+                "configured capture inventory belongs to another pipeline or source node".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Fault-injection points for verifying reentrant trigger installation and upgrade convergence.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerLifecycleFault {
     AfterOwnershipVerified,
     AfterOldTriggerDropped(OpType),
+    /// The legacy trigger is gone but its (pending) registry entry is not yet removed.
+    AfterOldTriggerDroppedBeforeUnregister(OpType),
     AfterLegacyIsolated,
     AfterDdlMigrated,
     BeforeTriggerCreate(OpType),
@@ -545,7 +618,7 @@ fn trigger_name(table: &str, event: OpType) -> String {
     }
     let prefix: String = table.chars().take(37).collect();
     format!(
-        "bifrost_{prefix}_{hash:016x}_{}",
+        "{TRIGGER_NAME_PREFIX}{prefix}_{hash:016x}_{}",
         event_code(event).to_ascii_lowercase()
     )
 }
@@ -756,8 +829,9 @@ impl TriggerManager {
         conn: &mut Conn,
         table: &TableSchema,
         plan: &CaptureUpgradePlan,
+        configured: &ConfiguredCaptureTables,
     ) -> TriggerResult<Vec<String>> {
-        self.upgrade_one_way_to_bidirectional_with_fault(conn, table, plan, None)
+        self.upgrade_one_way_to_bidirectional_with_fault(conn, table, plan, configured, None)
             .await
     }
 
@@ -767,6 +841,7 @@ impl TriggerManager {
         conn: &mut Conn,
         table: &TableSchema,
         plan: &CaptureUpgradePlan,
+        configured: &ConfiguredCaptureTables,
         fault: Option<TriggerLifecycleFault>,
     ) -> TriggerResult<Vec<String>> {
         let capture = self.capture.as_ref().ok_or_else(|| {
@@ -778,6 +853,7 @@ impl TriggerManager {
             conn,
             &[(table, capture)],
             plan,
+            configured,
             None,
             fault,
         )
@@ -792,9 +868,12 @@ impl TriggerManager {
         conn: &mut Conn,
         tables: &[(&TableSchema, &BidirectionalCapture)],
         plan: &CaptureUpgradePlan,
+        configured: &ConfiguredCaptureTables,
     ) -> TriggerResult<Vec<String>> {
-        self.upgrade_pipeline_one_way_to_bidirectional_with_fault(conn, tables, plan, None, None)
-            .await
+        self.upgrade_pipeline_one_way_to_bidirectional_with_fault(
+            conn, tables, plan, configured, None, None,
+        )
+        .await
     }
 
     #[doc(hidden)]
@@ -803,6 +882,7 @@ impl TriggerManager {
         conn: &mut Conn,
         tables: &[(&TableSchema, &BidirectionalCapture)],
         plan: &CaptureUpgradePlan,
+        configured: &ConfiguredCaptureTables,
         fault_table: Option<&str>,
         fault: Option<TriggerLifecycleFault>,
     ) -> TriggerResult<Vec<String>> {
@@ -813,11 +893,13 @@ impl TriggerManager {
             .into());
         }
         plan.validate()?;
+        configured.require_plan(plan)?;
         let mut seen_tables = HashSet::new();
         let mut batch_targets = BTreeSet::new();
         let mut caller_keys = BTreeSet::new();
         let mut caller_schemas = BTreeSet::new();
         caller_schemas.insert(self.outbox_schema.clone());
+        caller_schemas.extend(configured.tables.iter().map(|(schema, _)| schema.clone()));
         for (table, _) in tables {
             if table.table_name == UPGRADE_PIPELINE_SENTINEL {
                 return Err(SyncError::ConfigurationError(
@@ -843,15 +925,19 @@ impl TriggerManager {
         }
         configure_install_session(conn).await?;
 
-        // System-derive the live set of managed & legacy-triggered tables from the DB so a
-        // caller passing only a partial subset is rejected BEFORE any generation switch or DDL.
-        let db_discovered = self
-            .discover_pipeline_tables_from_db(conn, plan, &caller_schemas)
+        // Authoritative inventory = configured tables ∪ every registered trigger of this
+        // pipeline ∪ every live `bifrost_` trigger. The caller must cover exactly that set, and a
+        // registered trigger that cannot be seen fails closed BEFORE any generation switch or DDL.
+        let inventory = self
+            .discover_inventory(conn, plan, configured, &caller_schemas)
             .await?;
-        if !caller_keys.is_superset(&db_discovered) {
-            let missing: Vec<_> = db_discovered.difference(&caller_keys).cloned().collect();
+        self.check_inventory(conn, plan, &inventory, InventoryGate::Start, &[])
+            .await?;
+        if caller_keys != inventory.tables {
+            let missing: Vec<_> = inventory.tables.difference(&caller_keys).cloned().collect();
+            let unexpected: Vec<_> = caller_keys.difference(&inventory.tables).cloned().collect();
             return Err(SyncError::SchemaMismatch(format!(
-                "bidirectional pipeline upgrade manifest must include all database-discovered managed/legacy tables; omitted: {missing:?}"
+                "bidirectional pipeline upgrade must cover exactly the configured, registered, and live Bifrost capture inventory; omitted: {missing:?}, unexpected: {unexpected:?}"
             ))
             .into());
         }
@@ -887,9 +973,21 @@ impl TriggerManager {
         let manifest = build_upgrade_manifest(
             tables,
             plan,
+            configured,
             &self.allowed_side_effects,
             &self.allowed_routines,
         )?;
+        let expected_new: Vec<((String, String), GeneratedTrigger)> = table_plans
+            .iter()
+            .flat_map(|(table, _, _, new_generated)| {
+                new_generated.iter().map(|generated| {
+                    (
+                        (table.schema_name.clone(), table.table_name.clone()),
+                        generated.clone(),
+                    )
+                })
+            })
+            .collect();
         self.ensure_upgrade_state_table(conn).await?;
         let upgrade_state = self.system_table(UPGRADE_STATE_TABLE)?;
         let pipeline_key = (
@@ -963,6 +1061,17 @@ impl TriggerManager {
                             .await?;
                         names.extend(new_generated.iter().map(|t| t.name.clone()));
                     }
+                    // A completed upgrade is reused only after a fresh full inventory rescan.
+                    self.rescan_inventory_gate(
+                        conn,
+                        plan,
+                        configured,
+                        &caller_schemas,
+                        &manifest,
+                        InventoryGate::Completed,
+                        &expected_new,
+                    )
+                    .await?;
                     return Ok(names);
                 }
                 if saved_phase == "COMPLETED" {
@@ -1056,8 +1165,20 @@ impl TriggerManager {
             }
             for (tbl_name, trigger, registration) in all_old_to_drop {
                 let event = trigger.events.first().copied();
-                self.drop_verified_triggers(conn, &plan.old_scope, vec![(trigger, registration)])
-                    .await?;
+                let unregister_fault = matches!(
+                    (event, fault),
+                    (
+                        Some(op),
+                        Some(TriggerLifecycleFault::AfterOldTriggerDroppedBeforeUnregister(target)),
+                    ) if op == target && fault_table.is_none_or(|t| t == tbl_name)
+                );
+                self.drop_verified_triggers_with_fault(
+                    conn,
+                    &plan.old_scope,
+                    vec![(trigger, registration)],
+                    unregister_fault,
+                )
+                .await?;
                 if let Some(op) = event
                     && fault == Some(TriggerLifecycleFault::AfterOldTriggerDropped(op))
                     && fault_table.is_none_or(|target| target == tbl_name)
@@ -1066,10 +1187,19 @@ impl TriggerManager {
                 }
             }
 
-            // Re-scan database BEFORE switching shared source_generation: refuse if ANY old
-            // one-way trigger or prior-generation trigger still remains in the pipeline schemas.
-            self.assert_no_legacy_triggers_remain(conn, plan, &caller_schemas)
-                .await?;
+            // Full inventory rescan BEFORE switching the shared source_generation: the inventory
+            // must still equal the manifest, every registered trigger must be visible and match
+            // its fingerprint, and no legacy or unregistered Bifrost trigger may remain.
+            self.rescan_inventory_gate(
+                conn,
+                plan,
+                configured,
+                &caller_schemas,
+                &manifest,
+                InventoryGate::GenerationSwitch,
+                &expected_new,
+            )
+            .await?;
 
             if plan.outbox_policy == LegacyOutboxPolicy::IsolateLegacyGeneration {
                 self.isolate_legacy_generation_tx(conn, plan).await?;
@@ -1127,8 +1257,15 @@ impl TriggerManager {
             self.set_table_upgrade_phase(conn, plan, table, "VERIFIED", &manifest)
                 .await?;
         }
-        self.mark_pipeline_upgrade_completed(conn, plan, &manifest, &caller_schemas)
-            .await?;
+        self.mark_pipeline_upgrade_completed(
+            conn,
+            plan,
+            configured,
+            &manifest,
+            &caller_schemas,
+            &expected_new,
+        )
+        .await?;
         Ok(installed)
     }
 
@@ -1442,79 +1579,103 @@ impl TriggerManager {
         Ok(())
     }
 
-    async fn discover_pipeline_tables_from_db(
+    /// Builds the authoritative capture inventory of this pipeline from three sources: the
+    /// configured tables, every trigger registry entry of this pipeline and source node, and every
+    /// live `bifrost_`-prefixed trigger in the relevant schemas. Unreadable registry entries fail
+    /// closed; registered triggers are looked up by name so an invisible one is reported, never
+    /// skipped.
+    async fn discover_inventory(
         &self,
         conn: &mut Conn,
         plan: &CaptureUpgradePlan,
+        configured: &ConfiguredCaptureTables,
         schemas: &BTreeSet<String>,
-    ) -> TriggerResult<BTreeSet<(String, String)>> {
-        let mut discovered = BTreeSet::new();
+    ) -> TriggerResult<CaptureInventory> {
         let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
-        let reg_rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
+        let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
             .query(format!(
                 "SELECT `trigger_schema`, `trigger_name`, `fingerprint` FROM {registry}"
             ))
             .await
-            .map_err(|e| database("scan trigger registry for pipeline upgrade manifest", e))?;
-        let mut foreign_triggers = HashSet::new();
-        for (schema_bytes, name_bytes, fp) in reg_rows {
-            let Ok(trig_schema) = String::from_utf8(schema_bytes) else {
-                continue;
+            .map_err(|e| database("scan trigger registry for capture inventory", e))?;
+        let mut tables = configured.tables.clone();
+        let mut scan_schemas = schemas.clone();
+        scan_schemas.extend(configured.tables.iter().map(|(schema, _)| schema.clone()));
+        let mut registered = Vec::new();
+        let mut foreign = HashSet::new();
+        for (schema_bytes, name_bytes, fingerprint) in rows {
+            let (Ok(trigger_schema), Ok(trigger_name)) = (
+                String::from_utf8(schema_bytes),
+                String::from_utf8(name_bytes),
+            ) else {
+                return Err(SyncError::SchemaMismatch(
+                    "trigger registry contains an unreadable entry; refusing to infer ownership"
+                        .into(),
+                )
+                .into());
             };
-            let Ok(trig_name) = String::from_utf8(name_bytes) else {
-                continue;
+            let Some(identity) = registration_identity(&fingerprint) else {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "trigger registry entry `{trigger_schema}`.`{trigger_name}` has an unreadable fingerprint"
+                ))
+                .into());
             };
-            if let Some((_tag, _gen, pipeline_id, node_id)) = registration_scope_header(&fp) {
-                if pipeline_id == plan.old_scope.pipeline_id
-                    && node_id == plan.old_scope.source_node_id
-                {
-                    let target: Option<(String, String)> = conn
-                        .exec_first(
-                            "SELECT EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE \
-                             FROM INFORMATION_SCHEMA.TRIGGERS \
-                             WHERE BINARY TRIGGER_SCHEMA = BINARY ? AND BINARY TRIGGER_NAME = BINARY ?",
-                            (&trig_schema, &trig_name),
-                        )
-                        .await
-                        .map_err(|e| {
-                            database("resolve registered pipeline trigger target table", e)
-                        })?;
-                    if let Some((ts, tn)) = target {
-                        discovered.insert((ts, tn));
-                    }
-                } else {
-                    foreign_triggers.insert((trig_schema, trig_name));
-                }
+            if identity.trigger_schema != trigger_schema || identity.trigger_name != trigger_name {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "trigger registry entry `{trigger_schema}`.`{trigger_name}` does not match its fingerprint identity"
+                ))
+                .into());
             }
+            if identity.scope.pipeline_id != plan.old_scope.pipeline_id
+                || identity.scope.source_node_id != plan.old_scope.source_node_id
+            {
+                foreign.insert((trigger_schema, trigger_name));
+                continue;
+            }
+            let live = self
+                .inspect_named(conn, &trigger_schema, &trigger_name)
+                .await?;
+            tables.insert(identity.table.clone());
+            scan_schemas.insert(identity.table.0.clone());
+            registered.push(RegisteredCapture {
+                tag: identity.tag,
+                scope: identity.scope,
+                trigger_schema,
+                trigger_name,
+                table: identity.table,
+                fingerprint,
+                live,
+            });
         }
-
-        for schema in schemas {
+        let mut unregistered = Vec::new();
+        for schema in &scan_schemas {
             let live_triggers: Vec<TriggerInfo> = conn
                 .exec_map(
                     format!(
                         "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
-                         WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? ORDER BY TRIGGER_NAME"
+                         WHERE BINARY TRIGGER_SCHEMA = BINARY ? ORDER BY TRIGGER_NAME"
                     ),
                     (schema,),
                     trigger_from_row,
                 )
                 .await
-                .map_err(|e| {
-                    database("scan live schema triggers for pipeline upgrade manifest", e)
-                })?;
-            for trig in live_triggers {
-                let is_bifrost_trigger = trig.timing == TriggerTiming::After
-                    && trig.events.len() == 1
-                    && trig.name == trigger_name(&trig.table_name, trig.events[0])
-                    && trig.definition.contains(OUTBOX_TABLE);
-                if is_bifrost_trigger
-                    && !foreign_triggers.contains(&(trig.schema_name.clone(), trig.name.clone()))
-                {
-                    discovered.insert((trig.table_schema, trig.table_name));
+                .map_err(|e| database("scan live Bifrost triggers for capture inventory", e))?;
+            for trigger in live_triggers {
+                if !trigger.name.starts_with(TRIGGER_NAME_PREFIX) {
+                    continue;
                 }
+                let key = (trigger.schema_name.clone(), trigger.name.clone());
+                if foreign.contains(&key)
+                    || registered
+                        .iter()
+                        .any(|r| r.trigger_schema == key.0 && r.trigger_name == key.1)
+                {
+                    continue;
+                }
+                tables.insert((trigger.table_schema.clone(), trigger.table_name.clone()));
+                unregistered.push(trigger);
             }
         }
-
         let upgrade_state_exists: Option<u8> = conn
             .exec_first(
                 "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
@@ -1534,96 +1695,179 @@ impl TriggerManager {
                     (&plan.new_scope.pipeline_id, UPGRADE_PIPELINE_SENTINEL),
                 )
                 .await
-                .map_err(|e| database("read persisted manifest tables during DB discovery", e))?;
-            for (ts, tn) in persisted {
-                discovered.insert((ts, tn));
-            }
+                .map_err(|e| database("read persisted manifest tables for capture inventory", e))?;
+            tables.extend(persisted);
         }
-        Ok(discovered)
+        Ok(CaptureInventory {
+            tables,
+            registered,
+            unregistered,
+        })
     }
 
-    async fn assert_no_legacy_triggers_remain(
+    /// Checks registry/live consistency for `gate`. At `GenerationSwitch` dead pending intents
+    /// (registered PENDING, trigger confirmed absent on a table whose TRIGGER privilege was
+    /// verified) are removed; any other mismatch fails closed.
+    async fn check_inventory(
         &self,
         conn: &mut Conn,
         plan: &CaptureUpgradePlan,
-        schemas: &BTreeSet<String>,
+        inventory: &CaptureInventory,
+        gate: InventoryGate,
+        expected_new: &[((String, String), GeneratedTrigger)],
     ) -> TriggerResult<()> {
-        let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
-        let mut all_schemas = schemas.clone();
-        all_schemas.insert(self.outbox_schema.clone());
-        for schema in all_schemas {
-            let live_triggers: Vec<TriggerInfo> = conn
-                .exec_map(
-                    format!(
-                        "SELECT {TRIGGER_COLUMNS} FROM INFORMATION_SCHEMA.TRIGGERS \
-                         WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? ORDER BY TRIGGER_NAME"
-                    ),
-                    (&schema,),
-                    trigger_from_row,
-                )
-                .await
-                .map_err(|e| database("re-scan live triggers for residual legacy capture", e))?;
-            for trig in live_triggers {
-                let is_bifrost_trigger = trig.timing == TriggerTiming::After
-                    && trig.events.len() == 1
-                    && trig.name == trigger_name(&trig.table_name, trig.events[0])
-                    && trig.definition.contains(OUTBOX_TABLE);
-                if !is_bifrost_trigger {
-                    continue;
-                }
-                let reg = self.registration(conn, &trig).await?;
-                if let Some(bytes) = reg.as_deref()
-                    && let Some((_tag, reg_gen, reg_pipe, reg_node)) =
-                        registration_scope_header(bytes)
-                {
-                    if reg_pipe != plan.old_scope.pipeline_id
-                        || reg_node != plan.old_scope.source_node_id
-                    {
+        if let Some(trigger) = inventory.unregistered.first() {
+            return Err(SyncError::SchemaMismatch(format!(
+                "unregistered Bifrost trigger `{}`.`{}` on `{}`.`{}` has no trusted ownership record",
+                trigger.schema_name, trigger.name, trigger.table_schema, trigger.table_name
+            ))
+            .into());
+        }
+        let mut dead_intents = Vec::new();
+        for entry in &inventory.registered {
+            let Some(live) = entry.live.as_ref() else {
+                match (entry.tag, gate) {
+                    (TRIGGER_FINGERPRINT_PENDING_TAG, InventoryGate::Start) => continue,
+                    (TRIGGER_FINGERPRINT_PENDING_TAG, InventoryGate::GenerationSwitch) => {
+                        dead_intents.push(entry);
                         continue;
                     }
-                    if (plan.old_scope != plan.new_scope
-                        && reg_gen == plan.old_scope.source_generation)
-                        || !trig.definition.contains("Bifrost writer scope mismatch")
-                        || !matches_active_registration(&plan.new_scope, &trig, Some(bytes))
-                    {
+                    _ => {
                         return Err(SyncError::SchemaMismatch(format!(
-                            "residual legacy or un-upgraded trigger `{}`.`{}` on `{}`.`{}` (gen {reg_gen}) blocks pipeline completion",
-                            trig.schema_name, trig.name, trig.table_schema, trig.table_name
+                            "registered Bifrost trigger `{}`.`{}` on `{}`.`{}` is not visible (dropped or hidden by missing TRIGGER privilege)",
+                            entry.trigger_schema, entry.trigger_name, entry.table.0, entry.table.1
                         ))
                         .into());
                     }
-                } else {
+                }
+            };
+            if (live.table_schema.as_str(), live.table_name.as_str())
+                != (entry.table.0.as_str(), entry.table.1.as_str())
+                || !matches_owned_registration(&entry.scope, live, Some(&entry.fingerprint))
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "live trigger `{}`.`{}` drifted from its registered fingerprint",
+                    entry.trigger_schema, entry.trigger_name
+                ))
+                .into());
+            }
+            if gate != InventoryGate::Start
+                && (entry.tag != TRIGGER_FINGERPRINT_ACTIVE_TAG
+                    || !matches_active_registration(
+                        &plan.new_scope,
+                        live,
+                        Some(&entry.fingerprint),
+                    )
+                    || !live.definition.contains(BIDIRECTIONAL_GUARD_MARKER))
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "residual legacy or un-upgraded trigger `{}`.`{}` on `{}`.`{}` (gen {}) blocks pipeline completion",
+                    entry.trigger_schema,
+                    entry.trigger_name,
+                    entry.table.0,
+                    entry.table.1,
+                    entry.scope.source_generation
+                ))
+                .into());
+            }
+        }
+        if gate == InventoryGate::Completed {
+            let visible_owned = inventory
+                .registered
+                .iter()
+                .filter(|entry| entry.live.is_some())
+                .count();
+            for (table, generated) in expected_new {
+                let installed = inventory.registered.iter().any(|entry| {
+                    &entry.table == table
+                        && entry.trigger_name == generated.name
+                        && entry
+                            .live
+                            .as_ref()
+                            .is_some_and(|live| matches_definition(live, generated))
+                });
+                if !installed {
                     return Err(SyncError::SchemaMismatch(format!(
-                        "unregistered residual Bifrost trigger `{}`.`{}` on `{}`.`{}` blocks pipeline completion",
-                        trig.schema_name, trig.name, trig.table_schema, trig.table_name
+                        "bidirectional trigger `{}` on `{}`.`{}` is missing or differs from its expected definition",
+                        generated.name, table.0, table.1
                     ))
                     .into());
                 }
             }
+            if visible_owned != expected_new.len() {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "pipeline owns {visible_owned} live trigger(s), expected exactly {}",
+                    expected_new.len()
+                ))
+                .into());
+            }
         }
-        let _ = registry;
+        if !dead_intents.is_empty() {
+            let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
+            for entry in dead_intents {
+                conn.exec_drop(
+                    format!(
+                        "DELETE FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ? AND `fingerprint` = ?"
+                    ),
+                    (
+                        entry.trigger_schema.as_bytes(),
+                        entry.trigger_name.as_bytes(),
+                        entry.fingerprint.as_slice(),
+                    ),
+                )
+                .await
+                .map_err(|e| database("remove dead pending trigger registration", e))?;
+            }
+        }
         Ok(())
+    }
+
+    /// Rescans the full inventory and requires it to equal the persisted manifest before a
+    /// generation switch or a COMPLETED marker.
+    #[allow(clippy::too_many_arguments)]
+    async fn rescan_inventory_gate(
+        &self,
+        conn: &mut Conn,
+        plan: &CaptureUpgradePlan,
+        configured: &ConfiguredCaptureTables,
+        schemas: &BTreeSet<String>,
+        manifest: &UpgradeManifest,
+        gate: InventoryGate,
+        expected_new: &[((String, String), GeneratedTrigger)],
+    ) -> TriggerResult<()> {
+        let inventory = self
+            .discover_inventory(conn, plan, configured, schemas)
+            .await?;
+        if inventory.tables != manifest.table_keys {
+            return Err(SyncError::SchemaMismatch(format!(
+                "capture inventory {:?} differs from the persisted manifest {:?}",
+                inventory.tables, manifest.table_keys
+            ))
+            .into());
+        }
+        self.check_inventory(conn, plan, &inventory, gate, expected_new)
+            .await
     }
 
     async fn mark_pipeline_upgrade_completed(
         &self,
         conn: &mut Conn,
         plan: &CaptureUpgradePlan,
+        configured: &ConfiguredCaptureTables,
         manifest: &UpgradeManifest,
         schemas: &BTreeSet<String>,
+        expected_new: &[((String, String), GeneratedTrigger)],
     ) -> TriggerResult<()> {
-        let db_discovered = self
-            .discover_pipeline_tables_from_db(conn, plan, schemas)
-            .await?;
-        if db_discovered != manifest.table_keys {
-            return Err(SyncError::SchemaMismatch(format!(
-                "cannot mark capture upgrade COMPLETED: DB-discovered tables {db_discovered:?} differ from manifest {:?}",
-                manifest.table_keys
-            ))
-            .into());
-        }
-        self.assert_no_legacy_triggers_remain(conn, plan, schemas)
-            .await?;
+        self.rescan_inventory_gate(
+            conn,
+            plan,
+            configured,
+            schemas,
+            manifest,
+            InventoryGate::Completed,
+            expected_new,
+        )
+        .await?;
         self.verify_persisted_manifest_rows(conn, plan, manifest)
             .await?;
         let verified_count = self
@@ -1784,6 +2028,20 @@ impl TriggerManager {
         scope: &EventScope,
         owned: Vec<(TriggerInfo, Vec<u8>)>,
     ) -> TriggerResult<Vec<String>> {
+        self.drop_verified_triggers_with_fault(conn, scope, owned, false)
+            .await
+    }
+
+    /// Demotes each registration to PENDING before `DROP TRIGGER` and removes it afterwards, so
+    /// an interruption between the two leaves a dead intent (resumable) rather than an ACTIVE
+    /// registration for a trigger that no longer exists (which fails closed).
+    async fn drop_verified_triggers_with_fault(
+        &self,
+        conn: &mut Conn,
+        scope: &EventScope,
+        owned: Vec<(TriggerInfo, Vec<u8>)>,
+        fail_before_unregister: bool,
+    ) -> TriggerResult<Vec<String>> {
         let registry = self.system_table(TRIGGER_REGISTRY_TABLE)?;
         conn.query_drop("SET SESSION lock_wait_timeout = 5")
             .await
@@ -1801,13 +2059,31 @@ impl TriggerManager {
             {
                 return Err(ownership_error(&trigger));
             }
+            let mut pending = registration.clone();
+            pending[0] = TRIGGER_FINGERPRINT_PENDING_TAG;
+            if pending != registration {
+                conn.exec_drop(
+                    format!("UPDATE {registry} SET `fingerprint` = ? WHERE `trigger_schema` = ? AND `trigger_name` = ? AND `fingerprint` = ?"),
+                    (pending.as_slice(), trigger.schema_name.as_bytes(), trigger.name.as_bytes(), registration.as_slice()),
+                )
+                .await
+                .map_err(|e| database("mark trigger registration pending before drop", e))?;
+                if conn.affected_rows() != 1 {
+                    return Err(ownership_error(&trigger));
+                }
+            }
             let name = MySql55Dialect.qualified_name(&trigger.schema_name, &trigger.name)?;
             conn.query_drop(format!("DROP TRIGGER {name}"))
                 .await
                 .map_err(|e| database("drop verified capture trigger", e))?;
+            if fail_before_unregister {
+                return Err(injected_upgrade_fault(
+                    "after dropping old trigger before unregistering it",
+                ));
+            }
             conn.exec_drop(
                 format!("DELETE FROM {registry} WHERE `trigger_schema` = ? AND `trigger_name` = ? AND `fingerprint` = ?"),
-                (trigger.schema_name.as_bytes(), trigger.name.as_bytes(), registration),
+                (trigger.schema_name.as_bytes(), trigger.name.as_bytes(), pending),
             )
             .await
             .map_err(|e| database("remove dropped trigger from registry", e))?;
@@ -2704,6 +2980,66 @@ fn registration_belongs_to_pipeline(scope: &EventScope, registered: &[u8]) -> bo
     })
 }
 
+/// Identity recorded in a registry fingerprint (see [`fingerprint_bytes_with_tag`]).
+struct RegistrationIdentity {
+    tag: u8,
+    scope: EventScope,
+    trigger_schema: String,
+    trigger_name: String,
+    table: (String, String),
+}
+
+fn registration_identity(registered: &[u8]) -> Option<RegistrationIdentity> {
+    let (tag, generation, pipeline, node) = registration_scope_header(registered)?;
+    let mut rest = &registered[1 + 8..];
+    let mut parts = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let (part, next) = read_part(rest)?;
+        parts.push(std::str::from_utf8(part).ok()?.to_owned());
+        rest = next;
+    }
+    let table_name = parts.pop()?;
+    let table_schema = parts.pop()?;
+    let trigger_name = parts.pop()?;
+    let trigger_schema = parts.pop()?;
+    Some(RegistrationIdentity {
+        tag,
+        scope: EventScope {
+            pipeline_id: pipeline.to_owned(),
+            source_node_id: node.to_owned(),
+            source_generation: generation,
+        },
+        trigger_schema,
+        trigger_name,
+        table: (table_schema, table_name),
+    })
+}
+
+/// A registry entry of this pipeline and the live trigger it names, if visible.
+struct RegisteredCapture {
+    tag: u8,
+    scope: EventScope,
+    trigger_schema: String,
+    trigger_name: String,
+    table: (String, String),
+    fingerprint: Vec<u8>,
+    live: Option<TriggerInfo>,
+}
+
+/// Configured ∪ registered ∪ live-prefixed capture tables of one pipeline.
+struct CaptureInventory {
+    tables: BTreeSet<(String, String)>,
+    registered: Vec<RegisteredCapture>,
+    unregistered: Vec<TriggerInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InventoryGate {
+    Start,
+    GenerationSwitch,
+    Completed,
+}
+
 fn read_part(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len_bytes, rest) = bytes.split_first_chunk::<8>()?;
     let len = usize::try_from(u64::from_be_bytes(*len_bytes)).ok()?;
@@ -2893,6 +3229,7 @@ fn append_manifest_part(buf: &mut Vec<u8>, part: &[u8]) {
 fn build_upgrade_manifest(
     tables: &[(&TableSchema, &BidirectionalCapture)],
     plan: &CaptureUpgradePlan,
+    configured: &ConfiguredCaptureTables,
     allowed_side_effects: &BTreeSet<(String, String)>,
     allowed_routines: &BTreeSet<(String, String)>,
 ) -> TriggerResult<UpgradeManifest> {
@@ -2902,7 +3239,12 @@ fn build_upgrade_manifest(
     });
     let mut table_keys = BTreeSet::new();
     let mut spec = Vec::new();
-    append_manifest_part(&mut spec, b"bifrost/capture-upgrade-manifest/v1");
+    append_manifest_part(&mut spec, b"bifrost/capture-upgrade-manifest/v2");
+    spec.extend_from_slice(&(configured.tables.len() as u64).to_be_bytes());
+    for (schema, table) in &configured.tables {
+        append_manifest_part(&mut spec, schema.as_bytes());
+        append_manifest_part(&mut spec, table.as_bytes());
+    }
     append_manifest_part(&mut spec, plan.old_scope.pipeline_id.as_bytes());
     append_manifest_part(&mut spec, plan.old_scope.source_node_id.as_bytes());
     spec.extend_from_slice(&plan.old_scope.source_generation.to_be_bytes());
@@ -3431,7 +3773,7 @@ async fn is_table_bidirectionally_guarded(
         if trig.timing != TriggerTiming::After || trig.events.len() != 1 {
             continue;
         }
-        if !trig.definition.contains("Bifrost writer scope mismatch") {
+        if !trig.definition.contains(BIDIRECTIONAL_GUARD_MARKER) {
             continue;
         }
         let reg: Option<Vec<u8>> = conn
@@ -3827,6 +4169,36 @@ mod tests {
     }
 
     #[test]
+    fn registry_identity_round_trips_scope_trigger_and_table() {
+        let scope = scope();
+        let manager = TriggerManager::new("app").expect("manager");
+        let table = table("app", "orders", vec![column("id", "bigint", None, false)]);
+        let [generated, ..] = manager.generate(&table, &scope).expect("triggers");
+        let actual = info(&generated);
+        let fp = TriggerFingerprint {
+            scope: scope.clone(),
+            trigger: actual.clone(),
+        };
+        for bytes in [
+            fingerprint_bytes(&fp).unwrap(),
+            pending_fingerprint_bytes(&fp).unwrap(),
+        ] {
+            let identity = registration_identity(&bytes).expect("identity");
+            assert_eq!(identity.tag, bytes[0]);
+            assert_eq!(identity.scope, scope);
+            assert_eq!(identity.trigger_schema, actual.schema_name);
+            assert_eq!(identity.trigger_name, actual.name);
+            assert_eq!(
+                identity.table,
+                (actual.table_schema.clone(), actual.table_name.clone())
+            );
+            assert!(actual.name.starts_with(TRIGGER_NAME_PREFIX));
+            assert!(registration_identity(&bytes[..24]).is_none());
+        }
+        assert!(registration_identity(&[9, 0, 0]).is_none());
+    }
+
+    #[test]
     fn capture_upgrade_plan_validates_generation_by_policy() {
         let old_scope = scope();
         let mut same_gen_new = old_scope.clone();
@@ -4029,9 +4401,19 @@ mod tests {
             outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
         };
         let empty = BTreeSet::new();
+        let configured = |tables: &[&str]| ConfiguredCaptureTables {
+            pipeline_id: "p".into(),
+            source_node_id: "mysql".into(),
+            tables: tables
+                .iter()
+                .map(|table| (tbl_a.schema_name.clone(), (*table).to_owned()))
+                .collect(),
+        };
+        let both = configured(&[&tbl_a.table_name, &tbl_b.table_name]);
         let m_ab = build_upgrade_manifest(
             &[(&tbl_a, &cap_a), (&tbl_b, &cap_b)],
             &plan_isolate,
+            &both,
             &empty,
             &empty,
         )
@@ -4039,13 +4421,25 @@ mod tests {
         let m_ba = build_upgrade_manifest(
             &[(&tbl_b, &cap_b), (&tbl_a, &cap_a)],
             &plan_isolate,
+            &both,
             &empty,
             &empty,
         )
         .unwrap();
         assert_eq!(m_ab.digest, m_ba.digest);
         let m_partial =
-            build_upgrade_manifest(&[(&tbl_a, &cap_a)], &plan_isolate, &empty, &empty).unwrap();
+            build_upgrade_manifest(&[(&tbl_a, &cap_a)], &plan_isolate, &both, &empty, &empty)
+                .unwrap();
+        // The persisted manifest fingerprint also binds the configured inventory.
+        let m_other_config = build_upgrade_manifest(
+            &[(&tbl_a, &cap_a), (&tbl_b, &cap_b)],
+            &plan_isolate,
+            &configured(&[&tbl_a.table_name]),
+            &empty,
+            &empty,
+        )
+        .unwrap();
+        assert_ne!(m_ab.digest, m_other_config.digest);
         assert_ne!(m_ab.digest, m_partial.digest);
     }
 

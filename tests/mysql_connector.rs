@@ -17,7 +17,7 @@ fn unique_test_token() -> Result<u128> {
 use anyhow::{Context, Result, ensure};
 use bifrost::config::{
     DbDriver, InstallCredentialsConfig, LargeColumns, NodeConfig, PayloadConfig, SecretString,
-    SyncConfig, SyncMode, TlsMode,
+    SyncConfig, SyncMode, TableConfig, TlsMode,
 };
 use bifrost::connectors::mysql55::{
     MySql55Connector,
@@ -33,8 +33,8 @@ use bifrost::connectors::mysql55::{
     },
     reader::{MySql55Reader, MySql55ReaderConfig},
     trigger::{
-        BidirectionalCapture, CaptureMode, CaptureUpgradePlan, LegacyOutboxPolicy, TriggerError,
-        TriggerLifecycleFault, TriggerManager,
+        BidirectionalCapture, CaptureMode, CaptureUpgradePlan, ConfiguredCaptureTables,
+        LegacyOutboxPolicy, TriggerError, TriggerLifecycleFault, TriggerManager,
     },
 };
 use bifrost::core::conflict::{
@@ -1035,10 +1035,11 @@ async fn exercise_bidirectional_capture(
             (GENERATION + 1, replica.event_id),
         )
         .await?;
-    ensure!(matches!(
-        source.poll_bidirectional(context, 10).await,
-        Err(SyncError::LeaseLost(_))
-    ));
+    let stale_generation = source.poll_bidirectional(context, 10).await;
+    ensure!(
+        matches!(stale_generation, Err(SyncError::LeaseLost(_))),
+        "an event from another capture generation must stop polling, got {stale_generation:?}"
+    );
     Ok(())
 }
 
@@ -2270,6 +2271,27 @@ async fn setup_one_way_upgrade_fixture(
     Ok((connector, install, table, capture))
 }
 
+/// The configured MySQL capture tables of a test pipeline, derived through `SyncConfig`.
+fn configured_tables(
+    pipeline_id: &str,
+    schema: &str,
+    tables: &[&str],
+) -> Result<ConfiguredCaptureTables> {
+    let mut cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+    cfg.pipeline.id = pipeline_id.into();
+    cfg.pipeline.source = "mysql".into();
+    cfg.tables = tables
+        .iter()
+        .map(|table| {
+            let mapping: TableConfig = toml::from_str(&format!(
+                "source = \"{table}\"\nsource_schema = \"{schema}\"\ntarget = \"{table}\"\nprimary_key = [\"id\"]"
+            ))?;
+            Ok(((*table).to_owned(), mapping))
+        })
+        .collect::<Result<_>>()?;
+    Ok(ConfiguredCaptureTables::from_config(&cfg)?)
+}
+
 async fn drop_test_users(admin: &mut Conn, users: &[&str]) -> Result<()> {
     let mut first_err: Option<anyhow::Error> = None;
     for user in users {
@@ -2405,6 +2427,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 new_scope: old_scope.clone(),
                 outbox_policy: LegacyOutboxPolicy::RequireDrained,
             };
+            let configured = configured_tables(&old_scope.pipeline_id, &db.schema, &["items"])?;
             let old_triggers = legacy_mgr.install(&mut install, &table, &old_scope).await?;
             ensure!(old_triggers.len() == 3);
 
@@ -2412,7 +2435,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .query_drop("INSERT INTO items (id, label) VALUES (99, 'pending')")
                 .await?;
             let blocked = bi_mgr
-                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
                 .await;
             ensure!(matches!(
                 blocked,
@@ -2436,6 +2459,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                         &mut install,
                         &table,
                         &plan,
+                        &configured,
                         Some(fault),
                     )
                     .await;
@@ -2443,12 +2467,12 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             }
 
             let installed = bi_mgr
-                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
                 .await?;
             ensure!(installed.len() == 3);
             ensure!(
                 bi_mgr
-                    .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                    .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
                     .await?
                     == installed
             );
@@ -2510,6 +2534,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             new_scope: new_scope.clone(),
             outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
         };
+        let configured = configured_tables(&old_scope.pipeline_id, &db.schema, &["items"])?;
         legacy_mgr.install(&mut install, &table, &old_scope).await?;
         install
             .query_drop("INSERT INTO items (id, label) VALUES (501, 'acked'), (502, 'pending')")
@@ -2532,6 +2557,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     &mut install,
                     &table,
                     &plan,
+                    &configured,
                     Some(fault),
                 )
                 .await;
@@ -2539,12 +2565,12 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         }
 
         let installed = bi_mgr
-            .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+            .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
             .await?;
         ensure!(installed.len() == 3);
         ensure!(
             bi_mgr
-                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan)
+                .upgrade_one_way_to_bidirectional(&mut install, &table, &plan, &configured)
                 .await?
                 == installed
         );
@@ -2712,6 +2738,82 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .await?;
 
             let targets = [(&table_a, &capture_a), (&table_b, &capture_b)];
+            let configured =
+                configured_tables(&old_scope.pipeline_id, &db.schema, &["items", "items_b"])?;
+
+            // M5: the configuration is authoritative. A configured table the caller omits is
+            // rejected even when it has no trigger yet, before any generation switch.
+            let configured_extra = configured_tables(
+                &old_scope.pipeline_id,
+                &db.schema,
+                &["items", "items_b", "items_d"],
+            )?;
+            let config_omitted = bi_mgr
+                .upgrade_pipeline_one_way_to_bidirectional(
+                    &mut install,
+                    &targets,
+                    &plan,
+                    &configured_extra,
+                )
+                .await;
+            ensure!(
+                matches!(&config_omitted, Err(TriggerError::Sync(SyncError::SchemaMismatch(message))) if message.contains("items_d")),
+                "a configured table missing from the upgrade must fail closed, got {config_omitted:?}"
+            );
+
+            // M5: an installer that cannot see registered triggers (no TRIGGER privilege on
+            // items_b) must fail closed instead of skipping them.
+            let low = format!("lp{:010x}", db.timestamp & 0x00_ffff_ffff);
+            db.admin
+                .query_drop(format!("CREATE USER '{low}'@'%' IDENTIFIED BY '{password}'"))
+                .await?;
+            let low_result: Result<()> = async {
+                db.admin
+                    .query_drop(format!(
+                        "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX ON {}.* TO '{low}'@'%'",
+                        db.quoted
+                    ))
+                    .await?;
+                db.admin
+                    .query_drop(format!("GRANT TRIGGER ON {}.items TO '{low}'@'%'", db.quoted))
+                    .await?;
+                let mut low_conn = Conn::new(
+                    OptsBuilder::default()
+                        .ip_or_hostname(&db.local.mysql_host)
+                        .tcp_port(db.local.mysql_port)
+                        .prefer_socket(false)
+                        .db_name(Some(&db.schema))
+                        .user(Some(&low))
+                        .pass(Some(&password)),
+                )
+                .await?;
+                let hidden = bi_mgr
+                    .upgrade_pipeline_one_way_to_bidirectional(
+                        &mut low_conn,
+                        &targets,
+                        &plan,
+                        &configured,
+                    )
+                    .await;
+                let _ = low_conn.disconnect().await;
+                ensure!(
+                    matches!(&hidden, Err(TriggerError::Sync(SyncError::SchemaMismatch(message))) if message.contains("not visible")),
+                    "registered triggers hidden from the installer must fail closed, got {hidden:?}"
+                );
+                Ok(())
+            }
+            .await;
+            let low_cleanup = db
+                .admin
+                .query_drop(format!("DROP USER '{low}'@'%'"))
+                .await
+                .context("drop low-privilege installer");
+            finish_fixture(low_result, low_cleanup)?;
+            let no_switch: Option<u64> = install
+                .query_first("SELECT source_generation FROM sync_outbox_meta WHERE id = 1")
+                .await?;
+            ensure!(no_switch == Some(1), "fail-closed inventory checks must not switch generation");
+
             // Fresh DB-derived manifest rejection: even before any interrupted upgrade exists,
             // calling upgrade with only `[table_a]` while `[table_a, table_b]` both have legacy
             // one-way triggers in DB MUST fail closed BEFORE switching generation or mutating state!
@@ -2720,6 +2822,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     &mut install,
                     &[(&table_a, &capture_a)],
                     &plan,
+                    &configured,
                 )
                 .await;
             ensure!(
@@ -2741,6 +2844,10 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     Some("items_b"),
                     TriggerLifecycleFault::AfterOldTriggerDropped(OpType::Update),
                 ),
+                (
+                    Some("items_b"),
+                    TriggerLifecycleFault::AfterOldTriggerDroppedBeforeUnregister(OpType::Delete),
+                ),
                 (None, TriggerLifecycleFault::AfterLegacyIsolated),
                 (None, TriggerLifecycleFault::AfterDdlMigrated),
                 (
@@ -2758,6 +2865,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                         &mut install,
                         &targets,
                         &plan,
+                        &configured,
                         fault_tbl,
                         Some(fault),
                     )
@@ -2774,6 +2882,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     &mut install,
                     &[(&table_a, &capture_a)],
                     &plan,
+                    &configured,
                 )
                 .await;
             ensure!(
@@ -2801,6 +2910,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     &mut install,
                     &targets,
                     &altered_policy_plan,
+                    &configured,
                 )
                 .await;
             ensure!(
@@ -2809,7 +2919,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             );
 
             let installed = bi_mgr
-                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan)
+                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
                 .await?;
             ensure!(installed.len() == 6);
             let final_sentinel_phase: Option<String> = install
@@ -2831,6 +2941,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     &mut install,
                     &[(&table_a, &capture_a)],
                     &plan,
+                    &configured,
                 )
                 .await;
             ensure!(
@@ -2860,7 +2971,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 outbox_policy: LegacyOutboxPolicy::IsolateLegacyGeneration,
             };
             let residual_err = bi_mgr
-                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &gen3_plan)
+                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &gen3_plan, &configured)
                 .await;
             ensure!(
                 residual_err.is_err(),
@@ -2883,7 +2994,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             ensure!(installed.len() == 6);
             ensure!(
                 bi_mgr
-                    .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan)
+                    .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
                     .await?
                     == installed
             );
@@ -2907,6 +3018,34 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             ensure!(
                 gen2_rows == vec![("items".into(), 2), ("items_b".into(), 2)],
                 "expected gen-2 events for both upgraded tables, got {gen2_rows:?}"
+            );
+
+            // M5: a registered bidirectional trigger dropped outside Bifrost must fail closed on
+            // the next (even COMPLETED) run instead of being skipped; reinstalling it converges.
+            let dropped = installed
+                .iter()
+                .find(|name| name.starts_with("bifrost_items_b_"))
+                .context("installed items_b trigger")?
+                .clone();
+            install
+                .query_drop(format!("DROP TRIGGER `{dropped}`"))
+                .await?;
+            let missing = bi_mgr
+                .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
+                .await;
+            ensure!(
+                matches!(&missing, Err(TriggerError::Sync(SyncError::SchemaMismatch(message))) if message.contains("not visible")),
+                "a dropped registered trigger must fail closed, got {missing:?}"
+            );
+            TriggerManager::new(&db.schema)?
+                .with_bidirectional_capture(capture_b.clone())
+                .install(&mut install, &table_b, &plan.new_scope)
+                .await?;
+            ensure!(
+                bi_mgr
+                    .upgrade_pipeline_one_way_to_bidirectional(&mut install, &targets, &plan, &configured)
+                    .await?
+                    == installed
             );
             drop(biz);
             drop(install);
