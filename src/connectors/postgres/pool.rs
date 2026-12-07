@@ -292,6 +292,9 @@ impl PgPoolManager {
 
     /// Acquires a verified pooled client, automatically rebuilding the pool on broken backend links.
     pub async fn get_client_with_reconnect(&self) -> SyncResult<Object> {
+        if !matches!(&*self.state.read().await, PoolState::Connected(_)) {
+            return self.get_client().await;
+        }
         let epoch_before = self.pool_epoch();
         match self.get_client().await {
             Ok(client) => {
