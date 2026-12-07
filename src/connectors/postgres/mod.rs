@@ -3,6 +3,7 @@
 pub mod applier;
 pub mod cleanup;
 pub mod dialect;
+pub mod lease;
 pub mod metadata;
 pub mod outbox;
 pub mod pool;

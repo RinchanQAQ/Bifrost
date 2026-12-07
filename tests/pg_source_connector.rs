@@ -7,7 +7,9 @@ use anyhow::{Result, ensure};
 use bifrost::config::{
     DbDriver, NodeConfig, PoolConfig, SecretString, TimeoutConfig, TlsConfig, TlsMode,
 };
+use bifrost::connectors::mysql55::MySql55Connector;
 use bifrost::connectors::postgres::PostgresConnector;
+use bifrost::connectors::postgres::lease::PgLease;
 use bifrost::connectors::postgres::outbox::{PgCaptureTable, PgMappedColumn, PgSourceScope};
 use bifrost::connectors::postgres::reader::PgReader;
 use bifrost::connectors::postgres::trigger::{PgTriggerManager, PgTriggerStatus};
@@ -18,10 +20,53 @@ use bifrost::core::row_payload::{
 };
 use bifrost::core::traits::DbConnector;
 use bifrost::poc::PocDbConfig;
+use mysql_async::prelude::Queryable;
 use sha2::{Digest, Sha256};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const APP_PASSWORD: &str = "bifrost-local-m3b-test";
+
+#[tokio::test]
+async fn lease_heartbeat_fails_closed_and_takeover_advances_mysql_epoch() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let table = f.simple_table("item").await?;
+        f.triggers()?.install(&table).await?;
+        let target = f.mysql().await?;
+        let mut old = PgLease::acquire(&f.source, &target, f.scope()).await?;
+        let reader = PgReader::new(&old, vec![table])?;
+        let old_epoch = old.context().lease_epoch.0;
+        ensure!(PgLease::acquire(&f.source, &target, f.scope()).await.is_err());
+        old.heartbeat().await?;
+        old.heartbeat().await?;
+        let db = f.source.connect_dedicated().await?;
+        let key = bifrost::connectors::postgres::pg_pipeline_advisory_lock_key(&f.database, "pg") as u64;
+        let pid: i32 = db.query_one(
+            "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid = $1
+               AND objid = $2 AND objsubid = 1 AND mode = 'ExclusiveLock' AND granted",
+            &[&((key >> 32) as u32), &(key as u32)],
+        ).await?.get(0);
+        ensure!(db.query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid]).await?.get::<_, bool>(0));
+        ensure!(old.heartbeat().await.is_err());
+        ensure!(reader.poll_pending(&mut old, 10).await.is_err());
+        let mut new = PgLease::acquire(&f.source, &target, f.scope()).await?;
+        ensure!(new.context().lease_epoch.0 == old_epoch + 1);
+        ensure!(new.holder_id() != old.holder_id());
+        let mut mysql = target.get_conn().await?;
+        let actual: (u64, String) = mysql.query_first("SELECT lease_epoch, holder_id FROM sync_pipeline_state").await?.unwrap();
+        ensure!(actual == (new.context().lease_epoch.0, new.holder_id().to_owned()));
+        let watermark = new.source_watermark().await?;
+        ensure!(watermark.max_event_id.is_none() && watermark.next_event_id == Some(1));
+        drop(new);
+        db.batch_execute(&format!(
+            "INSERT INTO public.item (id) VALUES (1); ALTER TABLE {}.sync_outbox ALTER COLUMN id RESTART WITH 1",
+            f.schema,
+        )).await?;
+        ensure!(PgLease::acquire(&f.source, &target, f.scope()).await.is_err());
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
 
 fn node(local: &PocDbConfig, database: &str, schema: &str, role: Option<&str>) -> NodeConfig {
     NodeConfig {
@@ -55,6 +100,8 @@ struct Fixture {
     schema: String,
     apply_role: String,
     business_role: String,
+    mysql_role: String,
+    mysql_started: bool,
 }
 
 impl Fixture {
@@ -71,6 +118,10 @@ impl Fixture {
         let schema = format!("{database}_sys");
         let apply_role = format!("{database}_apply");
         let business_role = format!("{database}_biz");
+        let mysql_role = format!(
+            "m3b{:013x}",
+            (milliseconds as u64 * 8192 + seq + u64::from(std::process::id())) & 0xf_ffff_ffff_ffff
+        );
         let admin = PostgresConnector::new(node(&local, &local.pg_database, &schema, None))?;
         let source = PostgresConnector::new(node(&local, &database, &schema, None))?;
         let fixture = Self {
@@ -81,6 +132,8 @@ impl Fixture {
             schema,
             apply_role,
             business_role,
+            mysql_role,
+            mysql_started: false,
         };
         if let Err(error) = fixture.setup().await {
             return fixture.finish(Err(error)).await;
@@ -120,6 +173,7 @@ impl Fixture {
     }
 
     async fn finish<T>(self, outcome: Result<T>) -> Result<T> {
+        let mysql_cleanup = self.drop_mysql().await;
         let cleanup: Result<()> = async {
             self.source.close().await?;
             let bootstrap = self.admin.connect_dedicated().await?;
@@ -138,7 +192,7 @@ impl Fixture {
             Ok(())
         }
         .await;
-        match (outcome, cleanup) {
+        match (outcome, cleanup.and(mysql_cleanup)) {
             (Ok(value), Ok(())) => Ok(value),
             (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(cleanup)) => {
@@ -154,6 +208,78 @@ impl Fixture {
             peer_node_id: "my".into(),
             source_generation: 7,
         }
+    }
+
+    async fn mysql(&mut self) -> Result<MySql55Connector> {
+        let root = self.local.mysql_root_pool();
+        let setup = async {
+            let mut conn = root.get_conn().await?;
+            let version: String = conn.query_first("SELECT VERSION()").await?.unwrap();
+            ensure!(version.starts_with("5.5.62"), "expected MySQL 5.5.62, found {version}");
+            self.mysql_started = true;
+            conn.query_drop(format!("CREATE DATABASE {}", self.database)).await?;
+            conn.query_drop(format!("CREATE USER '{}'@'%' IDENTIFIED BY '{APP_PASSWORD}'", self.mysql_role)).await?;
+            conn.query_drop(format!("GRANT SELECT, UPDATE ON {}.* TO '{}'@'%'", self.database, self.mysql_role)).await?;
+            conn.query_drop(format!(
+                "CREATE TABLE {}.sync_pipeline_state (
+                    pipeline_id VARBINARY(128) NOT NULL, source_node_id VARBINARY(128) NOT NULL,
+                    target_node_id VARBINARY(128) NOT NULL, source_generation BIGINT UNSIGNED NOT NULL,
+                    lease_epoch BIGINT UNSIGNED NOT NULL, holder_id VARBINARY(128) NOT NULL,
+                    event_id_high_watermark BIGINT UNSIGNED NOT NULL,
+                    PRIMARY KEY (pipeline_id, source_node_id)
+                ) ENGINE=InnoDB", self.database
+            )).await?;
+            conn.exec_drop(format!("INSERT INTO {}.sync_pipeline_state VALUES (?, 'pg', 'my', 7, 0, '', 0)", self.database),
+                (&self.database,)).await?;
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        let disconnected = root.disconnect().await;
+        setup?;
+        disconnected?;
+        let mut config = node(
+            &self.local,
+            &self.database,
+            &self.schema,
+            Some(&self.mysql_role),
+        );
+        config.driver = DbDriver::Mysql55;
+        config.host.clone_from(&self.local.mysql_host);
+        config.port = self.local.mysql_port;
+        config.schema = None;
+        config.timezone = Some("+00:00".into());
+        config.charset = Some("utf8mb4".into());
+        config.tls.mode = TlsMode::Disable;
+        let target = MySql55Connector::new(config)?;
+        target.connect().await?;
+        Ok(target)
+    }
+
+    async fn drop_mysql(&self) -> Result<()> {
+        if !self.mysql_started {
+            return Ok(());
+        }
+        let root = self.local.mysql_root_pool();
+        let cleanup = async {
+            let mut conn = root.get_conn().await?;
+            conn.query_drop(format!("DROP DATABASE IF EXISTS {}", self.database))
+                .await?;
+            let users: Option<u64> = conn
+                .exec_first(
+                    "SELECT COUNT(*) FROM mysql.user WHERE User = ? AND Host = '%'",
+                    (&self.mysql_role,),
+                )
+                .await?;
+            if users == Some(1) {
+                conn.query_drop(format!("DROP USER '{}'@'%'", self.mysql_role))
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let disconnected = root.disconnect().await;
+        cleanup?;
+        disconnected?;
+        Ok(())
     }
 
     fn triggers(&self) -> Result<PgTriggerManager> {
@@ -393,12 +519,14 @@ async fn trigger_protects_unknown_and_drifted_objects() -> Result<()> {
 
 #[tokio::test]
 async fn reader_revisits_late_ids_and_retries_and_resolves_primary_key_moves() -> Result<()> {
-    let f = Fixture::new().await?;
+    let mut f = Fixture::new().await?;
     let outcome =
         async {
             let table = f.simple_table("item").await?;
             f.triggers()?.install(&table).await?;
-            let reader = PgReader::new(f.source.clone(), f.scope(), vec![table])?;
+            let target = f.mysql().await?;
+            let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
+            let reader = PgReader::new(&lease, vec![table])?;
             let mut slow = f.source.connect_dedicated().await?;
             let fast = f.source.connect_dedicated().await?;
             let tx = slow.transaction().await?;
@@ -406,19 +534,19 @@ async fn reader_revisits_late_ids_and_retries_and_resolves_primary_key_moves() -
                 .await?;
             fast.batch_execute("INSERT INTO public.item VALUES (2, '\\x03')")
                 .await?;
-            let visible = reader.poll_pending(10).await?;
+            let visible = reader.poll_pending(&mut lease, 10).await?;
             ensure!(visible.len() == 1 && visible[0].event_id == 2);
             tx.commit().await?;
             fast.batch_execute(&format!(
             "UPDATE {}.sync_outbox SET next_attempt_at = NOW() + INTERVAL '1 day' WHERE id = 2; \
              UPDATE public.item SET id = 3 WHERE id = 1", f.schema,
         )).await?;
-            let events = reader.poll_pending(10).await?;
+            let events = reader.poll_pending(&mut lease, 10).await?;
             ensure!(events.iter().map(|event| event.event_id).eq([1, 3]));
-            let original = reader.resolve_event(&events[0]).await?;
+            let original = reader.resolve_event(&mut lease, &events[0]).await?;
             ensure!(original[0].change.pk_values == [SyncValue::I64(1)]);
             ensure!(original[0].change.values["data"] == SyncValue::Bytes(vec![1, 2]));
-            let changes = reader.resolve_event(&events[1]).await?;
+            let changes = reader.resolve_event(&mut lease, &events[1]).await?;
             ensure!(changes.len() == 2 && changes[0].change.op_type == OpType::Delete);
             ensure!(changes[0].change.pk_values == [SyncValue::I64(1)]);
             ensure!(changes[1].change.pk_values == [SyncValue::I64(3)]);
@@ -426,7 +554,7 @@ async fn reader_revisits_late_ids_and_retries_and_resolves_primary_key_moves() -
             ensure!(events[1].causality.as_ref().unwrap().keys[0].baseline["pg"].version == 1);
             let mut forged = events[0].clone();
             forged.origin_node_id = Some("my".into());
-            ensure!(reader.resolve_event(&forged).await.is_err());
+            ensure!(reader.resolve_event(&mut lease, &forged).await.is_err());
             Ok(())
         }
         .await;
@@ -436,31 +564,33 @@ async fn reader_revisits_late_ids_and_retries_and_resolves_primary_key_moves() -
 #[tokio::test]
 async fn reader_verifies_external_bytes_and_rejects_replacement_or_corrupt_evidence() -> Result<()>
 {
-    let f = Fixture::new().await?;
+    let mut f = Fixture::new().await?;
     let outcome = async {
         let table = f.simple_table("item").await?;
         f.triggers()?.install(&table).await?;
-        let reader = PgReader::new(f.source.clone(), f.scope(), vec![table])?;
+        let target = f.mysql().await?;
+        let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
+        let reader = PgReader::new(&lease, vec![table])?;
         let db = f.source.connect_dedicated().await?;
         let bytes = vec![0xf0_u8; 70_000];
         db.execute("INSERT INTO public.item VALUES (1, $1)", &[&bytes]).await?;
-        let events = reader.poll_pending(1).await?;
-        let changes = reader.resolve_event(&events[0]).await?;
+        let events = reader.poll_pending(&mut lease, 1).await?;
+        let changes = reader.resolve_event(&mut lease, &events[0]).await?;
         ensure!(changes[0].change.values["data"] == SyncValue::Bytes(bytes.clone()));
         db.batch_execute("UPDATE public.item SET data = data WHERE id = 1").await?;
-        ensure!(reader.resolve_event(&events[0]).await.is_err());
-        let current = reader.poll_pending(2).await?.pop().unwrap();
+        ensure!(reader.resolve_event(&mut lease, &events[0]).await.is_err());
+        let current = reader.poll_pending(&mut lease, 2).await?.pop().unwrap();
         db.batch_execute(
             "ALTER TABLE public.item DISABLE TRIGGER bifrost_capture_v1;
              UPDATE public.item SET data = set_byte(data, 105, 5) WHERE id = 1;
              ALTER TABLE public.item ENABLE ALWAYS TRIGGER bifrost_capture_v1",
         ).await?;
-        ensure!(reader.resolve_event(&current).await.is_err());
+        ensure!(reader.resolve_event(&mut lease, &current).await.is_err());
         db.batch_execute(&format!(
             "UPDATE {}.sync_outbox SET new_peer_baseline = set_byte(new_peer_baseline, 79, 0) WHERE id = 1",
             f.schema,
         )).await?;
-        ensure!(reader.poll_pending(1).await.is_err());
+        ensure!(reader.poll_pending(&mut lease, 1).await.is_err());
         Ok(())
     }.await;
     f.finish(outcome).await

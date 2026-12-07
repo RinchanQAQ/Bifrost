@@ -24,11 +24,11 @@ use crate::core::{
 };
 
 use super::{
-    PostgresConnector,
+    lease::PgLease,
     outbox::{MAX_INLINE_ROW, PgCaptureTable, PgSourceScope, ROW_STATE_TABLE, config_error},
     pool::run_pg,
     schema::{OUTBOX_TABLE, quote_pg_identifier, quote_qualified_pg_table},
-    trigger::{inspect_capture_relation, verify_outbox_owner},
+    trigger::inspect_capture_relation,
 };
 
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -47,18 +47,13 @@ const WIRE_BOUNDS: &[(&str, usize)] = &[
 
 #[derive(Clone)]
 pub struct PgReader {
-    connector: PostgresConnector,
+    schema: String,
     scope: PgSourceScope,
     tables: HashMap<String, PgCaptureTable>,
 }
 
 impl PgReader {
-    pub fn new(
-        connector: PostgresConnector,
-        scope: PgSourceScope,
-        tables: Vec<PgCaptureTable>,
-    ) -> SyncResult<Self> {
-        scope.validate()?;
+    pub fn new(lease: &PgLease, tables: Vec<PgCaptureTable>) -> SyncResult<Self> {
         let mut mappings = HashMap::new();
         for table in tables {
             table.validate()?;
@@ -72,23 +67,22 @@ impl PgReader {
             ));
         }
         Ok(Self {
-            connector,
-            scope,
+            schema: lease.managed_schema().to_owned(),
+            scope: lease.scope().clone(),
             tables: mappings,
         })
     }
 
     /// Reads visible pending events, including IDs lower than previously returned IDs.
-    pub async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>> {
-        let mut connection = self.connector.get_client().await?;
-        let timeout = self.connector.pool().query_timeout();
-        let tx = run_pg(
-            timeout,
-            "start PostgreSQL outbox poll",
-            connection.transaction(),
-        )
-        .await?;
-        self.verify_owner(&tx, timeout).await?;
+    pub async fn poll_pending(
+        &self,
+        lease: &mut PgLease,
+        limit: usize,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        self.verify_lease(lease)?;
+        let (tx, timeout) = lease
+            .source_transaction(IsolationLevel::ReadCommitted)
+            .await?;
         let outbox = self.outbox()?;
         let size = WIRE_BOUNDS
             .iter()
@@ -120,20 +114,13 @@ impl PgReader {
     /// Resolves the captured new image and, for a key move, the old key deletion.
     pub async fn resolve_event(
         &self,
+        lease: &mut PgLease,
         requested: &OutboxEvent,
     ) -> SyncResult<Vec<EventChangeMapping>> {
-        let mut connection = self.connector.get_client().await?;
-        let timeout = self.connector.pool().query_timeout();
-        let tx = run_pg(
-            timeout,
-            "start consistent PostgreSQL event read",
-            connection
-                .build_transaction()
-                .isolation_level(IsolationLevel::RepeatableRead)
-                .start(),
-        )
-        .await?;
-        self.verify_owner(&tx, timeout).await?;
+        self.verify_lease(lease)?;
+        let (tx, timeout) = lease
+            .source_transaction(IsolationLevel::RepeatableRead)
+            .await?;
         let event = self.load_event(&tx, timeout, requested.identity()).await?;
         if &event != requested {
             return Err(invalid(
@@ -223,21 +210,14 @@ impl PgReader {
     /// Stages verified chunks. The caller discards staged bytes on any error.
     pub async fn read_external_column(
         &self,
+        lease: &mut PgLease,
         request: &ExternalColumnRead,
         staging: &mut (dyn Write + Send),
     ) -> SyncResult<()> {
-        let mut connection = self.connector.get_client().await?;
-        let timeout = self.connector.pool().query_timeout();
-        let tx = run_pg(
-            timeout,
-            "start consistent PostgreSQL external read",
-            connection
-                .build_transaction()
-                .isolation_level(IsolationLevel::RepeatableRead)
-                .start(),
-        )
-        .await?;
-        self.verify_owner(&tx, timeout).await?;
+        self.verify_lease(lease)?;
+        let (tx, timeout) = lease
+            .source_transaction(IsolationLevel::RepeatableRead)
+            .await?;
         let event = self.load_event(&tx, timeout, request.event).await?;
         self.read_external_in(&tx, timeout, &event, request, staging)
             .await?;
@@ -496,7 +476,7 @@ impl PgReader {
     }
 
     fn schema(&self) -> &str {
-        self.connector.pool().managed_schema()
+        &self.schema
     }
 
     fn outbox(&self) -> SyncResult<String> {
@@ -511,8 +491,14 @@ impl PgReader {
         }
     }
 
-    async fn verify_owner(&self, tx: &Transaction<'_>, timeout: Duration) -> SyncResult<()> {
-        verify_outbox_owner(tx, timeout, self.schema(), &self.scope).await
+    fn verify_lease(&self, lease: &PgLease) -> SyncResult<()> {
+        if self.schema == lease.managed_schema() && &self.scope == lease.scope() {
+            Ok(())
+        } else {
+            Err(SyncError::LeaseLost(
+                "PostgreSQL reader has a different lease scope".into(),
+            ))
+        }
     }
 }
 
