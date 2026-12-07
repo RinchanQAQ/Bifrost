@@ -565,6 +565,11 @@ fn decode_side(
         return Err(invalid("invalid PostgreSQL local baseline version"));
     }
     let peer = decode_peer(table, peer, peer_row)?;
+    if let Some((_, evidence)) = &peer
+        && let Some(peer_row) = &evidence.row
+    {
+        validate_image_key(table, &key, peer_row)?;
+    }
     Ok(Some(CapturedSide {
         key,
         image,

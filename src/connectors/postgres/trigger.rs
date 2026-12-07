@@ -17,8 +17,8 @@ use super::outbox::{
 };
 use super::pool::run_pg;
 use super::schema::{
-    OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE, quote_pg_identifier,
-    quote_qualified_pg_table,
+    OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, TRIGGER_REGISTRY_TABLE,
+    quote_pg_identifier, quote_qualified_pg_table,
 };
 
 const TRIGGER_NAME: &str = "bifrost_capture_v1";
@@ -157,11 +157,13 @@ impl<'a> CaptureSpec<'a> {
         apply_role: &'a str,
     ) -> SyncResult<Self> {
         let relation = table.qualified_table()?;
+        let registry = quote_qualified_pg_table(managed_schema, TRIGGER_REGISTRY_TABLE)?;
         run_pg(
             timeout,
             "freeze writes and trigger DDL during capture maintenance",
             tx.batch_execute(&format!(
                 "SET LOCAL search_path = pg_catalog, pg_temp;
+                 LOCK TABLE ONLY {registry} IN SHARE ROW EXCLUSIVE MODE;
                  LOCK TABLE ONLY {relation} IN ACCESS EXCLUSIVE MODE"
             )),
         )
@@ -197,7 +199,7 @@ impl<'a> CaptureSpec<'a> {
             relation_shape: live.1,
             apply_role,
             apply_role_oid: role.get(0),
-            registry: quote_qualified_pg_table(managed_schema, TRIGGER_REGISTRY_TABLE)?,
+            registry,
             function_name,
             function,
         })
@@ -411,6 +413,8 @@ impl<'a> CaptureSpec<'a> {
         let outbox = quote_qualified_pg_table(self.managed_schema, OUTBOX_TABLE)?;
         let meta = quote_qualified_pg_table(self.managed_schema, OUTBOX_META_TABLE)?;
         let state = quote_qualified_pg_table(self.managed_schema, ROW_STATE_TABLE)?;
+        let owner = quote_qualified_pg_table(self.managed_schema, OUTBOX_OWNER_TABLE)?;
+        let inbound = quote_qualified_pg_table(self.managed_schema, PIPELINE_STATE_TABLE)?;
         let local = text_literal(&self.scope.source_node_id);
         let peer = text_literal(&self.scope.peer_node_id);
         let pipeline = text_literal(&self.scope.pipeline_id);
@@ -431,11 +435,16 @@ impl<'a> CaptureSpec<'a> {
                 previous_version bigint; snapshot_baseline bytea; snapshot_row bytea;
                 event_id bigint; active_generation numeric; captured_at timestamptz;
                 capture_origin text := {local};
+                should_capture boolean := true;
             BEGIN
                 IF TG_RELID <> {relation_oid}::oid OR TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' THEN
                     RAISE EXCEPTION 'Bifrost trigger invoked outside its registered relation';
                 END IF;
-                SELECT source_generation INTO active_generation FROM {meta} WHERE id = 1 FOR SHARE;
+                SELECT m.source_generation INTO active_generation
+                FROM {meta} m JOIN {owner} o ON o.id = m.id
+                WHERE m.id = 1 AND m.source_generation = o.source_generation
+                  AND o.pipeline_id = {pipeline} AND o.source_node_id = {local} AND o.peer_node_id = {peer}
+                FOR SHARE OF m, o;
                 IF active_generation IS DISTINCT FROM {generation}::numeric THEN
                     RAISE EXCEPTION 'Bifrost capture generation changed';
                 END IF;
@@ -448,13 +457,30 @@ impl<'a> CaptureSpec<'a> {
                        OR pg_current_xact_id_if_assigned() IS NULL THEN
                         RAISE EXCEPTION 'Bifrost sync login lacks valid transaction origin';
                     END IF;
-                    capture_origin := {peer};
-                    IF NOT (current_setting('bifrost.applying', true) IS DISTINCT FROM 'on') THEN
-                        RETURN NULL;
+                    PERFORM 1 FROM {inbound} f
+                    WHERE f.pipeline_id = {pipeline} AND f.source_node_id = {peer}
+                      AND f.target_node_id = {local} AND f.source_generation > 0
+                      AND f.source_generation::text = current_setting('bifrost.apply_generation', true)
+                      AND f.lease_epoch > 0 AND f.lease_epoch::text = current_setting('bifrost.apply_epoch', true)
+                      AND f.holder_id <> '' AND f.holder_id = current_setting('bifrost.apply_holder_id', true)
+                    FOR SHARE;
+                    IF NOT FOUND THEN
+                        RAISE EXCEPTION 'Bifrost sync login lacks the current incoming fence';
                     END IF;
+                    capture_origin := {peer};
+                    should_capture := current_setting('bifrost.applying', true) IS DISTINCT FROM 'on';
                 END IF;
                 IF TG_OP <> 'INSERT' THEN {old} END IF;
                 IF TG_OP <> 'DELETE' THEN {new} END IF;
+
+                IF NOT should_capture THEN
+                    -- A local version refers to the original local image. An inbound
+                    -- write can invalidate that image even when a large column is unchanged.
+                    UPDATE {state} s SET current_digest = NULL
+                    WHERE s.pipeline_id = {pipeline} AND s.table_name = {table_name}
+                      AND s.source_generation = active_generation AND s.key_payload IN (before_pk, after_pk);
+                    RETURN NULL;
+                END IF;
 
                 FOR key_bytes IN SELECT DISTINCT k FROM unnest(ARRAY[before_pk, after_pk]) AS keys(k)
                     WHERE k IS NOT NULL ORDER BY k

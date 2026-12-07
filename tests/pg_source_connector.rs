@@ -27,6 +27,12 @@ use sha2::{Digest, Sha256};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const APP_PASSWORD: &str = "bifrost-local-m3b-test";
+const APPLY_CONTEXT: &str = "
+    SET LOCAL bifrost.origin_node_id = 'my';
+    SET LOCAL bifrost.apply_generation = '11';
+    SET LOCAL bifrost.apply_epoch = '1';
+    SET LOCAL bifrost.apply_holder_id = 'fixture-peer';
+    SELECT set_config('bifrost.apply_txid', pg_current_xact_id()::text, true);";
 
 #[tokio::test]
 async fn lease_heartbeat_fails_closed_and_takeover_advances_mysql_epoch() -> Result<()> {
@@ -48,7 +54,20 @@ async fn lease_heartbeat_fails_closed_and_takeover_advances_mysql_epoch() -> Res
                AND objid = $2 AND objsubid = 1 AND mode = 'ExclusiveLock' AND granted",
             &[&((key >> 32) as u32), &(key as u32)],
         ).await?.get(0);
-        ensure!(db.query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid]).await?.get::<_, bool>(0));
+        let in_flight = old.while_held(
+            std::time::Duration::from_millis(10),
+            std::future::pending::<Result<(), SyncError>>(),
+        );
+        let terminate = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            db.query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid]).await
+        };
+        let (cancelled, terminated) = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            async { tokio::join!(in_flight, terminate) },
+        ).await?;
+        ensure!(terminated?.get::<_, bool>(0));
+        ensure!(cancelled.is_err());
         ensure!(old.heartbeat().await.is_err());
         ensure!(reader.poll_pending(&mut old, 10).await.is_err());
         let mut new = PgLease::acquire(&f.source, &target, f.scope()).await?;
@@ -171,6 +190,12 @@ impl Fixture {
             self.schema,
         ))
         .await?;
+        db.execute(
+            &format!("INSERT INTO {}.sync_pipeline_state
+                (pipeline_id, source_node_id, target_node_id, source_generation, lease_epoch, holder_id)
+                VALUES ($1, 'my', 'pg', 11, 1, 'fixture-peer')", self.schema),
+            &[&self.database],
+        ).await?;
         Ok(())
     }
 
@@ -555,18 +580,24 @@ async fn trigger_external_digest_origin_and_rollback() -> Result<()> {
         );
         tx.rollback().await?;
         let tx = writer.transaction().await?;
-        tx.batch_execute(
-            "SET LOCAL bifrost.origin_node_id = 'my';
-             SELECT set_config('bifrost.apply_txid', pg_current_xact_id()::text, true);
-             INSERT INTO public.item VALUES (2, NULL)",
-        )
-        .await?;
+        tx.batch_execute(APPLY_CONTEXT).await?;
+        ensure!(
+            tx.batch_execute(
+                "SET LOCAL bifrost.apply_epoch = '2'; INSERT INTO public.item VALUES (2, NULL)"
+            )
+            .await
+            .is_err()
+        );
+        tx.rollback().await?;
+        let tx = writer.transaction().await?;
+        tx.batch_execute(APPLY_CONTEXT).await?;
+        tx.batch_execute("INSERT INTO public.item VALUES (2, NULL)")
+            .await?;
         tx.commit().await?;
         let tx = writer.transaction().await?;
+        tx.batch_execute(APPLY_CONTEXT).await?;
         tx.batch_execute(
-            "SET LOCAL bifrost.origin_node_id = 'my';
-             SET LOCAL bifrost.applying = 'on';
-             SELECT set_config('bifrost.apply_txid', pg_current_xact_id()::text, true);
+            "SET LOCAL bifrost.applying = 'on';
              INSERT INTO public.item VALUES (3, NULL)",
         )
         .await?;
@@ -706,6 +737,13 @@ async fn reader_verifies_external_bytes_and_rejects_replacement_or_corrupt_evide
         let events = reader.poll_pending(&mut lease, 1).await?;
         let changes = reader.resolve_event(&mut lease, &events[0]).await?;
         ensure!(changes[0].change.values["data"] == SyncValue::Bytes(bytes.clone()));
+        let mut writer = f.app_connector(&f.apply_role)?.connect_dedicated().await?;
+        let tx = writer.transaction().await?;
+        tx.batch_execute(APPLY_CONTEXT).await?;
+        tx.batch_execute("SET LOCAL bifrost.applying = 'on'; UPDATE public.item SET data = data WHERE id = 1").await?;
+        tx.commit().await?;
+        ensure!(reader.poll_pending(&mut lease, 5).await?.len() == 1);
+        ensure!(reader.resolve_event(&mut lease, &events[0]).await.is_err());
         db.batch_execute("UPDATE public.item SET data = data WHERE id = 1").await?;
         ensure!(reader.resolve_event(&mut lease, &events[0]).await.is_err());
         let current = reader.poll_pending(&mut lease, 2).await?.pop().unwrap();
@@ -720,6 +758,62 @@ async fn reader_verifies_external_bytes_and_rejects_replacement_or_corrupt_evide
             f.schema,
         )).await?;
         ensure!(reader.poll_pending(&mut lease, 1).await.is_err());
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn reader_preserves_distinct_peer_wire_images_for_both_keys() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let table = f.simple_table("item").await?;
+        f.triggers()?.install(&table).await?;
+        let mysql = f.mysql().await?;
+        let mut lease = PgLease::acquire(&f.source, &mysql, f.scope()).await?;
+        let reader = PgReader::new(&lease, vec![table.clone()])?;
+        let db = f.source.connect_dedicated().await?;
+        db.batch_execute("INSERT INTO public.item (id) VALUES (1)").await?;
+        let mut expected = Vec::new();
+        for id in [1_i64, 2] {
+            let key = PkPayload::new(vec![PkComponent::I64(id)]).encode()?;
+            let wire = RowPayload::new(table.fingerprint, vec![
+                RowColumn { type_tag: RowTypeTag::I64, value: RowColumnValue::Inline(id.to_string().into_bytes()) },
+                RowColumn { type_tag: RowTypeTag::Bytes, value: RowColumnValue::Inline(vec![id as u8, 0xff]) },
+            ]).encode(RowPayloadLimits::UNBOUNDED)?;
+            let mut baseline = 11_u64.to_be_bytes().to_vec();
+            baseline.extend((40 + id as u64).to_be_bytes());
+            baseline.extend(table.fingerprint.0);
+            baseline.extend(Sha256::digest(&wire));
+            // Model the peer state persisted by the inbound apply transaction.
+            db.execute(&format!(
+                "INSERT INTO {}.sync_pg_row_state (pipeline_id, table_name, key_payload, source_generation,
+                    peer_baseline, peer_row_payload) VALUES ($1, 'item', $2, 7, $3, $4)
+                 ON CONFLICT (pipeline_id, table_name, key_payload)
+                 DO UPDATE SET peer_baseline = EXCLUDED.peer_baseline, peer_row_payload = EXCLUDED.peer_row_payload",
+                f.schema,
+            ), &[&f.database, &key, &baseline, &wire]).await?;
+            expected.push(wire);
+        }
+        db.batch_execute("UPDATE public.item SET id = 2 WHERE id = 1").await?;
+        let event = reader.poll_pending(&mut lease, 2).await?.pop().unwrap();
+        let keys = event.causality.as_ref().unwrap().keys.as_slice();
+        ensure!(keys.len() == 2);
+        for (index, (evidence, bytes)) in keys.iter().zip(&expected).enumerate() {
+            ensure!(evidence.baseline["my"].generation == 11);
+            ensure!(evidence.baseline["my"].version == 41 + index as u64);
+            let payload = evidence.peer_image.as_ref().unwrap().row.as_ref().unwrap();
+            ensure!(payload.wire_bytes() == Some(bytes.as_slice()));
+        }
+        db.batch_execute(&format!(
+            "UPDATE {}.sync_outbox SET new_peer_baseline = old_peer_baseline,
+                new_peer_row_payload = old_peer_row_payload WHERE id = 2", f.schema,
+        )).await?;
+        let wrong_key = reader.poll_pending(&mut lease, 2).await.unwrap_err();
+        ensure!(wrong_key.to_string().contains("does not contain its captured primary key"));
+        db.batch_execute(&format!("UPDATE {}.sync_outbox SET new_peer_row_payload = '\\x00' WHERE id = 2", f.schema)).await?;
+        let wrong_digest = reader.poll_pending(&mut lease, 2).await.unwrap_err();
+        ensure!(wrong_digest.to_string().contains("peer digest does not match"));
         Ok(())
     }.await;
     f.finish(outcome).await
