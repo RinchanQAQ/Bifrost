@@ -15,7 +15,7 @@ use bifrost::connectors::postgres::schema::{
 };
 use bifrost::connectors::postgres::{
     PEER_BASELINE_BYTES, PgApplierTableSpec, PgPoolManager, PgTargetApplier, PostgresConnector,
-    ROW_STATE_TABLE, decode_peer_baseline, encode_peer_baseline,
+    ROW_STATE_TABLE, decode_peer_baseline, encode_peer_baseline, encode_pk_hex,
 };
 use bifrost::core::conflict::{
     AuditKey, ConflictDetectType, ConflictPolicy, ConflictResolveType, EventCausality,
@@ -728,14 +728,39 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
         .await?;
 
     // Install a real AFTER INSERT OR UPDATE OR DELETE trigger mirroring B-track's trigger.rs contract:
-    // verifies all 6 SET LOCAL variables + sync_pipeline_state FOR SHARE before suppressing capture.
+    // verifies all 6 tx-level SET LOCAL variables + sync_pipeline_state FOR SHARE + all 4 row-level GUCs
+    // (apply_relation_oid, apply_op, apply_old_pk, apply_new_pk as exact PkPayload v1 lowercase hex),
+    // records observed per-DML GUC values, AND verifies cross-table/nested writes remain un-suppressed.
     let qschema = quote_pg_identifier(&fixture.schema)?;
     let qparents = quote_qualified_pg_table(&fixture.schema, "parents")?;
     let qpstate = quote_qualified_pg_table(&fixture.schema, PIPELINE_STATE_TABLE)?;
     let qlog = quote_qualified_pg_table(&fixture.schema, "capture_log")?;
+    let qtrace = quote_qualified_pg_table(&fixture.schema, "row_guc_trace")?;
 
     let trigger_ddl = format!(
         r#"
+        CREATE TABLE {qtrace} (
+            "seq" bigserial PRIMARY KEY,
+            "tg_op" text NOT NULL,
+            "rel_oid" text NOT NULL,
+            "apply_op" text NOT NULL,
+            "apply_old_pk" text NOT NULL,
+            "apply_new_pk" text NOT NULL
+        );
+
+        CREATE OR REPLACE FUNCTION {qschema}."encode_i64_pk_hex"(p_id bigint)
+        RETURNS text
+        LANGUAGE sql
+        IMMUTABLE
+        AS $$
+            SELECT encode(
+                '\x010101'::bytea
+                || int4send(octet_length(convert_to(p_id::text, 'UTF8')))
+                || convert_to(p_id::text, 'UTF8'),
+                'hex'
+            );
+        $$;
+
         CREATE OR REPLACE FUNCTION {qschema}."test_capture_parents"()
         RETURNS trigger
         LANGUAGE plpgsql
@@ -748,10 +773,16 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
             v_epoch text := NULLIF(current_setting('bifrost.apply_epoch', true), '');
             v_holder text := NULLIF(current_setting('bifrost.apply_holder_id', true), '');
             v_cur_xid text := pg_current_xact_id_if_assigned()::text;
+            v_rel_oid text := COALESCE(current_setting('bifrost.apply_relation_oid', true), '');
+            v_apply_op text := COALESCE(current_setting('bifrost.apply_op', true), '');
+            v_old_pk text := COALESCE(current_setting('bifrost.apply_old_pk', true), '');
+            v_new_pk text := COALESCE(current_setting('bifrost.apply_new_pk', true), '');
+            v_exp_old text := CASE WHEN TG_OP = 'INSERT' THEN '' ELSE {qschema}."encode_i64_pk_hex"(OLD."id") END;
+            v_exp_new text := CASE WHEN TG_OP = 'DELETE' THEN '' ELSE {qschema}."encode_i64_pk_hex"(NEW."id") END;
         BEGIN
-            IF v_applying = 'on' THEN
+            IF v_applying = 'on' AND v_rel_oid = (TG_RELID::bigint::text) THEN
                 IF v_origin IS NULL OR v_txid IS NULL OR v_gen IS NULL OR v_epoch IS NULL OR v_holder IS NULL THEN
-                    RAISE EXCEPTION 'incomplete bifrost SET LOCAL guard during apply';
+                    RAISE EXCEPTION 'incomplete bifrost tx SET LOCAL guard during apply';
                 END IF;
                 IF v_txid IS DISTINCT FROM v_cur_xid THEN
                     RAISE EXCEPTION 'apply_txid mismatch: % vs %', v_txid, v_cur_xid;
@@ -766,6 +797,23 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
                 FOR SHARE;
                 IF NOT FOUND THEN
                     RAISE EXCEPTION 'sync_pipeline_state fence mismatch inside trigger';
+                END IF;
+                IF v_apply_op IS DISTINCT FROM TG_OP THEN
+                    RAISE EXCEPTION 'bifrost.apply_op mismatch: % vs %', v_apply_op, TG_OP;
+                END IF;
+                IF v_old_pk IS DISTINCT FROM v_exp_old THEN
+                    RAISE EXCEPTION 'bifrost.apply_old_pk mismatch: % vs %', v_old_pk, v_exp_old;
+                END IF;
+                IF v_new_pk IS DISTINCT FROM v_exp_new THEN
+                    RAISE EXCEPTION 'bifrost.apply_new_pk mismatch: % vs %', v_new_pk, v_exp_new;
+                END IF;
+                INSERT INTO {qtrace} ("tg_op", "rel_oid", "apply_op", "apply_old_pk", "apply_new_pk")
+                VALUES (TG_OP, v_rel_oid, v_apply_op, v_old_pk, v_new_pk);
+                IF TG_TABLE_NAME = 'parents' AND TG_OP = 'INSERT' AND NEW."id" = 2 THEN
+                    -- Nested cross-table write while `bifrost.apply_relation_oid` authorizes `parents`:
+                    -- `children`'s trigger MUST NOT suppress this side-effect because TG_RELID <> apply_relation_oid.
+                    INSERT INTO {qschema}."children" ("id", "parent_id", "note", "tag")
+                    VALUES (888, 2, 'nested-side-effect', 'must-capture');
                 END IF;
                 RETURN NULL;
             END IF;
@@ -784,6 +832,20 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
     let pg_client = fixture.pool.get_client_with_reconnect().await?;
     pg_client.batch_execute(&trigger_ddl).await?;
 
+    // Cross-table/nested guard check: attach trigger onto `children` too, asserting a child write
+    // invoked while parents row GUC is active would NOT be suppressed (relation_oid mismatch).
+    let qchildren = quote_qualified_pg_table(&fixture.schema, "children")?;
+    pg_client
+        .batch_execute(&format!(
+            r#"
+            CREATE TRIGGER "tr_capture_children"
+            AFTER INSERT OR UPDATE OR DELETE ON {qchildren}
+            FOR EACH ROW
+            EXECUTE FUNCTION {qschema}."test_capture_parents"();
+            "#
+        ))
+        .await?;
+
     // Normal business write fires local capture trigger (+1).
     pg_client
         .execute(
@@ -799,7 +861,8 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
         .get(0);
     assert_eq!(log_cnt_before, 1);
 
-    // Inbound apply succeeds and trigger suppresses local capture via verified 6 SET LOCAL vars!
+    // Inbound batch exercises INSERT(id=2), UPDATE(id=1), and DELETE(id=2),
+    // verifying exact row-level GUC values at each step.
     let scope = EventScope {
         pipeline_id: pipeline_id.into(),
         source_node_id: source_node.into(),
@@ -809,7 +872,7 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
         scope: scope.clone(),
         lease_epoch: LeaseEpoch(2),
     };
-    let ev1 = make_one_way_event(
+    let ev_ins_p2 = make_one_way_event(
         &scope,
         10,
         "parents",
@@ -817,41 +880,162 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
         None,
         Some(single_pk(2)),
     );
+    let ev_upd_p1 = make_one_way_event(
+        &scope,
+        11,
+        "parents",
+        OpType::Update,
+        Some(single_pk(1)),
+        Some(single_pk(1)),
+    );
     let b1 = ApplyBatch::new(
         scope.clone(),
-        vec![ev1],
-        vec![mapping(
-            "parents",
-            single_pk(2),
-            parent_change(OpType::Insert, 2, "replicated-row", 20),
-            vec![10],
-        )],
+        vec![ev_ins_p2, ev_upd_p1],
+        vec![
+            mapping(
+                "parents",
+                single_pk(2),
+                parent_change(OpType::Insert, 2, "replicated-row", 20),
+                vec![10],
+            ),
+            mapping(
+                "parents",
+                single_pk(1),
+                parent_change(OpType::Update, 1, "updated-local-row", 99),
+                vec![11],
+            ),
+        ],
     )?;
     let r1 = applier.apply_one_way_fenced(&ctx, &b1).await?;
-    assert_eq!(r1.high_watermark(), 10);
+    assert_eq!(r1.high_watermark(), 11);
 
-    let log_cnt_after: i64 = pg_client
-        .query_one(&format!("SELECT COUNT(*) FROM {qlog}"), &[])
-        .await?
-        .get(0);
-    assert_eq!(
-        log_cnt_after, 1,
-        "inbound apply fired local capture trigger!"
-    );
-
-    // Confirm SET LOCAL did not leak across pooled connection reuse.
-    let reused = fixture.pool.get_client_with_reconnect().await?;
-    let leaked: Option<String> = reused
-        .query_one(
-            "SELECT NULLIF(current_setting('bifrost.applying', true), '')",
+    // Confirm nested child write during parents INSERT was captured (not suppressed) and clean it before deleting parent 2.
+    let captured_rows: Vec<i64> = pg_client
+        .query(
+            &format!("SELECT \"row_id\" FROM {qlog} ORDER BY \"seq\" ASC"),
             &[],
         )
         .await?
-        .get(0);
-    assert!(
-        leaked.is_none(),
-        "SET LOCAL bifrost.applying leaked onto pool connection: {leaked:?}"
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        captured_rows,
+        vec![1, 888],
+        "expected initial normal SQL (1) plus nested cross-table side effect (888), with parents (2, 1) suppressed"
     );
+    pg_client
+        .execute(&format!("DELETE FROM {qchildren} WHERE \"id\" = 888"), &[])
+        .await?;
+
+    let ev_del_p2 = make_one_way_event(
+        &scope,
+        12,
+        "parents",
+        OpType::Delete,
+        Some(single_pk(2)),
+        None,
+    );
+    let b_del = ApplyBatch::new(
+        scope.clone(),
+        vec![ev_del_p2],
+        vec![mapping(
+            "parents",
+            single_pk(2),
+            parent_change(OpType::Delete, 2, "", 0),
+            vec![12],
+        )],
+    )?;
+    let r_del = applier.apply_one_way_fenced(&ctx, &b_del).await?;
+    assert_eq!(r_del.high_watermark(), 12);
+
+    let captured_after: Vec<i64> = pg_client
+        .query(
+            &format!("SELECT \"row_id\" FROM {qlog} ORDER BY \"seq\" ASC"),
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        captured_after,
+        vec![1, 888, 888],
+        "inbound DELETE(2) must be suppressed while manual child cleanup (888) is captured!"
+    );
+
+    let parent_oid: String = pg_client
+        .query_one(
+            "SELECT c.oid::bigint::text
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relname = 'parents'",
+            &[&fixture.schema],
+        )
+        .await?
+        .get(0);
+    let trace_rows = pg_client
+        .query(
+            &format!(
+                "SELECT \"tg_op\", \"rel_oid\", \"apply_op\", \"apply_old_pk\", \"apply_new_pk\"
+                 FROM {qtrace} ORDER BY \"seq\" ASC"
+            ),
+            &[],
+        )
+        .await?;
+    let hex1 = encode_pk_hex(&single_pk(1).encode()?);
+    let hex2 = encode_pk_hex(&single_pk(2).encode()?);
+    let observed: Vec<(String, String, String, String, String)> = trace_rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            (
+                "UPDATE".into(),
+                parent_oid.clone(),
+                "UPDATE".into(),
+                hex1.clone(),
+                hex1
+            ),
+            (
+                "INSERT".into(),
+                parent_oid.clone(),
+                "INSERT".into(),
+                "".into(),
+                hex2.clone()
+            ),
+            (
+                "DELETE".into(),
+                parent_oid,
+                "DELETE".into(),
+                hex2,
+                "".into()
+            ),
+        ]
+    );
+
+    // Confirm none of the 10 tx/row GUCs leak across pooled connection reuse.
+    let reused = fixture.pool.get_client_with_reconnect().await?;
+    let leaked_row = reused
+        .query_one(
+            "SELECT
+                NULLIF(current_setting('bifrost.applying', true), ''),
+                NULLIF(current_setting('bifrost.apply_relation_oid', true), ''),
+                NULLIF(current_setting('bifrost.apply_op', true), ''),
+                NULLIF(current_setting('bifrost.apply_old_pk', true), ''),
+                NULLIF(current_setting('bifrost.apply_new_pk', true), '')",
+            &[],
+        )
+        .await?;
+    for idx in 0..5 {
+        let leaked: Option<String> = leaked_row.get(idx);
+        assert!(
+            leaked.is_none(),
+            "SET LOCAL guard column {idx} leaked onto pool connection: {leaked:?}"
+        );
+    }
 
     // Atomic mid-batch rollback test: event 20 inserts parent 3 (valid), event 21 inserts child referencing
     // non-existent parent 99999 (FK failure). Entire tx must roll back cleanly.
@@ -923,7 +1107,7 @@ async fn set_local_trigger_loop_suppression_atomic_rollback_and_dead_letter() ->
             .await?
             .unwrap()
             .event_id_high_watermark,
-        10
+        12
     );
 
     // Dead-letter persistence and retry increment on same event.
@@ -1398,7 +1582,7 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             )],
         )?,
         policy_version: 5,
-        policies: BTreeMap::from([("parents".into(), fast_policy)]),
+        policies: BTreeMap::from([("parents".into(), fast_policy.clone())]),
     };
     let re = applier
         .apply_bidirectional_fenced(&bidi_ctx, &batch_e, None)
@@ -1418,6 +1602,244 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
     assert_eq!(dec_e.1, 2);
     assert_eq!(dec_e.3, PeerImageEvidence::tombstone_digest());
     assert!(rs_e.get::<_, Option<Vec<u8>>>(2).is_none());
+
+    // Subcase F: Bidirectional PK migration 10 -> 20 cleanly converges with tombstone on old key.
+    seed_row(10, "before_move", 30, 1).await?;
+
+    // Install intra-transaction check triggers on sync_pg_row_state + parents to prove:
+    // 1) per-row GUCs are strictly cleared to '' before sync_pg_row_state upsert runs, AND
+    // 2) bidirectional PK migration (old_pk=10 -> new_pk=20) sets DELETE then INSERT row GUCs,
+    //    writes peer tombstone + NULL wire for old_pk (preserving local_version=1), and writes peer image for new_pk!
+    let qschema = quote_pg_identifier(&fixture.schema)?;
+    pg_client
+        .batch_execute(&format!(
+            r#"
+            CREATE OR REPLACE FUNCTION {qschema}."assert_row_gucs_cleared_after_dml"()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                IF COALESCE(current_setting('bifrost.apply_relation_oid', true), '') <> ''
+                   OR COALESCE(current_setting('bifrost.apply_op', true), '') <> ''
+                   OR COALESCE(current_setting('bifrost.apply_old_pk', true), '') <> ''
+                   OR COALESCE(current_setting('bifrost.apply_new_pk', true), '') <> '' THEN
+                    RAISE EXCEPTION 'row-level SET LOCAL apply GUCs were not cleared to empty string after DML!';
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+
+            CREATE TRIGGER "tr_assert_row_gucs_cleared"
+            BEFORE INSERT OR UPDATE ON {qrow_state}
+            FOR EACH ROW
+            EXECUTE FUNCTION {qschema}."assert_row_gucs_cleared_after_dml"();
+
+            CREATE TABLE {qschema}."bidi_pk_move_guc_trace" (
+                "seq" bigserial PRIMARY KEY,
+                "tg_op" text NOT NULL,
+                "old_pk" text NOT NULL,
+                "new_pk" text NOT NULL
+            );
+
+            CREATE OR REPLACE FUNCTION {qschema}."record_bidi_pk_move_guc"()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                INSERT INTO {qschema}."bidi_pk_move_guc_trace" ("tg_op", "old_pk", "new_pk")
+                VALUES (
+                    TG_OP,
+                    COALESCE(current_setting('bifrost.apply_old_pk', true), ''),
+                    COALESCE(current_setting('bifrost.apply_new_pk', true), '')
+                );
+                RETURN NULL;
+            END;
+            $$;
+
+            CREATE TRIGGER "tr_record_bidi_pk_move_guc"
+            AFTER INSERT OR UPDATE OR DELETE ON {qparents}
+            FOR EACH ROW
+            EXECUTE FUNCTION {qschema}."record_bidi_pk_move_guc"();
+            "#
+        ))
+        .await?;
+    let old_row_10 = parent_row_payload(10, "shared_base", 10)?;
+    let new_row_20 = parent_row_payload(20, "after_move", 31)?;
+    let expected_new_digest = new_row_20.digest(RowPayloadLimits::UNBOUNDED)?;
+    let move_ev = OutboxEvent {
+        event_id: 106,
+        source_generation: scope.source_generation,
+        origin_node_id: Some(scope.source_node_id.clone()),
+        table_name: "parents".into(),
+        op_type: OpType::Update,
+        old_pk: Some(single_pk(10)),
+        new_pk: Some(single_pk(20)),
+        old_row_payload: Some(old_row_10.clone()),
+        new_row_payload: Some(new_row_20),
+        causality: Some(EventCausality {
+            keys: vec![
+                KeyVersionEvidence {
+                    key: single_pk(10),
+                    baseline: BTreeMap::from([
+                        (
+                            scope.source_node_id.clone(),
+                            RowVersion {
+                                generation: scope.source_generation,
+                                version: 1,
+                            },
+                        ),
+                        (
+                            pg_node.to_owned(),
+                            RowVersion {
+                                generation: pg_gen,
+                                version: 1,
+                            },
+                        ),
+                    ]),
+                    peer_image: Some(PeerImageEvidence {
+                        mapping_fingerprint: fp,
+                        image_digest: old_row_10.digest(RowPayloadLimits::UNBOUNDED)?,
+                        row: Some(old_row_10),
+                        absent_proof: None,
+                    }),
+                    new_version: 2,
+                },
+                KeyVersionEvidence {
+                    key: single_pk(20),
+                    baseline: BTreeMap::from([
+                        (
+                            scope.source_node_id.clone(),
+                            RowVersion {
+                                generation: scope.source_generation,
+                                version: 1,
+                            },
+                        ),
+                        (
+                            pg_node.to_owned(),
+                            RowVersion {
+                                generation: pg_gen,
+                                version: 1,
+                            },
+                        ),
+                    ]),
+                    peer_image: Some(PeerImageEvidence {
+                        mapping_fingerprint: fp,
+                        image_digest: PeerImageEvidence::tombstone_digest(),
+                        row: None,
+                        absent_proof: None,
+                    }),
+                    new_version: 2,
+                },
+            ],
+            changed_columns: vec![0, 1, 2],
+        }),
+        created_at: Utc::now(),
+    };
+    let batch_f = BidirectionalApplyBatch {
+        batch: ApplyBatch::new(
+            scope.clone(),
+            vec![move_ev],
+            vec![
+                mapping(
+                    "parents",
+                    single_pk(10),
+                    parent_change(OpType::Delete, 10, "", 0),
+                    vec![106],
+                ),
+                mapping(
+                    "parents",
+                    single_pk(20),
+                    parent_change(OpType::Insert, 20, "after_move", 31),
+                    vec![106],
+                ),
+            ],
+        )?,
+        policy_version: 6,
+        policies: BTreeMap::from([("parents".into(), fast_policy)]),
+    };
+    let rf = applier
+        .apply_bidirectional_fenced(&bidi_ctx, &batch_f, None)
+        .await?;
+    assert_eq!(rf.ackable_event_ids(), &[106]);
+    assert!(rf.held_conflict_event_ids().is_empty());
+
+    let old_cnt: i64 = pg_client
+        .query_one(
+            &format!("SELECT COUNT(*) FROM {qparents} WHERE \"id\" = 10"),
+            &[],
+        )
+        .await?
+        .get(0);
+    let new_name: String = pg_client
+        .query_one(
+            &format!("SELECT \"name\" FROM {qparents} WHERE \"id\" = 20"),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(old_cnt, 0);
+    assert_eq!(new_name, "after_move");
+
+    let rs_old = pg_client
+        .query_one(
+            &format!(
+                "SELECT \"local_version\", \"current_digest\", \"peer_baseline\", \"peer_row_payload\"
+                 FROM {qrow_state} WHERE \"pipeline_id\" = $1 AND \"key_payload\" = $2"
+            ),
+            &[&pipeline_id, &single_pk(10).encode()?.as_slice()],
+        )
+        .await?;
+    assert_eq!(
+        rs_old.get::<_, Option<i64>>(0),
+        Some(1),
+        "PK move old key must preserve local_version"
+    );
+    assert!(rs_old.get::<_, Option<Vec<u8>>>(1).is_none());
+    let dec_old = decode_peer_baseline(&rs_old.get::<_, Vec<u8>>(2))?;
+    assert_eq!(dec_old.3, PeerImageEvidence::tombstone_digest());
+    assert!(rs_old.get::<_, Option<Vec<u8>>>(3).is_none());
+
+    let rs_new = pg_client
+        .query_one(
+            &format!(
+                "SELECT \"current_digest\", \"peer_baseline\", \"peer_row_payload\"
+                 FROM {qrow_state} WHERE \"pipeline_id\" = $1 AND \"key_payload\" = $2"
+            ),
+            &[&pipeline_id, &single_pk(20).encode()?.as_slice()],
+        )
+        .await?;
+    assert!(rs_new.get::<_, Option<Vec<u8>>>(0).is_none());
+    let dec_new = decode_peer_baseline(&rs_new.get::<_, Vec<u8>>(1))?;
+    assert_eq!((dec_new.1, dec_new.3), (2, expected_new_digest));
+    assert!(rs_new.get::<_, Option<Vec<u8>>>(2).is_some());
+
+    let move_traces = pg_client
+        .query(
+            &format!(
+                "SELECT \"tg_op\", \"old_pk\", \"new_pk\" FROM {qschema}.\"bidi_pk_move_guc_trace\" ORDER BY \"seq\" ASC"
+            ),
+            &[],
+        )
+        .await?;
+    let move_obs: Vec<(String, String, String)> = move_traces
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        move_obs,
+        vec![
+            (
+                "DELETE".into(),
+                encode_pk_hex(&single_pk(10).encode()?),
+                "".into()
+            ),
+            (
+                "INSERT".into(),
+                "".into(),
+                encode_pk_hex(&single_pk(20).encode()?)
+            ),
+        ]
+    );
 
     fixture.cleanup().await?;
     Ok(())

@@ -16,7 +16,8 @@ use crate::core::traits::DbConnector;
 
 pub use self::applier::{
     PEER_BASELINE_BYTES, PgApplierColumnSpec, PgApplierTableSpec, PgApplyReceipt, PgTargetApplier,
-    ROW_STATE_TABLE, decode_peer_baseline, encode_peer_baseline, sync_pg_row_state_ddl,
+    ROW_STATE_TABLE, decode_peer_baseline, encode_peer_baseline, encode_pk_hex,
+    sync_pg_row_state_ddl,
 };
 pub use self::cleanup::{
     CleanupTargetEndpoint, MySqlEndpointIdentity, PgCoordinatedCleanup, PgEndpointIdentity,

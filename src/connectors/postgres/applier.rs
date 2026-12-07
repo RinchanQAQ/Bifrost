@@ -38,9 +38,18 @@ use super::schema::{
 /// Schema & CHECK constraints match B-track `trigger.rs` identically.
 pub const ROW_STATE_TABLE: &str = "sync_pg_row_state";
 
-/// Fixed binary size of `sync_pg_row_state.peer_baseline`:
-/// `peer_generation (8B BE) || peer_version (8B BE) || mapping_fingerprint (32B) || peer_image_digest (32B)`.
+/// Expected fixed length in bytes of `sync_pg_row_state.peer_baseline`.
 pub const PEER_BASELINE_BYTES: usize = 80;
+
+/// Encodes canonical `PkPayload v1` bytes as lowercase hexadecimal for row-level GUC matching.
+pub fn encode_pk_hex(encoded_pk: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(encoded_pk.len() * 2);
+    for b in encoded_pk {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Returns the canonical DDL for `{schema}.sync_pg_row_state` aligned byte-for-byte with B-track `trigger.rs`.
 pub fn sync_pg_row_state_ddl(schema_name: &str) -> SyncResult<String> {
@@ -834,6 +843,7 @@ impl PgTargetApplier {
 
         let mut deleted_rows: u64 = 0;
         let mut upserted_rows: u64 = 0;
+        let mut oid_cache: HashMap<(String, String), String> = HashMap::new();
 
         // Pass A: DELETEs in reverse topological order (children before parents).
         for src_tbl in self.topo_order.iter().rev() {
@@ -841,6 +851,15 @@ impl PgTargetApplier {
                 continue;
             };
             let spec = &self.tables_by_source[src_tbl];
+            let relation_oid = lookup_pg_relation_oid_cached_in_tx(
+                tx,
+                deadline,
+                &mut oid_cache,
+                &spec.target_schema,
+                &spec.target_table,
+            )
+            .await?;
+            let exists_sql = build_pg_exists_for_update_sql(spec)?;
             let sql = build_pg_delete_sql(spec)?;
             let pk_cols = spec.pk_column_specs()?;
             for change in deletes.values() {
@@ -850,6 +869,8 @@ impl PgTargetApplier {
                         spec.target_schema, spec.target_table
                     )));
                 }
+                let pk_v1 = encode_target_pk_v1(spec, &change.pk_values)?;
+                let old_pk_hex = encode_pk_hex(&pk_v1);
                 let params: Vec<PgParamValue> = change
                     .pk_values
                     .iter()
@@ -858,34 +879,126 @@ impl PgTargetApplier {
                     .collect::<SyncResult<Vec<_>>>()?;
                 let refs: Vec<&(dyn ToSql + Sync)> =
                     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-                let count = run_pg(
+
+                // Lock target row FOR UPDATE before setting row-level GUC scope and executing DELETE.
+                let _ = run_pg(
+                    deadline,
+                    "lock target business row FOR UPDATE before DELETE",
+                    tx.query_opt(&exists_sql, &refs),
+                )
+                .await?;
+
+                set_row_dml_guards_in_tx(tx, deadline, &relation_oid, "DELETE", &old_pk_hex, "")
+                    .await?;
+                let exec_res = run_pg(
                     deadline,
                     "execute PG parameterized DELETE",
                     tx.execute(&sql, &refs),
                 )
-                .await?;
+                .await;
+                let clear_res = clear_row_dml_guards_in_tx(tx, deadline).await;
+                let count = exec_res?;
+                clear_res?;
                 deleted_rows = deleted_rows.saturating_add(count);
             }
         }
 
-        // Pass B: INSERT ... ON CONFLICT DO UPDATE in forward topological order (parents before children).
+        // Pass B: INSERT or UPDATE in forward topological order (parents before children).
+        // Each row checks live existence under `FOR UPDATE` so `bifrost.apply_op` / `apply_old_pk` /
+        // `apply_new_pk` match `TG_OP` (`'INSERT'` vs `'UPDATE'`) without ambiguous conflict triggers.
         for src_tbl in &self.topo_order {
             let Some(upserts) = by_table_upserts.get(src_tbl.as_str()) else {
                 continue;
             };
             let spec = &self.tables_by_source[src_tbl];
-            let sql = build_pg_upsert_sql(spec)?;
+            let relation_oid = lookup_pg_relation_oid_cached_in_tx(
+                tx,
+                deadline,
+                &mut oid_cache,
+                &spec.target_schema,
+                &spec.target_table,
+            )
+            .await?;
+            let exists_sql = build_pg_exists_for_update_sql(spec)?;
+            let insert_sql = build_pg_insert_sql(spec)?;
+            let update_sql_opt = build_pg_update_sql(spec)?;
+            let pk_cols = spec.pk_column_specs()?;
             for change in upserts.values() {
-                let params = build_upsert_params(spec, change)?;
-                let refs: Vec<&(dyn ToSql + Sync)> =
-                    params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-                let count = run_pg(
+                if change.pk_values.len() != pk_cols.len() {
+                    return Err(SyncError::DataConversionError(format!(
+                        "UPSERT for {}.{} PK cardinality mismatch",
+                        spec.target_schema, spec.target_table
+                    )));
+                }
+                let pk_v1 = encode_target_pk_v1(spec, &change.pk_values)?;
+                let new_pk_hex = encode_pk_hex(&pk_v1);
+                let pk_params: Vec<PgParamValue> = change
+                    .pk_values
+                    .iter()
+                    .zip(pk_cols.iter())
+                    .map(|(v, col)| sync_value_to_pg_param(v, &col.udt_name))
+                    .collect::<SyncResult<Vec<_>>>()?;
+                let pk_refs: Vec<&(dyn ToSql + Sync)> =
+                    pk_params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                let row_exists = run_pg(
                     deadline,
-                    "execute PG parameterized UPSERT",
-                    tx.execute(&sql, &refs),
+                    "lock target business row FOR UPDATE before INSERT/UPDATE",
+                    tx.query_opt(&exists_sql, &pk_refs),
                 )
-                .await?;
-                upserted_rows = upserted_rows.saturating_add(count);
+                .await?
+                .is_some();
+
+                if row_exists {
+                    let Some(ref update_sql) = update_sql_opt else {
+                        upserted_rows = upserted_rows.saturating_add(1);
+                        continue;
+                    };
+                    let params = build_update_params(spec, change)?;
+                    let refs: Vec<&(dyn ToSql + Sync)> =
+                        params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                    set_row_dml_guards_in_tx(
+                        tx,
+                        deadline,
+                        &relation_oid,
+                        "UPDATE",
+                        &new_pk_hex,
+                        &new_pk_hex,
+                    )
+                    .await?;
+                    let exec_res = run_pg(
+                        deadline,
+                        "execute PG parameterized UPDATE",
+                        tx.execute(update_sql, &refs),
+                    )
+                    .await;
+                    let clear_res = clear_row_dml_guards_in_tx(tx, deadline).await;
+                    let count = exec_res?;
+                    clear_res?;
+                    upserted_rows = upserted_rows.saturating_add(count);
+                } else {
+                    let params = build_upsert_params(spec, change)?;
+                    let refs: Vec<&(dyn ToSql + Sync)> =
+                        params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                    set_row_dml_guards_in_tx(
+                        tx,
+                        deadline,
+                        &relation_oid,
+                        "INSERT",
+                        "",
+                        &new_pk_hex,
+                    )
+                    .await?;
+                    let exec_res = run_pg(
+                        deadline,
+                        "execute PG parameterized INSERT",
+                        tx.execute(&insert_sql, &refs),
+                    )
+                    .await;
+                    let clear_res = clear_row_dml_guards_in_tx(tx, deadline).await;
+                    let count = exec_res?;
+                    clear_res?;
+                    upserted_rows = upserted_rows.saturating_add(count);
+                }
             }
         }
 
@@ -1807,6 +1920,10 @@ async fn set_and_verify_apply_guards_in_tx(
         ("bifrost.apply_generation", gen_str.as_str()),
         ("bifrost.apply_epoch", epoch_str.as_str()),
         ("bifrost.apply_holder_id", apply_holder_id),
+        ("bifrost.apply_relation_oid", ""),
+        ("bifrost.apply_op", ""),
+        ("bifrost.apply_old_pk", ""),
+        ("bifrost.apply_new_pk", ""),
     ] {
         run_pg(
             deadline,
@@ -1854,6 +1971,191 @@ async fn set_and_verify_apply_guards_in_tx(
         ));
     }
     Ok(())
+}
+
+async fn lookup_pg_relation_oid_cached_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    cache: &mut HashMap<(String, String), String>,
+    schema_name: &str,
+    table_name: &str,
+) -> SyncResult<String> {
+    if let Some(oid) = cache.get(&(schema_name.to_owned(), table_name.to_owned())) {
+        return Ok(oid.clone());
+    }
+    let row = run_pg(
+        deadline,
+        "lookup target relation pg_class.oid in apply tx",
+        tx.query_opt(
+            "SELECT c.oid::bigint::text
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema_name, &table_name],
+        ),
+    )
+    .await?
+    .ok_or_else(|| {
+        SyncError::SchemaMismatch(format!(
+            "target relation {schema_name:?}.{table_name:?} not found in pg_class"
+        ))
+    })?;
+    let oid: String = row.get(0);
+    cache.insert((schema_name.to_owned(), table_name.to_owned()), oid.clone());
+    Ok(oid)
+}
+
+async fn set_row_dml_guards_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    relation_oid: &str,
+    op: &str,
+    old_pk_hex: &str,
+    new_pk_hex: &str,
+) -> SyncResult<()> {
+    run_pg(
+        deadline,
+        "set per-DML bifrost row apply guards",
+        tx.execute(
+            "SELECT set_config('bifrost.apply_relation_oid', $1, true),
+                    set_config('bifrost.apply_op', $2, true),
+                    set_config('bifrost.apply_old_pk', $3, true),
+                    set_config('bifrost.apply_new_pk', $4, true)",
+            &[&relation_oid, &op, &old_pk_hex, &new_pk_hex],
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn clear_row_dml_guards_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+) -> SyncResult<()> {
+    set_row_dml_guards_in_tx(tx, deadline, "", "", "", "").await
+}
+
+fn encode_target_pk_v1(spec: &PgApplierTableSpec, pk_values: &[SyncValue]) -> SyncResult<Vec<u8>> {
+    use crate::core::models::{PkComponent, PkPayload};
+
+    let pk_cols = spec.pk_column_specs()?;
+    if pk_values.len() != pk_cols.len() {
+        return Err(SyncError::DataConversionError(format!(
+            "PK cardinality mismatch for {}.{}: expected {}, got {}",
+            spec.target_schema,
+            spec.target_table,
+            pk_cols.len(),
+            pk_values.len()
+        )));
+    }
+    let mut components = Vec::with_capacity(pk_cols.len());
+    for (val, col) in pk_values.iter().zip(pk_cols.iter()) {
+        let comp = match col.type_tag {
+            RowTypeTag::I64 => match val {
+                SyncValue::I64(v) => PkComponent::I64(*v),
+                SyncValue::U64(v) => PkComponent::I64(i64::try_from(*v).map_err(|_| {
+                    SyncError::DataConversionError(format!(
+                        "PK column {:?} U64({v}) overflows signed PG bigint",
+                        col.name
+                    ))
+                })?),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects I64, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::U64 => match val {
+                SyncValue::U64(v) => PkComponent::U64(*v),
+                SyncValue::I64(v) if *v >= 0 => PkComponent::U64(*v as u64),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects U64, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::Text => match val {
+                SyncValue::String(s) => PkComponent::Utf8String(s.clone()),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects Text, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::Bytes => match val {
+                SyncValue::Bytes(b) => PkComponent::Bytes(b.clone()),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects Bytes, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::Date => match val {
+                SyncValue::NaiveDate(d) => PkComponent::Date(d.format("%Y-%m-%d").to_string()),
+                SyncValue::String(s) => PkComponent::Date(s.clone()),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects Date, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::DateTime => match val {
+                SyncValue::NaiveDateTime(dt) => {
+                    PkComponent::DateTime(dt.format("%Y-%m-%d %H:%M:%S%.f").to_string())
+                }
+                SyncValue::String(s) => PkComponent::DateTime(s.clone()),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects DateTime, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::Timestamp => match val {
+                SyncValue::DateTime(dt) => {
+                    let secs = u64::try_from(dt.timestamp()).map_err(|_| {
+                        SyncError::DataConversionError(format!(
+                            "PK timestamp column {:?} cannot represent negative Unix seconds {}",
+                            col.name,
+                            dt.timestamp()
+                        ))
+                    })?;
+                    PkComponent::Timestamp(secs)
+                }
+                SyncValue::U64(v) => PkComponent::Timestamp(*v),
+                SyncValue::I64(v) if *v >= 0 => PkComponent::Timestamp(*v as u64),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects Timestamp, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::Decimal => match val {
+                SyncValue::Decimal(d) => PkComponent::Decimal(d.normalize().to_string()),
+                SyncValue::String(s) => PkComponent::Decimal(s.clone()),
+                other => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "PK column {:?} expects Decimal, got {other:?}",
+                        col.name
+                    )));
+                }
+            },
+            RowTypeTag::Bool | RowTypeTag::F64 => {
+                return Err(SyncError::UnsupportedOperation(format!(
+                    "primary key column {:?} uses non-PK wire tag {:?}",
+                    col.name, col.type_tag
+                )));
+            }
+        };
+        components.push(comp);
+    }
+    Ok(PkPayload::new(components).encode()?)
 }
 
 async fn deduplicate_events_in_tx(
@@ -2234,6 +2536,72 @@ fn build_pg_delete_sql(spec: &PgApplierTableSpec) -> SyncResult<String> {
     ))
 }
 
+fn build_pg_exists_for_update_sql(spec: &PgApplierTableSpec) -> SyncResult<String> {
+    let table_q = quote_qualified_pg_table(&spec.target_schema, &spec.target_table)?;
+    let where_clauses: Vec<String> = spec
+        .primary_key
+        .iter()
+        .enumerate()
+        .map(|(i, pk)| Ok(format!("{} = ${}", quote_pg_identifier(pk)?, i + 1)))
+        .collect::<SyncResult<Vec<_>>>()?;
+    Ok(format!(
+        "SELECT 1 FROM {table_q} WHERE {} FOR UPDATE",
+        where_clauses.join(" AND ")
+    ))
+}
+
+fn build_pg_insert_sql(spec: &PgApplierTableSpec) -> SyncResult<String> {
+    let table_q = quote_qualified_pg_table(&spec.target_schema, &spec.target_table)?;
+    let col_names: Vec<String> = spec
+        .columns
+        .iter()
+        .map(|c| quote_pg_identifier(&c.name))
+        .collect::<SyncResult<Vec<_>>>()?;
+    let placeholders: Vec<String> = (1..=spec.columns.len()).map(|i| format!("${i}")).collect();
+    Ok(format!(
+        "INSERT INTO {table_q} ({}) VALUES ({})",
+        col_names.join(", "),
+        placeholders.join(", "),
+    ))
+}
+
+fn build_pg_update_sql(spec: &PgApplierTableSpec) -> SyncResult<Option<String>> {
+    let table_q = quote_qualified_pg_table(&spec.target_schema, &spec.target_table)?;
+    let pk_set: HashSet<&str> = spec.primary_key.iter().map(String::as_str).collect();
+    let non_pk_cols: Vec<&PgApplierColumnSpec> = spec
+        .columns
+        .iter()
+        .filter(|c| !pk_set.contains(c.name.as_str()))
+        .collect();
+    if non_pk_cols.is_empty() {
+        return Ok(None);
+    }
+    let set_clauses: Vec<String> = non_pk_cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Ok(format!("{} = ${}", quote_pg_identifier(&c.name)?, i + 1)))
+        .collect::<SyncResult<Vec<_>>>()?;
+    let where_offset = non_pk_cols.len();
+    let where_clauses: Vec<String> = spec
+        .primary_key
+        .iter()
+        .enumerate()
+        .map(|(i, pk)| {
+            Ok(format!(
+                "{} = ${}",
+                quote_pg_identifier(pk)?,
+                where_offset + i + 1
+            ))
+        })
+        .collect::<SyncResult<Vec<_>>>()?;
+    Ok(Some(format!(
+        "UPDATE {table_q} SET {} WHERE {}",
+        set_clauses.join(", "),
+        where_clauses.join(" AND ")
+    )))
+}
+
+#[cfg(test)]
 fn build_pg_upsert_sql(spec: &PgApplierTableSpec) -> SyncResult<String> {
     let table_q = quote_qualified_pg_table(&spec.target_schema, &spec.target_table)?;
     let col_names: Vec<String> = spec
@@ -2394,6 +2762,26 @@ fn decode_pg_cell(row: &tokio_postgres::Row, idx: usize, udt_name: &str) -> Sync
             .map(SyncValue::String)
             .unwrap_or(SyncValue::Null),
     })
+}
+
+fn build_update_params(
+    spec: &PgApplierTableSpec,
+    change: &ChangeRow,
+) -> SyncResult<Vec<PgParamValue>> {
+    let pk_set: HashSet<&str> = spec.primary_key.iter().map(String::as_str).collect();
+    let pk_cols = spec.pk_column_specs()?;
+    let mut params = Vec::with_capacity(spec.columns.len());
+    for col in &spec.columns {
+        if pk_set.contains(col.name.as_str()) {
+            continue;
+        }
+        let val = change.values.get(&col.name).unwrap_or(&SyncValue::Null);
+        params.push(sync_value_to_pg_param(val, &col.udt_name)?);
+    }
+    for (v, col) in change.pk_values.iter().zip(pk_cols.iter()) {
+        params.push(sync_value_to_pg_param(v, &col.udt_name)?);
+    }
+    Ok(params)
 }
 
 fn build_upsert_params(
@@ -2664,8 +3052,26 @@ mod tests {
             upsert,
             "INSERT INTO \"mirror\".\"orders\" (\"id\", \"label\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"label\" = EXCLUDED.\"label\""
         );
+        let ins = build_pg_insert_sql(&spec).unwrap();
+        assert_eq!(
+            ins,
+            "INSERT INTO \"mirror\".\"orders\" (\"id\", \"label\") VALUES ($1, $2)"
+        );
+        let upd = build_pg_update_sql(&spec).unwrap().unwrap();
+        assert_eq!(
+            upd,
+            "UPDATE \"mirror\".\"orders\" SET \"label\" = $1 WHERE \"id\" = $2"
+        );
         let del = build_pg_delete_sql(&spec).unwrap();
         assert_eq!(del, "DELETE FROM \"mirror\".\"orders\" WHERE \"id\" = $1");
-        let _ = crate::core::models::PkPayload::new(vec![PkComponent::U64(1)]);
+        let pk_bytes = encode_target_pk_v1(&spec, &[SyncValue::I64(42)]).unwrap();
+        assert_eq!(
+            encode_pk_hex(&pk_bytes),
+            encode_pk_hex(
+                &crate::core::models::PkPayload::new(vec![PkComponent::I64(42)])
+                    .encode()
+                    .unwrap()
+            )
+        );
     }
 }
