@@ -19,7 +19,7 @@
 //!   `TIMESTAMP` reads/writes (`FROM_UNIXTIME(?)` / `UNIX_TIMESTAMP`), ordered mapping fingerprint
 //!   binding, and `@@lower_case_table_names`-aware metadata resolution.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -45,7 +45,6 @@ use crate::core::row_payload::{
 };
 use crate::core::traits::{DdlDialect, TargetApplier};
 
-use super::acker::mysql_identifier_eq;
 use super::apply_guard::{
     ApplyStatement, GuardFault, GuardedTargetMapping, GuardedWrite, ResolvedExternalColumns,
     RowExpectation, SET_CONTEXT, build_non_key_columns_from_row_payload,
@@ -59,9 +58,9 @@ use super::target_schema::{
     APPLIED_EVENTS_TABLE, CONFLICT_HANDOFF_TABLE, ConflictHandoffRecord, DEAD_LETTER_TABLE,
     MySql55TargetSchemaManager, MySqlPipelineStateRow, TARGET_PIPELINE_STATE_TABLE,
     TARGET_ROW_VERSIONS_TABLE, TargetRowVersionRecord, acquire_mdl_and_verify_innodb_tables,
-    read_pipeline_state_on_conn, take_bool_tinyint, take_bytes, take_bytes32, take_i64,
-    take_opt_bytes, take_opt_string, take_string, take_u64, verify_innodb_table_on_conn,
-    verify_live_database_and_server_id,
+    mysql_server_identifier_eq, read_pipeline_state_on_conn, take_bool_tinyint, take_bytes,
+    take_bytes32, take_i64, take_opt_bytes, take_opt_string, take_string, take_u64,
+    verify_innodb_table_on_conn, verify_live_database_and_server_id,
 };
 use super::trigger::{InstalledCapture, TriggerManager};
 use super::{MySql55Connector, run};
@@ -892,11 +891,23 @@ impl MySql55TargetApplier {
                 return Err(err);
             }
         };
+        let capture_packet_limit = batch_tables
+            .iter()
+            .filter_map(|name| self.tables[*name].capture.as_ref())
+            .map(|capture| {
+                capture
+                    .capture()
+                    .layout
+                    .verified_packet_budget()
+                    .shared_max_allowed_packet()
+            })
+            .min()
+            .unwrap_or(session_info.max_allowed_packet);
+        let live_limit = session_info.max_allowed_packet.min(capture_packet_limit);
         let effective_packet_limit = options
             .max_allowed_packet_override
-            .map_or(session_info.max_allowed_packet, |ovr| {
-                ovr.min(session_info.max_allowed_packet)
-            });
+            .unwrap_or(live_limit)
+            .min(live_limit);
 
         let mut nonce = [0_u8; 32];
         if SystemRandom::new().fill(&mut nonce).is_err() {
@@ -1084,16 +1095,10 @@ impl MySql55TargetApplier {
             let spec = self.table_spec(source_table)?;
             let target = spec.mapping.target();
             if let Some(installed) = &spec.capture {
-                ensure_table_trigger_privilege(
-                    &mut installation,
-                    deadline,
-                    &target.schema_name,
-                    &target.table_name,
-                )
-                .await?;
                 let capture = installed.capture();
                 let scope = installed.scope();
-                if capture.apply_username != session_info.session_user
+                if capture.pools.writer().instance_id != self.connector.instance_id
+                    || capture.apply_username != session_info.session_user
                     || capture.peer_node_id != apply_ctx.scope.source_node_id
                     || scope.pipeline_id != apply_ctx.scope.pipeline_id
                     || scope.source_node_id != self.target_node_id
@@ -1105,7 +1110,7 @@ impl MySql55TargetApplier {
                 }
                 TriggerManager::new(&self.managed_schema)?
                     .with_bidirectional_capture(capture.clone())
-                    .verify(&mut installation, target, scope)
+                    .verify_capture(target, scope)
                     .await
                     .map_err(|error| {
                         SyncError::SchemaMismatch(format!("verify MySQL capture: {error}"))
@@ -1155,10 +1160,8 @@ impl MySql55TargetApplier {
         let mut deduplicated_ids: Vec<u64> = Vec::new();
         let mut ack_ready_ids: Vec<u64> = Vec::new();
         let mut pending_handoffs: Vec<ConflictHandoffRecord> = Vec::new();
-        let mut max_event_id: u64 = 0;
 
         for event in batch.batch.events() {
-            max_event_id = max_event_id.max(event.event_id);
             let raw_insert = tokio::time::timeout(
                 deadline,
                 conn.exec_drop(
@@ -1275,10 +1278,11 @@ impl MySql55TargetApplier {
             let mut key_states: BTreeMap<(String, Vec<u8>), InBatchKeyState> = BTreeMap::new();
             let mut new_ack_ready_ids: Vec<u64> = Vec::new();
 
-            for event in batch.batch.events() {
-                if !newly_applied_set.contains(&event.event_id) {
-                    continue;
-                }
+            for event in order_new_events(
+                batch.batch.events(),
+                &newly_applied_set,
+                &apply_ctx.scope.source_node_id,
+            )? {
                 let spec = self.table_spec(&event.table_name)?;
                 let policy = batch.policies.get(&event.table_name).ok_or_else(|| {
                     SyncError::ConfigurationError(format!(
@@ -1569,7 +1573,6 @@ impl MySql55TargetApplier {
             apply_ctx,
             &self.target_node_id,
             &self.holder_id,
-            max_event_id,
         )
         .await?;
 
@@ -1744,7 +1747,8 @@ impl MySql55TargetApplier {
                         "event {event_id} has not completed MySQL-side application"
                     )));
                 }
-                if proof.target_node != self.target_node_id
+                if handoff.local_generation != target_generation
+                    || proof.target_node != self.target_node_id
                     || handoff.repair_payload != proof.repair_payload
                     || handoff.resolution_id != proof.resolution_id
                     || handoff.table_name != proof.table_name
@@ -1811,6 +1815,10 @@ impl MySql55TargetApplier {
                 &sorted_ids,
             )
             .await?;
+
+            advance_high_watermark_on_conn(
+                &mut conn, deadline, &self.managed_schema, context, &self.target_node_id, &self.holder_id,
+            ).await?;
 
             Ok(TargetFence {
                 generation: target_generation,
@@ -2156,9 +2164,7 @@ impl TargetApplier for MySql55TargetApplier {
                 MySql55Dialect.qualified_name(&self.managed_schema, APPLIED_EVENTS_TABLE)?;
             let mut newly_applied = HashSet::new();
             let mut dedup_count = 0_u64;
-            let mut max_event_id = 0_u64;
             for event in batch.events() {
-                max_event_id = max_event_id.max(event.event_id);
                 let raw_res = tokio::time::timeout(
                     deadline,
                     conn.exec_drop(
@@ -2302,7 +2308,6 @@ impl TargetApplier for MySql55TargetApplier {
                 context,
                 &self.target_node_id,
                 &self.holder_id,
-                max_event_id,
             )
             .await?;
 
@@ -2569,7 +2574,7 @@ async fn prepare_clean_target_conn(
     let live_db = live_db.ok_or_else(|| {
         SyncError::LeaseLost("MySQL target connection has no active DATABASE()".into())
     })?;
-    if !mysql_identifier_eq(&live_db, configured_db, lctn)? {
+    if !mysql_server_identifier_eq(conn, deadline, &live_db, configured_db, lctn).await? {
         return Err(SyncError::LeaseLost(format!(
             "MySQL target connection DATABASE() {live_db:?} does not match configured database {configured_db:?}"
         )));
@@ -2699,6 +2704,70 @@ async fn reset_and_verify_on_conn(
         ));
     }
     Ok(())
+}
+
+/// Orders only newly claimed events. Each dependency names a source version of the same key.
+fn order_new_events<'a>(
+    events: &'a [OutboxEvent],
+    new_ids: &HashSet<u64>,
+    source_node: &str,
+) -> SyncResult<Vec<&'a OutboxEvent>> {
+    let events: Vec<_> = events
+        .iter()
+        .filter(|event| new_ids.contains(&event.event_id))
+        .collect();
+    let mut producers = HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        let causality = event.causality.as_ref().expect("validated causality");
+        for evidence in &causality.keys {
+            let version = (
+                event.table_name.as_str(),
+                &evidence.key,
+                evidence.new_version,
+            );
+            if producers.insert(version, index).is_some() {
+                return Err(SyncError::ConflictPending(
+                    "multiple batch events claim the same source version of a key".into(),
+                ));
+            }
+        }
+    }
+
+    let mut prerequisites = vec![0; events.len()];
+    let mut successors = vec![Vec::new(); events.len()];
+    for (index, event) in events.iter().enumerate() {
+        for evidence in &event.causality.as_ref().expect("validated causality").keys {
+            let baseline = evidence.baseline[source_node].version;
+            if let Some(&previous) =
+                producers.get(&(event.table_name.as_str(), &evidence.key, baseline))
+            {
+                prerequisites[index] += 1;
+                successors[previous].push(index);
+            }
+        }
+    }
+
+    let mut queue: VecDeque<_> = prerequisites
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &count)| (count == 0).then_some(index))
+        .collect();
+    let mut ordered = Vec::with_capacity(events.len());
+    while let Some(index) = queue.pop_front() {
+        ordered.push(events[index]);
+        for &next in &successors[index] {
+            prerequisites[next] -= 1;
+            if prerequisites[next] == 0 {
+                queue.push_back(next);
+            }
+        }
+    }
+    if ordered.len() != events.len() {
+        return Err(SyncError::ConflictPending(
+            "batch source-version dependencies form a cycle".into(),
+        ));
+    }
+    Ok(ordered)
 }
 
 fn validate_event_origin_and_policy(
@@ -3341,6 +3410,24 @@ fn apply_event_to_overlay(
             return Err(SyncError::ConflictPending(format!(
                 "event {} depends on a key that already has an unresolved conflict in this batch",
                 event.event_id
+            )));
+        }
+    }
+
+    for evidence in &causality.keys {
+        let key = (event.table_name.clone(), evidence.key.encode()?);
+        let state = &key_states[&key];
+        let expected = evidence.baseline[source_node];
+        let recorded = RowVersion {
+            generation: state.peer_generation,
+            version: state.peer_version,
+        };
+        if (recorded.generation != 0 && expected != recorded)
+            || (recorded.generation == 0 && expected.version != 0)
+        {
+            return Err(SyncError::ConflictPending(format!(
+                "event {} source predecessor does not match the locked target version",
+                event.event_id,
             )));
         }
     }
@@ -4300,8 +4387,45 @@ async fn advance_high_watermark_on_conn(
     context: &ApplyContext,
     target_node_id: &str,
     holder_id: &str,
-    max_batch_event_id: u64,
 ) -> SyncResult<()> {
+    let ledger = MySql55Dialect.qualified_name(managed_schema, APPLIED_EVENTS_TABLE)?;
+    let scope = &context.scope;
+    let scope_filter = "pipeline_id = ? AND source_node_id = ? AND source_generation = ? \
+                        AND BINARY pipeline_id = BINARY ? AND BINARY source_node_id = BINARY ?";
+    let pipeline = &scope.pipeline_id;
+    let source = &scope.source_node_id;
+    // The fence serializes apply, conflict completion, and GAP-04 cleanup for this direction.
+    let pending: Option<u64> = run(
+        deadline,
+        "find first unready event for the target high watermark",
+        conn.exec_first(
+            format!("SELECT event_id FROM {ledger} WHERE {scope_filter} AND ack_ready = 0 ORDER BY event_id LIMIT 1 FOR UPDATE"),
+            (pipeline, source, scope.source_generation, pipeline, source),
+        ),
+    ).await?;
+    let completed: Option<u64> = run(
+        deadline,
+        "find greatest ready event below the first unready event",
+        conn.exec_first(
+            format!(
+                "SELECT event_id FROM {ledger} WHERE {scope_filter} AND ack_ready = 1 \
+                 AND (? IS NULL OR event_id < ?) ORDER BY event_id DESC LIMIT 1 FOR UPDATE"
+            ),
+            (
+                pipeline,
+                source,
+                scope.source_generation,
+                pipeline,
+                source,
+                pending,
+                pending,
+            ),
+        ),
+    )
+    .await?;
+    let Some(completed) = completed else {
+        return Ok(());
+    };
     let state_table = MySql55Dialect.qualified_name(managed_schema, TARGET_PIPELINE_STATE_TABLE)?;
     run(
         deadline,
@@ -4319,7 +4443,7 @@ async fn advance_high_watermark_on_conn(
                    AND BINARY `holder_id` = BINARY ?"
             ),
             (
-                max_batch_event_id,
+                completed,
                 context.scope.pipeline_id.as_str(),
                 context.scope.source_node_id.as_str(),
                 target_node_id,

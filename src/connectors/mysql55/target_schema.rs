@@ -13,7 +13,6 @@ use crate::core::errors::{SyncError, SyncResult};
 use crate::core::models::EventScope;
 use crate::core::traits::DdlDialect;
 
-use super::acker::mysql_identifier_eq;
 use super::dialect::{MySql55Dialect, PIPELINE_STATE_TABLE};
 use super::{MySql55Connector, run};
 
@@ -765,25 +764,24 @@ pub(crate) async fn lookup_table_with_lctn(
     .ok_or_else(|| {
         SyncError::SchemaMismatch("MySQL did not report @@lower_case_table_names".into())
     })?;
-    let candidates: Vec<(String, String, Option<String>, String)> = run(
+    validate_identifier_mode(lctn)?;
+    let fold_schema = lctn != 0 && schema.is_ascii();
+    let fold_table = lctn != 0 && table_name.is_ascii();
+    let mut matched: Vec<(String, String, Option<String>, String)> = run(
         deadline,
         "resolve MySQL table in information_schema.TABLES",
         conn.exec(
             "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_TYPE \
              FROM information_schema.TABLES \
-             WHERE LOWER(TABLE_SCHEMA) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)",
-            (schema, table_name),
+             WHERE IF(?, BINARY LOWER(TABLE_SCHEMA) = BINARY LOWER(?), BINARY TABLE_SCHEMA = BINARY ?) \
+               AND IF(?, BINARY LOWER(TABLE_NAME) = BINARY LOWER(?), BINARY TABLE_NAME = BINARY ?)",
+            (fold_schema, schema, schema, fold_table, table_name, table_name),
         ),
     )
     .await?;
-    let mut matched = Vec::new();
-    for (stored_schema, stored_table, engine, table_type) in candidates {
-        if mysql_identifier_eq(&stored_schema, schema, lctn)?
-            && mysql_identifier_eq(&stored_table, table_name, lctn)?
-        {
-            matched.push((stored_schema, stored_table, engine, table_type));
-        }
-    }
+    matched.retain(|(stored_schema, stored_table, _, _)| {
+        (!fold_schema || stored_schema.is_ascii()) && (!fold_table || stored_table.is_ascii())
+    });
     match matched.len() {
         0 => Ok(None),
         1 => Ok(matched.into_iter().next()),
@@ -813,12 +811,44 @@ pub(crate) async fn verify_live_database_and_server_id(
     })?;
     let live_db = live_db_opt
         .ok_or_else(|| SyncError::LeaseLost("MySQL connection has no active DATABASE()".into()))?;
-    if !mysql_identifier_eq(&live_db, configured_db, lctn)? {
+    if !mysql_server_identifier_eq(conn, deadline, &live_db, configured_db, lctn).await? {
         return Err(SyncError::LeaseLost(format!(
             "MySQL live DATABASE() {live_db:?} does not match configured database {configured_db:?} (lower_case_table_names={lctn})"
         )));
     }
     Ok((live_db, server_id))
+}
+
+fn validate_identifier_mode(mode: u64) -> SyncResult<()> {
+    if !matches!(mode, 0..=2) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "unsupported lower_case_table_names={mode}; cannot resolve SQL identifiers"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn mysql_server_identifier_eq(
+    conn: &mut Conn,
+    deadline: Duration,
+    live: &str,
+    configured: &str,
+    mode: u64,
+) -> SyncResult<bool> {
+    validate_identifier_mode(mode)?;
+    if live == configured || mode == 0 || !live.is_ascii() || !configured.is_ascii() {
+        return Ok(live == configured);
+    }
+    let equal: Option<bool> = run(
+        deadline,
+        "compare SQL identifiers using MySQL case folding",
+        conn.exec_first(
+            "SELECT BINARY LOWER(?) = BINARY LOWER(?)",
+            (live, configured),
+        ),
+    )
+    .await?;
+    equal.ok_or_else(|| SyncError::SchemaMismatch("MySQL did not compare SQL identifiers".into()))
 }
 
 /// Acquires transaction-scoped shared metadata locks (MDL) on every participating table FIRST

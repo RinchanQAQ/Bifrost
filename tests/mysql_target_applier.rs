@@ -539,7 +539,7 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
                             },
                         )]),
                         peer_image: None,
-                        new_version: 1,
+                        new_version: event_id,
                     }],
                     changed_columns: vec![0, 1],
                 }),
@@ -924,9 +924,21 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
             .await?;
         let update = change_event(50, OpType::Update, (2, "beta", 20), Some((2, "new beta")))?;
         let delete = change_event(51, OpType::Delete, (2, "new beta", 50), None)?;
+        let successor_only = make_bidi_batch(
+            &apply_ctx.scope, vec![delete.clone()],
+            vec![dummy_change("items", OpType::Delete, 2, vec![51])], policies.clone(),
+        );
+        ensure!(matches!(
+            applier.apply_bidirectional_batch_detailed(&bidi_ctx, &successor_only, &Default::default()).await,
+            Err(SyncError::ConflictPending(_))
+        ));
+        let premature: Option<u64> = check_conn.query_first(
+            "SELECT COUNT(*) FROM sync_applied_events WHERE event_id = 51"
+        ).await?;
+        ensure!(premature == Some(0));
         let update_delete = make_bidi_batch(
             &apply_ctx.scope,
-            vec![update.clone(), delete.clone()],
+            vec![delete.clone(), update.clone()],
             vec![dummy_change("items", OpType::Delete, 2, vec![50, 51])],
             policies.clone(),
         );
@@ -978,7 +990,8 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
         ensure!(result.stats.deleted_rows == 1 && result.stats.upserted_rows == 1);
         ensure!(result.ack_ready_receipt.unwrap().ack_ready_event_ids() == [54, 55]);
 
-        let reinstall = make_ins_event(56, 2, "recreated", Some("pg"));
+        let mut reinstall = make_ins_event(56, 2, "recreated", Some("pg"));
+        reinstall.causality.as_mut().unwrap().keys[0].baseline.get_mut("pg").unwrap().version = 51;
         let batch = make_bidi_batch(
             &apply_ctx.scope,
             vec![update, delete, reinstall],
@@ -2055,8 +2068,6 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
         ensure!(MySqlTargetTableSpec::new(mapping, columns, vec![]).is_err());
 
         let (connector, spec, fp) = db.capture("accounts", &["id", "col_a", "col_b"], "pipe-m4", 4).await?;
-        db.exec_ddl("INSERT INTO accounts VALUES (1, 'orig_a', 'orig_b')").await?;
-        db.exec_ddl("UPDATE accounts SET col_b = 'mysql_b' WHERE id = 1").await?;
         let applier_before_crash = MySql55TargetApplier::new(
             connector.clone(),
             &db.db_name,
@@ -2074,7 +2085,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
             .advance_lease_epoch(&apply_ctx.scope, "holder-m4")
             .await?;
 
-        // Production capture records the local insert and concurrent change (local version 2).
+        // Apply a real PG predecessor before the local capture advances to version 2.
         let orig_row = make_row_payload(
             fp,
             vec![
@@ -2083,6 +2094,31 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
                 (RowTypeTag::Text, RowColumnValue::Inline(b"orig_b".to_vec())),
             ],
         );
+        let anchor = OutboxEvent {
+            event_id: 699, source_generation: 3, origin_node_id: Some("pg".into()),
+            table_name: "accounts".into(), op_type: OpType::Insert,
+            old_pk: None, new_pk: Some(pk_i64(1)), old_row_payload: None,
+            new_row_payload: Some(orig_row.clone()),
+            causality: Some(EventCausality {
+                keys: vec![KeyVersionEvidence {
+                    key: pk_i64(1),
+                    baseline: BTreeMap::from([("pg".into(), RowVersion { generation: 3, version: 0 })]),
+                    peer_image: None, new_version: 1,
+                }],
+                changed_columns: vec![0, 1, 2],
+            }),
+            created_at: Utc::now(),
+        };
+        let anchor = make_bidi_batch(
+            &apply_ctx.scope, vec![anchor], vec![dummy_change("accounts", OpType::Insert, 1, vec![699])],
+            BTreeMap::from([("accounts".into(), default_policy("mysql"))]),
+        );
+        let anchored = applier_before_crash.apply_bidirectional_batch_detailed(
+            &bidi_ctx, &anchor, &Default::default(),
+        ).await?;
+        ensure!(anchored.ack_ready_receipt.unwrap().ack_ready_event_ids() == [699]);
+        db.exec_ddl("UPDATE accounts SET col_a = col_a WHERE id = 1").await?;
+        db.exec_ddl("UPDATE accounts SET col_b = 'mysql_b' WHERE id = 1").await?;
         let mysql_cur_row = make_row_payload(
             fp,
             vec![
@@ -2159,6 +2195,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
         ensure!(out.ack_ready_receipt.is_none(), "conflict event must NOT be ACK-ready yet");
         ensure!(out.pending_handoffs.len() == 1);
         ensure!(out.pending_handoffs[0].peer_repair_required);
+        ensure!(applier_before_crash.event_watermark("pipe-m4").await?.unwrap().event_id_high_watermark == 699);
         ensure!(out.pending_handoffs[0].mysql_applied);
 
         // Verify MySQL row already has merged columns (col_a='pg_a', col_b='mysql_b').
@@ -2256,10 +2293,16 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
         let proof = PgCommittedConflictProof::inspect_committed_pg(
             &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
         ).await?;
+        ensure!(matches!(
+            applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 5, std::slice::from_ref(&proof)).await,
+            Err(SyncError::ConflictPending(_))
+        ));
+        ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?.is_empty());
         let final_receipt = applier_restarted
             .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof])
             .await?;
         ensure!(final_receipt.ack_ready_event_ids() == [700]);
+        ensure!(applier_restarted.event_watermark("pipe-m4").await?.unwrap().event_id_high_watermark == 700);
         ensure!(final_receipt.committed_events().is_guarded());
 
         // B-track PgAcker query now observes exact [700] with ack_ready = 1!
@@ -2471,6 +2514,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
             if both_keys {
                 let receipt = applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof?]).await?;
                 ensure!(receipt.ack_ready_event_ids() == [703]);
+                ensure!(applier_restarted.event_watermark("pipe-m4").await?.unwrap().event_id_high_watermark == 700);
             } else {
                 ensure!(matches!(proof, Err(SyncError::ConflictPending(_))));
                 ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[703]).await?.is_empty());
