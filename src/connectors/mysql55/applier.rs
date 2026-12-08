@@ -28,6 +28,7 @@ use mysql_async::{Conn, Params, Row, Value, prelude::Queryable};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
+use crate::connectors::postgres::cleanup::PgEndpointIdentity;
 use crate::core::conflict::{
     AbsentProofExpectation, AuditKey, ClockEvidence, ConflictDetectType, ConflictPolicy,
     ConflictResolution, ConflictResolveType, ConflictType, GuardedTxnIdentity, PeerImageEvidence,
@@ -300,8 +301,7 @@ pub struct PgCommittedConflictProof {
     peer_version: u64,
     peer_repaired_verified: bool,
     operator_id: Option<String>,
-    pg_system_identifier: i64,
-    pg_database_name: String,
+    pg_endpoint: PgEndpointIdentity,
     target_node: String,
     repair_payload: Option<Vec<u8>>,
 }
@@ -578,6 +578,13 @@ impl PgCommittedConflictProof {
             }
         }
 
+        let pg_endpoint = PgEndpointIdentity::from_live_tx(
+            pg_system_identifier,
+            pg_database_name,
+            pg_schema.to_owned(),
+            handoff.source_node_id.clone(),
+        )?;
+
         pg_client.commit().await.map_err(pg_proof_error)?;
         Ok(Self {
             pipeline_id: handoff.pipeline_id.clone(),
@@ -593,8 +600,7 @@ impl PgCommittedConflictProof {
             peer_version: handoff.peer_version,
             peer_repaired_verified: !handoff.peer_repair_required || pg_peer_repaired,
             operator_id,
-            pg_system_identifier,
-            pg_database_name,
+            pg_endpoint,
             target_node,
             repair_payload: handoff.repair_payload.clone(),
         })
@@ -608,12 +614,16 @@ impl PgCommittedConflictProof {
         self.resolution_id
     }
 
+    pub fn pg_endpoint(&self) -> &PgEndpointIdentity {
+        &self.pg_endpoint
+    }
+
     pub fn pg_system_identifier(&self) -> i64 {
-        self.pg_system_identifier
+        self.pg_endpoint.system_identifier()
     }
 
     pub fn pg_database_name(&self) -> &str {
-        &self.pg_database_name
+        self.pg_endpoint.database_name()
     }
 }
 
@@ -1671,11 +1681,12 @@ impl MySql55TargetApplier {
 
     /// Finalizes conflict handoffs and marks `sync_applied_events.ack_ready = 1` ONLY against
     /// unforgeable [`PgCommittedConflictProof`] instances verified from committed PostgreSQL state
-    /// (review B2 & B5).
+    /// belonging to the expected [`PgEndpointIdentity`] (review B2 & B5, P1-4).
     pub async fn complete_handoff_and_mark_ack_ready(
         &self,
         context: &ApplyContext,
         target_generation: u64,
+        expected_pg: &PgEndpointIdentity,
         pg_proofs: &[PgCommittedConflictProof],
     ) -> SyncResult<MySqlAckReadyReceipt> {
         validate_node_id(
@@ -1688,6 +1699,13 @@ impl MySql55TargetApplier {
             &self.target_node_id,
             SyncError::LeaseLost,
         )?;
+        if expected_pg.node_id() != context.scope.source_node_id {
+            return Err(SyncError::LeaseLost(format!(
+                "expected PG endpoint node_id {:?} does not match active source_node_id {:?}",
+                expected_pg.node_id(),
+                context.scope.source_node_id
+            )));
+        }
         if pg_proofs.is_empty() || target_generation == 0 {
             return Err(SyncError::ConfigurationError(
                 "complete_handoff_and_mark_ack_ready requires non-empty PgCommittedConflictProof list and active target_generation".into(),
@@ -1792,6 +1810,7 @@ impl MySql55TargetApplier {
                 }
                 if handoff.local_generation != target_generation
                     || proof.target_node != self.target_node_id
+                    || proof.pg_endpoint != *expected_pg
                     || handoff.repair_payload != proof.repair_payload
                     || handoff.resolution_id != proof.resolution_id
                     || handoff.table_name != proof.table_name

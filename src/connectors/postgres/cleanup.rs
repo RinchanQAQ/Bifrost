@@ -76,6 +76,78 @@ impl PgEndpointIdentity {
         })
     }
 
+    /// Reads the live unforgeable PostgreSQL endpoint identity from a connected PostgreSQL client
+    /// (`pg_control_system().system_identifier`, `current_database()`), validating via
+    /// [`Self::from_live_tx`].
+    pub async fn inspect_live(
+        client: &tokio_postgres::Client,
+        deadline: std::time::Duration,
+        managed_schema: &str,
+        node_id: &str,
+    ) -> SyncResult<Self> {
+        if managed_schema.trim().is_empty() || !is_valid_node_id(node_id) {
+            return Err(SyncError::LeaseLost(
+                "PostgreSQL endpoint identity inspection requires non-empty managed_schema and valid node_id"
+                    .into(),
+            ));
+        }
+        let row = run_pg(
+            deadline,
+            "read live PostgreSQL endpoint identity",
+            client.query_one(
+                "SELECT (SELECT system_identifier FROM pg_control_system()), current_database()",
+                &[],
+            ),
+        )
+        .await?;
+        let system_identifier = row
+            .try_get::<_, Option<i64>>(0)
+            .map_err(|err| {
+                SyncError::LeaseLost(format!(
+                    "failed to decode PostgreSQL system_identifier: {err}"
+                ))
+            })?
+            .unwrap_or(0);
+        let database_name = row
+            .try_get::<_, Option<String>>(1)
+            .map_err(|err| {
+                SyncError::LeaseLost(format!(
+                    "failed to decode PostgreSQL current_database(): {err}"
+                ))
+            })?
+            .unwrap_or_default();
+        Self::from_live_tx(
+            system_identifier,
+            database_name,
+            managed_schema.to_owned(),
+            node_id.to_owned(),
+        )
+    }
+
+    /// Computes the deterministic endpoint binding used to verify target cleanup receipts.
+    pub fn cleanup_binding(&self) -> SyncResult<crate::core::models::TargetCleanupBinding> {
+        if self.system_identifier == 0
+            || self.database_name.trim().is_empty()
+            || self.managed_schema.trim().is_empty()
+        {
+            return Err(SyncError::LeaseLost(
+                "invalid PostgreSQL endpoint identity for cleanup binding".into(),
+            ));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"pg-target-cleanup-v1");
+        hasher.update(self.system_identifier.to_be_bytes());
+        for part in [&self.database_name, &self.managed_schema, &self.node_id] {
+            let len = u32::try_from(part.len()).map_err(|_| {
+                SyncError::LeaseLost("PostgreSQL endpoint identity field exceeds u32 length".into())
+            })?;
+            hasher.update(len.to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        let fingerprint: [u8; 32] = hasher.finalize().into();
+        crate::core::models::TargetCleanupBinding::new(self.node_id.clone(), fingerprint)
+    }
+
     pub fn system_identifier(&self) -> i64 {
         self.system_identifier
     }
@@ -219,6 +291,37 @@ impl MySqlEndpointIdentity {
         res
     }
 
+    /// Computes the deterministic endpoint binding used to verify MySQL target cleanup receipts.
+    pub fn cleanup_binding(&self) -> SyncResult<crate::core::models::TargetCleanupBinding> {
+        if self.host.trim().is_empty()
+            || self.port == 0
+            || self.database_name.trim().is_empty()
+            || self.managed_schema.trim().is_empty()
+        {
+            return Err(SyncError::LeaseLost(
+                "invalid MySQL endpoint identity for cleanup binding".into(),
+            ));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"mysql-target-cleanup-v1");
+        hasher.update(self.server_id.to_be_bytes());
+        hasher.update(self.port.to_be_bytes());
+        for part in [
+            &self.host,
+            &self.database_name,
+            &self.managed_schema,
+            &self.node_id,
+        ] {
+            let len = u32::try_from(part.len()).map_err(|_| {
+                SyncError::LeaseLost("MySQL endpoint identity field exceeds u32 length".into())
+            })?;
+            hasher.update(len.to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        let fingerprint: [u8; 32] = hasher.finalize().into();
+        crate::core::models::TargetCleanupBinding::new(self.node_id.clone(), fingerprint)
+    }
+
     pub fn server_id(&self) -> u64 {
         self.server_id
     }
@@ -270,6 +373,13 @@ impl CleanupTargetEndpoint {
         match self {
             Self::Postgres(ep) => ep.managed_schema(),
             Self::MySql(ep) => ep.managed_schema(),
+        }
+    }
+
+    pub fn cleanup_binding(&self) -> SyncResult<crate::core::models::TargetCleanupBinding> {
+        match self {
+            Self::Postgres(ep) => ep.cleanup_binding(),
+            Self::MySql(ep) => ep.cleanup_binding(),
         }
     }
 }
@@ -445,8 +555,22 @@ impl PgTargetCleanupReceipt {
                 source_proof.target_endpoint()
             )));
         }
+        let target_fence_seq_u64 = u64::try_from(target_fence_seq).map_err(|_| {
+            SyncError::LeaseLost("target cleanup fence_seq must be positive".into())
+        })?;
+        let binding = target_endpoint.cleanup_binding()?;
+        let cleaned = CleanedEvents::from_committed_target_cleanup(
+            source_proof.acked(),
+            crate::core::models::CommittedTargetCleanupProof {
+                target_node_id: binding.target_node_id().to_owned(),
+                target_endpoint_fingerprint: binding.endpoint_fingerprint(),
+                target_lease_epoch: source_proof.acked().context().lease_epoch.0,
+                target_fence_seq: target_fence_seq_u64,
+                deleted_rows: deleted_applied_rows,
+            },
+        )?;
         Ok(Self {
-            cleaned: CleanedEvents::from_committed_cleanup(source_proof.acked()),
+            cleaned,
             source_endpoint: source_proof.source_endpoint.clone(),
             target_endpoint,
             holder_id: source_proof.holder_id.clone(),
@@ -1927,16 +2051,8 @@ mod tests {
             },
             lease_epoch: LeaseEpoch(1),
         };
-        let zero_acked = AckedEvents::new(zero_gen_ctx, 7, vec![1]).unwrap();
         assert!(matches!(
-            PgSourceAckProof::issue_from_acker_tx(
-                zero_acked,
-                src_ep.clone(),
-                dst_ep.clone(),
-                "holder".into(),
-                1,
-                Some(3)
-            ),
+            AckedEvents::new(zero_gen_ctx, 7, vec![1]),
             Err(SyncError::LeaseLost(_))
         ));
 
@@ -1990,6 +2106,9 @@ mod tests {
         assert_eq!(receipt.source_fence_seq(), 4);
         assert_eq!(receipt.target_fence_seq(), 9);
         assert_eq!(receipt.deleted_applied_rows(), 2);
+        assert_eq!(receipt.cleaned().target_node_id(), "mysql");
+        assert_eq!(receipt.cleaned().target_fence_seq(), 9);
+        assert_eq!(receipt.cleaned().deleted_rows(), 2);
 
         // Cross-engine PG -> MySQL receipt path (for C-track MySQL sync_applied_events cleanup)
         let mysql_target = MySqlEndpointIdentity::from_live_tx(
@@ -2041,6 +2160,9 @@ mod tests {
             mysql_receipt.target_endpoint(),
             &CleanupTargetEndpoint::MySql(mysql_target)
         );
+        assert_eq!(mysql_receipt.cleaned().target_node_id(), "mysql");
+        assert_eq!(mysql_receipt.cleaned().target_fence_seq(), 7);
+        assert_eq!(mysql_receipt.cleaned().deleted_rows(), 2);
         assert!(pg_pipeline_advisory_lock_key("p1", "pg") > 0);
     }
 }

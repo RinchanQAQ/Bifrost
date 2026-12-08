@@ -22,9 +22,10 @@ use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::metadata::MappingFingerprint;
 use crate::core::models::{
     AckedEvents, ApplyBatch, ApplyContext, ApplyStats, BidirectionalApplyBatch,
-    BidirectionalApplyContext, ChangeRow, CleanedEvents, CommittedEvents, EventChangeMapping,
-    EventScope, GuardedAbsentAuthority, GuardedCommitReceipt, GuardedVerifiedEvent, LeaseEpoch,
-    OpType, OutboxEvent, PkPayload, SourceGeneration, SyncValue, TargetWatermark,
+    BidirectionalApplyContext, ChangeRow, CleanedEvents, CommittedEvents,
+    CommittedTargetCleanupProof, EventChangeMapping, EventScope, GuardedAbsentAuthority,
+    GuardedCommitReceipt, GuardedVerifiedEvent, LeaseEpoch, OpType, OutboxEvent, PkPayload,
+    SourceGeneration, SyncValue, TargetWatermark,
 };
 use crate::core::row_payload::{RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag};
 use crate::core::traits::{DdlDialect, TargetApplier};
@@ -42,6 +43,7 @@ use super::schema::{
     quote_qualified_pg_table, validate_node_id_config, validate_node_id_lease,
     validate_node_id_origin,
 };
+use crate::connectors::mysql55::acker::mysql_identifier_eq;
 use crate::connectors::mysql55::dialect::{
     CAPTURE_VERSIONS_TABLE as MYSQL_CAPTURE_VERSIONS_TABLE, MySql55Dialect,
     OUTBOX_META_TABLE as MYSQL_OUTBOX_META_TABLE, OUTBOX_TABLE as MYSQL_OUTBOX_TABLE,
@@ -785,118 +787,40 @@ impl PgTargetApplier {
         let row_state_table = quote_qualified_pg_table(schema, ROW_STATE_TABLE)?;
         let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
 
-        let mut client = self.pool.get_client_with_reconnect().await?;
-        let tx = run_pg(
-            deadline,
-            "begin PG live dual-end convergence transaction",
-            client
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::Serializable)
-                .start(),
-        )
-        .await?;
-        lock_and_verify_target_fence_in_tx(
-            &tx,
-            deadline,
-            schema,
-            &self.pool.node_config().database,
-            apply_ctx,
-            &self.target_node_id,
-            &self.holder_id,
-        )
-        .await?;
-        let live_target_gen =
-            lock_and_verify_pg_local_generation_in_tx(&tx, deadline, schema, expected_target_gen)
-                .await?;
-
-        let cand = run_pg(
-            deadline,
-            "lock conflict candidate FOR UPDATE",
-            tx.query_opt(
-                &format!(
-                    "SELECT \"table_name\", \"key_payload\", \"source_node_id\", \"source_generation\"::text,
-                            \"source_version\"::text, \"target_node_id\", \"target_generation\"::text,
-                            \"target_version\"::text, \"audit_state\", \"winning_peer_baseline\",
-                            \"winning_is_tombstone\"
-                     FROM {cand_table}
-                     WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
-                     FOR UPDATE"
+        // 1. Short read-only PG pre-read (NO locks, NO open transaction) to resolve candidate
+        //    routing keys before acquiring MySQL locks.
+        let (preread_mapping_name, preread_key_payload) = {
+            let client = self.pool.get_client_with_reconnect().await?;
+            let row = run_pg(
+                deadline,
+                "pre-read conflict candidate routing keys without locks",
+                client.query_opt(
+                    &format!(
+                        "SELECT \"table_name\", \"key_payload\" FROM {cand_table}
+                         WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2"
+                    ),
+                    &[&pipeline_id, &resolution_id.as_slice()],
                 ),
-                &[&pipeline_id, &resolution_id.as_slice()],
-            ),
-        )
-        .await?
-        .ok_or_else(|| {
-            SyncError::ConflictPending("unknown conflict candidate resolution_id".into())
-        })?;
-        let mapping_name: String = cand.get(0);
-        let key_payload: Vec<u8> = cand.get(1);
-        let src_node: String = cand.get(2);
-        let src_gen = parse_u64_numeric(cand.get::<_, String>(3).as_str(), "cand.src_gen")?;
-        let src_ver = parse_u64_numeric(cand.get::<_, String>(4).as_str(), "cand.src_ver")?;
-        let tgt_node: String = cand.get(5);
-        let tgt_gen = parse_u64_numeric(cand.get::<_, String>(6).as_str(), "cand.tgt_gen")?;
-        let tgt_ver = parse_u64_numeric(cand.get::<_, String>(7).as_str(), "cand.tgt_ver")?;
-        let state: String = cand.get(8);
-        let winning_baseline: Vec<u8> = cand.get(9);
-        let winning_is_tombstone: bool = cand.get(10);
-        if src_node != context.origin_node_id()
-            || src_gen != apply_ctx.scope.source_generation
-            || tgt_node != self.target_node_id
-            || tgt_gen != live_target_gen
-        {
-            return Err(SyncError::LeaseLost(
-                "conflict candidate endpoints or generations do not match the active fences".into(),
-            ));
-        }
-        if state != "Repairing" {
-            return Err(SyncError::ConflictPending(format!(
-                "only a Repairing decision can converge (state {state:?})"
-            )));
-        }
+            )
+            .await?
+            .ok_or_else(|| {
+                SyncError::ConflictPending("unknown conflict candidate resolution_id".into())
+            })?;
+            (row.get::<_, String>(0), row.get::<_, Vec<u8>>(1))
+        };
         let spec = self
             .tables_by_source
             .values()
-            .find(|s| s.mapping_name == mapping_name)
+            .find(|s| s.mapping_name == preread_mapping_name)
             .ok_or_else(|| {
                 SyncError::SchemaMismatch(format!(
-                    "candidate mapping {mapping_name:?} is not configured on this applier"
+                    "candidate mapping {preread_mapping_name:?} is not configured on this applier"
                 ))
             })?;
-        let (_, _, _, winning_digest) = decode_peer_baseline(&winning_baseline)?;
-        let key = PkPayload::decode(&key_payload)?;
+        let key = PkPayload::decode(&preread_key_payload)?;
         let pk_values = pk_payload_to_sync_values(spec, &key)?;
 
-        let rs_row = run_pg(
-            deadline,
-            "lock PG row state for convergence",
-            tx.query_opt(
-                &format!(
-                    "SELECT \"source_generation\"::text, \"local_version\" FROM {row_state_table}
-                     WHERE \"pipeline_id\" = $1 AND \"table_name\" = $2 AND \"key_payload\" = $3
-                     FOR UPDATE"
-                ),
-                &[&pipeline_id, &mapping_name, &key_payload.as_slice()],
-            ),
-        )
-        .await?;
-        let pg_local_ver = match &rs_row {
-            Some(r) => {
-                let g = parse_u64_numeric(r.get::<_, String>(0).as_str(), "rs.source_generation")?;
-                if g != live_target_gen {
-                    return Err(SyncError::ConflictPending(
-                        "PG row state belongs to another capture generation".into(),
-                    ));
-                }
-                r.get::<_, Option<i64>>(1)
-                    .map(|v| u64::try_from(v).unwrap_or(0))
-                    .unwrap_or(0)
-            }
-            None => 0,
-        };
-        let pg_row = read_pg_row_for_update(&tx, deadline, spec, &pk_values).await?;
-
-        // MySQL side, locked while the PG transaction above holds its locks.
+        // 2. Global lock order: MySQL FIRST (REPEATABLE READ), PostgreSQL SECOND (Serializable).
         tokio::time::timeout(
             deadline,
             mysql_conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
@@ -952,7 +876,7 @@ impl PgTargetApplier {
 
             let versions_q = MySql55Dialect
                 .qualified_name(expected_mysql.managed_schema(), MYSQL_CAPTURE_VERSIONS_TABLE)?;
-            let key_digest: [u8; 32] = Sha256::digest(&key_payload).into();
+            let key_digest: [u8; 32] = Sha256::digest(&preread_key_payload).into();
             let mysql_state: Option<(u64, u64, Option<Vec<u8>>)> = tokio::time::timeout(
                 deadline,
                 mtx.exec_first(
@@ -964,7 +888,7 @@ impl PgTargetApplier {
                     (
                         spec.peer_table.as_str(),
                         key_digest.to_vec(),
-                        key_payload.clone(),
+                        preread_key_payload.clone(),
                     ),
                 ),
             )
@@ -979,135 +903,258 @@ impl PgTargetApplier {
                 &pk_values,
             )
             .await?;
-
             let (mysql_gen, mysql_ver, mysql_peer) = mysql_state.ok_or_else(|| {
                 SyncError::ConflictPending("MySQL has no capture version for the decision key".into())
             })?;
-            let not_converged = |why: &str| {
-                Err(SyncError::ConflictPending(format!(
-                    "decision not converged on both ends: {why}"
-                )))
-            };
-            if mysql_gen != src_gen || mysql_ver < src_ver {
-                return not_converged("MySQL version does not cover the decision's MySQL version");
-            }
-            let Some(mysql_peer) = mysql_peer else {
-                return not_converged("MySQL has not recorded any PG baseline for the key");
-            };
-            let (peer_gen, peer_ver, peer_fp, _) = decode_peer_baseline(&mysql_peer)?;
-            if peer_fp != spec.mapping_fingerprint
-                || peer_gen != live_target_gen
-                || peer_ver != pg_local_ver
-                || pg_local_ver < tgt_ver
-            {
-                return not_converged("MySQL has not incorporated PG's current version");
-            }
-            if !live_rows_equal(spec, pg_row.as_ref(), mysql_row.as_ref())? {
-                return not_converged("live PG and MySQL rows differ");
-            }
-            let pg_wire = pg_row
-                .as_ref()
-                .map(|vals| encode_live_row_wire(spec, vals))
-                .transpose()?;
-            let live_digest = match pg_wire.as_deref() {
-                Some(w) => <[u8; 32]>::from(Sha256::digest(w)),
-                None => PeerImageEvidence::tombstone_digest(),
-            };
-            if pg_local_ver == tgt_ver && mysql_ver == src_ver {
-                let winning_live = if winning_is_tombstone {
-                    pg_row.is_none()
-                } else {
-                    live_digest == winning_digest
-                };
-                if !winning_live {
-                    return not_converged("converged row is not the decided winning image");
-                }
-            }
 
-            // PG incorporates MySQL's current version (rows are equal, so this changes no data).
-            upsert_pg_row_state_in_tx(
-                &tx,
+            // 3. PostgreSQL Serializable transaction SECOND (after MySQL locks are held).
+            let mut client = self.pool.get_client_with_reconnect().await?;
+            let tx = run_pg(
                 deadline,
-                &row_state_table,
-                &RowStateWrite {
-                    pipeline_id: pipeline_id.to_owned(),
-                    table_name: mapping_name.clone(),
-                    key_payload: key_payload.clone(),
-                    source_generation: live_target_gen,
-                    peer_baseline: encode_peer_baseline(
-                        mysql_gen,
-                        mysql_ver,
-                        spec.mapping_fingerprint,
-                        live_digest,
-                    )
-                    .to_vec(),
-                    peer_row_payload: pg_wire,
-                },
+                "begin PG live dual-end convergence transaction",
+                client
+                    .build_transaction()
+                    .isolation_level(tokio_postgres::IsolationLevel::Serializable)
+                    .start(),
             )
             .await?;
-            for (table, sql_desc) in [
-                (&cand_table, "promote conflict candidate to Converged"),
-                (&audit_table, "promote unified conflict audit to Converged"),
-            ] {
-                let updated = run_pg(
+            let pg_outcome: SyncResult<()> = async {
+                lock_and_verify_target_fence_in_tx(
+                    &tx,
                     deadline,
-                    sql_desc,
+                    schema,
+                    &self.pool.node_config().database,
+                    apply_ctx,
+                    &self.target_node_id,
+                    &self.holder_id,
+                )
+                .await?;
+                let live_target_gen = lock_and_verify_pg_local_generation_for_update_in_tx(
+                    &tx,
+                    deadline,
+                    schema,
+                    expected_target_gen,
+                )
+                .await?;
+
+                let cand = run_pg(
+                    deadline,
+                    "lock conflict candidate FOR UPDATE",
+                    tx.query_opt(
+                        &format!(
+                            "SELECT \"table_name\", \"key_payload\", \"source_node_id\", \"source_generation\"::text,
+                                    \"source_version\"::text, \"target_node_id\", \"target_generation\"::text,
+                                    \"target_version\"::text, \"audit_state\", \"winning_peer_baseline\",
+                                    \"winning_is_tombstone\"
+                             FROM {cand_table}
+                             WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
+                             FOR UPDATE"
+                        ),
+                        &[&pipeline_id, &resolution_id.as_slice()],
+                    ),
+                )
+                .await?
+                .ok_or_else(|| {
+                    SyncError::ConflictPending("unknown conflict candidate resolution_id".into())
+                })?;
+                let mapping_name: String = cand.get(0);
+                let key_payload: Vec<u8> = cand.get(1);
+                if mapping_name != preread_mapping_name || key_payload != preread_key_payload {
+                    return Err(SyncError::ConflictPending(
+                        "conflict candidate routing key changed between pre-read and locked verification"
+                            .into(),
+                    ));
+                }
+                let src_node: String = cand.get(2);
+                let src_gen = parse_u64_numeric(cand.get::<_, String>(3).as_str(), "cand.src_gen")?;
+                let src_ver = parse_u64_numeric(cand.get::<_, String>(4).as_str(), "cand.src_ver")?;
+                let tgt_node: String = cand.get(5);
+                let tgt_gen = parse_u64_numeric(cand.get::<_, String>(6).as_str(), "cand.tgt_gen")?;
+                let tgt_ver = parse_u64_numeric(cand.get::<_, String>(7).as_str(), "cand.tgt_ver")?;
+                let state: String = cand.get(8);
+                let winning_baseline: Vec<u8> = cand.get(9);
+                let winning_is_tombstone: bool = cand.get(10);
+                if src_node != context.origin_node_id()
+                    || src_gen != apply_ctx.scope.source_generation
+                    || tgt_node != self.target_node_id
+                    || tgt_gen != live_target_gen
+                {
+                    return Err(SyncError::LeaseLost(
+                        "conflict candidate endpoints or generations do not match the active fences".into(),
+                    ));
+                }
+                if state != "Repairing" {
+                    return Err(SyncError::ConflictPending(format!(
+                        "only a Repairing decision can converge (state {state:?})"
+                    )));
+                }
+                let (_, _, _, winning_digest) = decode_peer_baseline(&winning_baseline)?;
+
+                let rs_row = run_pg(
+                    deadline,
+                    "lock PG row state for convergence",
+                    tx.query_opt(
+                        &format!(
+                            "SELECT \"source_generation\"::text, \"local_version\" FROM {row_state_table}
+                             WHERE \"pipeline_id\" = $1 AND \"table_name\" = $2 AND \"key_payload\" = $3
+                             FOR UPDATE"
+                        ),
+                        &[&pipeline_id, &mapping_name, &key_payload.as_slice()],
+                    ),
+                )
+                .await?;
+                let pg_local_ver = match &rs_row {
+                    Some(r) => {
+                        let g = parse_u64_numeric(r.get::<_, String>(0).as_str(), "rs.source_generation")?;
+                        if g != live_target_gen {
+                            return Err(SyncError::ConflictPending(
+                                "PG row state belongs to another capture generation".into(),
+                            ));
+                        }
+                        r.get::<_, Option<i64>>(1)
+                            .map(|v| u64::try_from(v).unwrap_or(0))
+                            .unwrap_or(0)
+                    }
+                    None => 0,
+                };
+                let pg_row = read_pg_row_for_update(&tx, deadline, spec, &pk_values).await?;
+
+                let not_converged = |why: &str| {
+                    Err(SyncError::ConflictPending(format!(
+                        "decision not converged on both ends: {why}"
+                    )))
+                };
+                if mysql_gen != src_gen || mysql_ver < src_ver {
+                    return not_converged("MySQL version does not cover the decision's MySQL version");
+                }
+                let Some(mysql_peer) = mysql_peer else {
+                    return not_converged("MySQL has not recorded any PG baseline for the key");
+                };
+                let (peer_gen, peer_ver, peer_fp, _) = decode_peer_baseline(&mysql_peer)?;
+                if peer_fp != spec.mapping_fingerprint
+                    || peer_gen != live_target_gen
+                    || peer_ver != pg_local_ver
+                    || pg_local_ver < tgt_ver
+                {
+                    return not_converged("MySQL has not incorporated PG's current version");
+                }
+                if !live_rows_equal(spec, pg_row.as_ref(), mysql_row.as_ref())? {
+                    return not_converged("live PG and MySQL rows differ");
+                }
+                let pg_wire = pg_row
+                    .as_ref()
+                    .map(|vals| encode_live_row_wire(spec, vals))
+                    .transpose()?;
+                let live_digest = match pg_wire.as_deref() {
+                    Some(w) => <[u8; 32]>::from(Sha256::digest(w)),
+                    None => PeerImageEvidence::tombstone_digest(),
+                };
+                if pg_local_ver == tgt_ver && mysql_ver == src_ver {
+                    let winning_live = if winning_is_tombstone {
+                        pg_row.is_none()
+                    } else {
+                        live_digest == winning_digest
+                    };
+                    if !winning_live {
+                        return not_converged("converged row is not the decided winning image");
+                    }
+                }
+
+                // PG incorporates MySQL's current version (rows are equal, so this changes no data).
+                upsert_pg_row_state_in_tx(
+                    &tx,
+                    deadline,
+                    &row_state_table,
+                    &RowStateWrite {
+                        pipeline_id: pipeline_id.to_owned(),
+                        table_name: mapping_name.clone(),
+                        key_payload: key_payload.clone(),
+                        source_generation: live_target_gen,
+                        peer_baseline: encode_peer_baseline(
+                            mysql_gen,
+                            mysql_ver,
+                            spec.mapping_fingerprint,
+                            live_digest,
+                        )
+                        .to_vec(),
+                        peer_row_payload: pg_wire,
+                    },
+                )
+                .await?;
+                for (table, sql_desc) in [
+                    (&cand_table, "promote conflict candidate to Converged"),
+                    (&audit_table, "promote unified conflict audit to Converged"),
+                ] {
+                    let updated = run_pg(
+                        deadline,
+                        sql_desc,
+                        tx.execute(
+                            &format!(
+                                "UPDATE {table}
+                                 SET \"audit_state\" = 'Converged', \"updated_at\" = NOW()
+                                 WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
+                                   AND \"audit_state\" = 'Repairing'"
+                            ),
+                            &[&pipeline_id, &resolution_id.as_slice()],
+                        ),
+                    )
+                    .await?;
+                    if updated != 1 {
+                        return Err(SyncError::TransactionError {
+                            kind: TransactionKind::Other,
+                            message: format!("{sql_desc}: expected exactly one Repairing row, updated {updated}"),
+                        });
+                    }
+                }
+                run_pg(
+                    deadline,
+                    "record dual-end commit on candidate",
                     tx.execute(
                         &format!(
-                            "UPDATE {table}
-                             SET \"audit_state\" = 'Converged', \"updated_at\" = NOW()
-                             WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
-                               AND \"audit_state\" = 'Repairing'"
+                            "UPDATE {cand_table} SET \"source_committed\" = TRUE, \"target_committed\" = TRUE
+                             WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2"
                         ),
                         &[&pipeline_id, &resolution_id.as_slice()],
                     ),
                 )
                 .await?;
-                if updated != 1 {
-                    return Err(SyncError::TransactionError {
-                        kind: TransactionKind::Other,
-                        message: format!("{sql_desc}: expected exactly one Repairing row, updated {updated}"),
-                    });
+                let released = run_pg(
+                    deadline,
+                    "mark events of the converged decision ACK-ready",
+                    tx.execute(
+                        &format!(
+                            "UPDATE {applied_table}
+                             SET \"write_committed\" = TRUE, \"ack_ready\" = 1
+                             WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2
+                               AND \"source_generation\" = $3::text::numeric AND \"resolution_id\" = $4"
+                        ),
+                        &[
+                            &pipeline_id,
+                            &apply_ctx.scope.source_node_id,
+                            &apply_ctx.scope.source_generation.to_string(),
+                            &resolution_id.as_slice(),
+                        ],
+                    ),
+                )
+                .await?;
+                if released == 0 {
+                    return Err(SyncError::ConflictPending(
+                        "no ledger event references the converged decision".into(),
+                    ));
+                }
+                Ok(())
+            }
+            .await;
+            match pg_outcome {
+                Ok(()) => {
+                    run_pg(deadline, "commit PG convergence transaction", tx.commit()).await?;
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = tokio::time::timeout(deadline, tx.rollback()).await;
+                    Err(error)
                 }
             }
-            run_pg(
-                deadline,
-                "record dual-end commit on candidate",
-                tx.execute(
-                    &format!(
-                        "UPDATE {cand_table} SET \"source_committed\" = TRUE, \"target_committed\" = TRUE
-                         WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2"
-                    ),
-                    &[&pipeline_id, &resolution_id.as_slice()],
-                ),
-            )
-            .await?;
-            let released = run_pg(
-                deadline,
-                "mark events of the converged decision ACK-ready",
-                tx.execute(
-                    &format!(
-                        "UPDATE {applied_table}
-                         SET \"write_committed\" = TRUE, \"ack_ready\" = 1
-                         WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2
-                           AND \"source_generation\" = $3::text::numeric AND \"resolution_id\" = $4"
-                    ),
-                    &[
-                        &pipeline_id,
-                        &apply_ctx.scope.source_node_id,
-                        &apply_ctx.scope.source_generation.to_string(),
-                        &resolution_id.as_slice(),
-                    ],
-                ),
-            )
-            .await?;
-            if released == 0 {
-                return Err(SyncError::ConflictPending(
-                    "no ledger event references the converged decision".into(),
-                ));
-            }
-            run_pg(deadline, "commit PG convergence transaction", tx.commit()).await?;
-            Ok(())
         }
         .await;
         match outcome {
@@ -1942,9 +1989,6 @@ impl PgTargetApplier {
             ));
         }
         let ids = acked.event_ids().to_vec();
-        if ids.is_empty() {
-            return Ok(CleanedEvents::from_committed_cleanup(acked));
-        }
         let retention = acked.retention_days();
         let deadline = self.pool.query_timeout();
         let my_err = |what: &'static str| {
@@ -1968,7 +2012,7 @@ impl PgTargetApplier {
         .map_err(my_timeout("start MySQL source proof tx"))?
         .map_err(my_err("start MySQL source proof tx"))?;
 
-        let outcome: SyncResult<u64> = async {
+        let outcome: SyncResult<CommittedTargetCleanupProof> = async {
             if let Some(lock) = mysql_lock_name {
                 let held: Option<u64> = tokio::time::timeout(
                     deadline,
@@ -2042,37 +2086,131 @@ impl PgTargetApplier {
                     context.scope.source_generation
                 )));
             }
-            let placeholders = vec!["?"; ids.len()].join(", ");
-            let mut params: Vec<mysql_async::Value> = vec![mysql_async::Value::UInt(u64::from(retention))];
-            params.extend(ids.iter().map(|id| mysql_async::Value::UInt(*id)));
-            let eligible: Vec<u64> = tokio::time::timeout(
-                deadline,
-                mtx.exec(
-                    format!(
-                        "SELECT `o`.`id` FROM {outbox_q} AS `o`
-                         INNER JOIN (SELECT MAX(`id`) AS `max_id` FROM {outbox_q}) AS `sentinel`
-                           ON `o`.`id` < `sentinel`.`max_id`
-                         WHERE `o`.`status` = 1 AND `o`.`acked_at` IS NOT NULL
-                           AND `o`.`acked_at` <= DATE_SUB(NOW(), INTERVAL ? DAY)
-                           AND `o`.`id` IN ({placeholders})
-                         ORDER BY `o`.`id` LOCK IN SHARE MODE"
-                    ),
-                    mysql_async::Params::Positional(params),
-                ),
-            )
-            .await
-            .map_err(my_timeout("lock eligible MySQL ACKs"))?
-            .map_err(my_err("lock eligible MySQL ACKs"))?;
             let mut want = ids.clone();
             want.sort_unstable();
-            if eligible != want {
-                return Err(SyncError::ConflictPending(
-                    "MySQL source does not prove every event ACKed, past retention, and below the sentinel"
-                        .into(),
-                ));
+            if !ids.is_empty() {
+                let lower_case_table_names: Option<u64> = tokio::time::timeout(
+                    deadline,
+                    mtx.query_first("SELECT @@lower_case_table_names"),
+                )
+                .await
+                .map_err(my_timeout("read MySQL lower_case_table_names"))?
+                .map_err(my_err("read MySQL lower_case_table_names"))?;
+                let lower_case_table_names = lower_case_table_names.ok_or_else(|| {
+                    SyncError::SchemaMismatch("MySQL did not report lower_case_table_names".into())
+                })?;
+                let table_candidates: Vec<(String, String)> = tokio::time::timeout(
+                    deadline,
+                    mtx.exec(
+                        "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+                         WHERE LOWER(TABLE_SCHEMA) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)",
+                        (mschema, MYSQL_OUTBOX_TABLE),
+                    ),
+                )
+                .await
+                .map_err(my_timeout("resolve MySQL outbox table"))?
+                .map_err(my_err("resolve MySQL outbox table"))?;
+                let mut resolved = Vec::new();
+                for (stored_schema, stored_table) in table_candidates {
+                    if mysql_identifier_eq(&stored_schema, mschema, lower_case_table_names)?
+                        && mysql_identifier_eq(
+                            &stored_table,
+                            MYSQL_OUTBOX_TABLE,
+                            lower_case_table_names,
+                        )?
+                    {
+                        resolved.push((stored_schema, stored_table));
+                    }
+                }
+                let [(stored_schema, stored_table)] = resolved.as_slice() else {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "cannot resolve MySQL outbox `{mschema}`.`{MYSQL_OUTBOX_TABLE}` unambiguously under lower_case_table_names={lower_case_table_names} ({} match(es))",
+                        resolved.len()
+                    )));
+                };
+                let has_origin_col: Option<u64> = tokio::time::timeout(
+                    deadline,
+                    mtx.exec_first(
+                        "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+                         WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?
+                           AND LOWER(COLUMN_NAME) = 'origin_node_id'",
+                        (stored_schema, stored_table),
+                    ),
+                )
+                .await
+                .map_err(my_timeout("inspect MySQL outbox origin column"))?
+                .map_err(my_err("inspect MySQL outbox origin column"))?;
+                let has_origin = has_origin_col.unwrap_or(0) > 0;
+
+                let placeholders = vec!["?"; ids.len()].join(", ");
+                if has_origin {
+                    let id_params: Vec<mysql_async::Value> =
+                        ids.iter().map(|id| mysql_async::Value::UInt(*id)).collect();
+                    let origin_rows: Vec<(u64, Option<String>)> = tokio::time::timeout(
+                        deadline,
+                        mtx.exec(
+                            format!(
+                                "SELECT `id`, `origin_node_id` FROM {outbox_q}
+                                 WHERE `id` IN ({placeholders})
+                                 ORDER BY `id` LOCK IN SHARE MODE"
+                            ),
+                            mysql_async::Params::Positional(id_params),
+                        ),
+                    )
+                    .await
+                    .map_err(my_timeout("audit MySQL outbox origin_node_id"))?
+                    .map_err(my_err("audit MySQL outbox origin_node_id"))?;
+                    for (id, origin_opt) in origin_rows {
+                        let valid = origin_opt
+                            .as_deref()
+                            .is_some_and(|o| !o.is_empty() && o == context.scope.source_node_id);
+                        if !valid {
+                            return Err(SyncError::InvalidEventOrigin(format!(
+                                "MySQL sync_outbox row {id} has empty or mismatched origin_node_id {origin_opt:?} (expected {:?})",
+                                context.scope.source_node_id
+                            )));
+                        }
+                    }
+                }
+
+                let mut params: Vec<mysql_async::Value> =
+                    vec![mysql_async::Value::UInt(u64::from(retention))];
+                let origin_filter = if has_origin {
+                    params.push(mysql_async::Value::Bytes(
+                        context.scope.source_node_id.as_bytes().to_vec(),
+                    ));
+                    " AND BINARY `o`.`origin_node_id` = BINARY ?"
+                } else {
+                    ""
+                };
+                params.extend(ids.iter().map(|id| mysql_async::Value::UInt(*id)));
+                let eligible: Vec<u64> = tokio::time::timeout(
+                    deadline,
+                    mtx.exec(
+                        format!(
+                            "SELECT `o`.`id` FROM {outbox_q} AS `o`
+                             INNER JOIN (SELECT MAX(`id`) AS `max_id` FROM {outbox_q}) AS `sentinel`
+                               ON `o`.`id` < `sentinel`.`max_id`
+                             WHERE `o`.`status` = 1 AND `o`.`acked_at` IS NOT NULL
+                               AND `o`.`acked_at` <= DATE_SUB(NOW(), INTERVAL ? DAY){origin_filter}
+                               AND `o`.`id` IN ({placeholders})
+                             ORDER BY `o`.`id` LOCK IN SHARE MODE"
+                        ),
+                        mysql_async::Params::Positional(params),
+                    ),
+                )
+                .await
+                .map_err(my_timeout("lock eligible MySQL ACKs"))?
+                .map_err(my_err("lock eligible MySQL ACKs"))?;
+                if eligible != want {
+                    return Err(SyncError::ConflictPending(
+                        "MySQL source does not prove every event ACKed, past retention, and below the sentinel"
+                            .into(),
+                    ));
+                }
             }
 
-            // PG side under this direction's fence.
+            // PG side under this direction's fence (executed even when ids.is_empty()).
             let schema = self.pool.managed_schema();
             let mut client = self.pool.get_client_with_reconnect().await?;
             let tx = run_pg(
@@ -2081,37 +2219,65 @@ impl PgTargetApplier {
                 client.transaction(),
             )
             .await?;
-            lock_and_verify_target_fence_in_tx(
-                &tx,
-                deadline,
-                schema,
-                &self.pool.node_config().database,
-                context,
-                &self.target_node_id,
-                &self.holder_id,
-            )
-            .await?;
-            let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
-            let id_decimals: Vec<Decimal> = want.iter().copied().map(Decimal::from).collect();
-            let deleted = purge_pg_ack_ready_dedup_rows_in_tx(
-                &tx,
-                deadline,
-                &applied_table,
-                &context.scope,
-                &id_decimals,
-            )
-            .await?;
-            run_pg(deadline, "commit PG target cleanup", tx.commit()).await?;
-            Ok(deleted)
+            let pg_outcome: SyncResult<(PgEndpointIdentity, i64, u64)> = async {
+                let (pg_endpoint, fence_seq, _hwm) = lock_and_verify_target_fence_in_tx(
+                    &tx,
+                    deadline,
+                    schema,
+                    &self.pool.node_config().database,
+                    context,
+                    &self.target_node_id,
+                    &self.holder_id,
+                )
+                .await?;
+                let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
+                let deleted = if want.is_empty() {
+                    0
+                } else {
+                    let id_decimals: Vec<Decimal> =
+                        want.iter().copied().map(Decimal::from).collect();
+                    purge_pg_ack_ready_dedup_rows_in_tx(
+                        &tx,
+                        deadline,
+                        &applied_table,
+                        &context.scope,
+                        &id_decimals,
+                    )
+                    .await?
+                };
+                Ok((pg_endpoint, fence_seq, deleted))
+            }
+            .await;
+            let (pg_endpoint, fence_seq, deleted) = match pg_outcome {
+                Ok(values) => {
+                    run_pg(deadline, "commit PG target cleanup", tx.commit()).await?;
+                    values
+                }
+                Err(error) => {
+                    let _ = tokio::time::timeout(deadline, tx.rollback()).await;
+                    return Err(error);
+                }
+            };
+            let binding = pg_endpoint.cleanup_binding()?;
+            let target_fence_seq = u64::try_from(fence_seq).map_err(|_| {
+                SyncError::LeaseLost("PG target cleanup fence_seq must be positive".into())
+            })?;
+            Ok(CommittedTargetCleanupProof {
+                target_node_id: binding.target_node_id().to_owned(),
+                target_endpoint_fingerprint: binding.endpoint_fingerprint(),
+                target_lease_epoch: context.lease_epoch.0,
+                target_fence_seq,
+                deleted_rows: deleted,
+            })
         }
         .await;
         match outcome {
-            Ok(_) => {
+            Ok(proof) => {
                 tokio::time::timeout(deadline, mtx.commit())
                     .await
                     .map_err(my_timeout("release MySQL source locks"))?
                     .map_err(my_err("release MySQL source locks"))?;
-                Ok(CleanedEvents::from_committed_cleanup(acked))
+                CleanedEvents::from_committed_target_cleanup(acked, proof)
             }
             Err(error) => {
                 let _ = tokio::time::timeout(deadline, mtx.rollback()).await;
@@ -4041,13 +4207,46 @@ async fn lock_and_verify_pg_local_generation_in_tx(
     schema: &str,
     expected_target_gen: SourceGeneration,
 ) -> SyncResult<SourceGeneration> {
+    lock_and_verify_pg_local_generation_with_lock_in_tx(
+        tx,
+        deadline,
+        schema,
+        expected_target_gen,
+        "FOR SHARE",
+    )
+    .await
+}
+
+async fn lock_and_verify_pg_local_generation_for_update_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    schema: &str,
+    expected_target_gen: SourceGeneration,
+) -> SyncResult<SourceGeneration> {
+    lock_and_verify_pg_local_generation_with_lock_in_tx(
+        tx,
+        deadline,
+        schema,
+        expected_target_gen,
+        "FOR UPDATE",
+    )
+    .await
+}
+
+async fn lock_and_verify_pg_local_generation_with_lock_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    schema: &str,
+    expected_target_gen: SourceGeneration,
+    lock_clause: &str,
+) -> SyncResult<SourceGeneration> {
     let meta_table = quote_qualified_pg_table(schema, OUTBOX_META_TABLE)?;
     let row = run_pg(
         deadline,
-        "lock PG sync_outbox_meta FOR SHARE to verify live target generation",
+        "lock PG sync_outbox_meta to verify live target generation",
         tx.query_opt(
             &format!(
-                "SELECT \"source_generation\"::text FROM {meta_table} WHERE \"id\" = 1 FOR SHARE"
+                "SELECT \"source_generation\"::text FROM {meta_table} WHERE \"id\" = 1 {lock_clause}"
             ),
             &[],
         ),

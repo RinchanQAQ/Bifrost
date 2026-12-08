@@ -33,7 +33,7 @@ use crate::config::{DbDriver, NodeConfig, SecretString, TlsConfig, TlsMode};
 use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind};
 use crate::core::models::{
     AckedEvents, ApplyContext, BidirectionalApplyContext, CleanedEvents, CommittedEvents,
-    EventChangeMapping, EventIdentity, OutboxEvent, OutboxWatermark,
+    EventChangeMapping, EventIdentity, OutboxEvent, OutboxWatermark, TargetCleanupBinding,
 };
 use crate::core::row_payload::ExternalColumnRead;
 use crate::core::traits::{DbConnector, SourceReader};
@@ -675,6 +675,12 @@ pub struct MySql55SourceReader {
 }
 
 impl MySql55SourceReader {
+    /// Binds this source reader's acker to a verified live target endpoint for GAP-04 `purge_acked`.
+    pub fn with_target_cleanup_binding(mut self, binding: TargetCleanupBinding) -> Self {
+        self.acker = self.acker.with_target_cleanup_binding(binding);
+        self
+    }
+
     pub async fn check_lease(&self) -> SyncResult<()> {
         self.lease.lock().await.check().await
     }
@@ -863,14 +869,32 @@ impl SourceReader for MySql55SourceReader {
 
 pub(crate) const MAX_NODE_ID_BYTES: usize = 128;
 
-/// Validates a node identifier against SPEC §4.2 #3 (non-empty UTF-8, max 128 bytes).
+/// Returns `true` iff `value` is a valid SPEC §4.2 #3 node identifier:
+/// non-empty, no leading/trailing whitespace, no NUL bytes, and at most 128 UTF-8 bytes.
+pub(crate) fn is_valid_node_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.len() <= MAX_NODE_ID_BYTES
+        && !value.contains('\0')
+}
+
+/// Validates a node identifier against SPEC §4.2 #3 (non-empty UTF-8, no surrounding whitespace,
+/// no NUL bytes, max 128 bytes).
 pub(crate) fn validate_node_id(
     value: &str,
     field: &str,
     make_err: impl FnOnce(String) -> SyncError,
 ) -> SyncResult<()> {
-    if value.trim().is_empty() {
+    if value.is_empty() {
         return Err(make_err(format!("{field} must not be empty")));
+    }
+    if value.trim() != value {
+        return Err(make_err(format!(
+            "{field} must not have leading or trailing whitespace"
+        )));
+    }
+    if value.contains('\0') {
+        return Err(make_err(format!("{field} must not contain NUL bytes")));
     }
     if value.len() > MAX_NODE_ID_BYTES {
         return Err(make_err(format!(
@@ -1047,6 +1071,35 @@ mod tests {
         assert!(lock.is_ascii());
         assert_eq!(lock, lock_name(&long_id));
         assert_ne!(lock, lock_name("different"));
+    }
+
+    #[test]
+    fn validate_node_id_rejects_empty_whitespace_nul_and_oversized() {
+        for valid in ["mysql", "pg_1", "a", &"x".repeat(128), &"🚀".repeat(32)] {
+            assert!(is_valid_node_id(valid), "expected valid: {valid:?}");
+            validate_node_id(valid, "node_id", SyncError::ConfigurationError).unwrap();
+        }
+        let too_long_ascii = "x".repeat(129);
+        let too_long_utf8 = "节".repeat(43);
+        for invalid in [
+            "",
+            " ",
+            "\t",
+            " node",
+            "node ",
+            "\nnode",
+            "node\r",
+            "no\0de",
+            "\0",
+            too_long_ascii.as_str(),
+            too_long_utf8.as_str(),
+        ] {
+            assert!(!is_valid_node_id(invalid), "expected invalid: {invalid:?}");
+            assert!(
+                validate_node_id(invalid, "node_id", SyncError::ConfigurationError).is_err(),
+                "expected validate_node_id err for {invalid:?}"
+            );
+        }
     }
 
     #[test]

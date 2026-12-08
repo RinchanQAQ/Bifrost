@@ -46,6 +46,25 @@ pub struct MySqlPipelineStateRow {
     pub fence_seq: u64,
 }
 
+const LEGACY_PIPELINE_STATE_NEW_TABLE: &str = "sync_pipeline_state__n3_new";
+const LEGACY_PIPELINE_STATE_BACKUP_TABLE: &str = "sync_pipeline_state__n3_bak";
+
+/// Explicit migration mapping for one legacy M2.5 4-column `sync_pipeline_state` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyPipelineStateMigration {
+    pub pipeline_id: String,
+    pub source_node_id: String,
+    pub target_node_id: String,
+    pub inbound_source_generation: Option<u64>,
+}
+
+/// Result of [`MySql55TargetSchemaManager::migrate_legacy_pipeline_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyPipelineStateMigrationReport {
+    AlreadyCanonical,
+    Migrated { rows_migrated: usize },
+}
+
 /// Durable conflict-handoff progress stored in MySQL `sync_conflict_handoff`.
 ///
 /// Reconstructed solely from durable tables after a crash (M4 recovery), with zero reliance on
@@ -490,6 +509,304 @@ impl MySql55TargetSchemaManager {
         let deadline = self.connector.query_timeout();
         let mut conn = self.connector.get_conn().await?;
         verify_target_system_tables_on_conn(&mut conn, deadline, &self.managed_schema).await
+    }
+
+    /// Explicitly migrates an existing M2.5 4-column `sync_pipeline_state` table (`PRIMARY KEY
+    /// (pipeline_id)`) to the canonical 9-column N-3 schema (`PRIMARY KEY (pipeline_id,
+    /// source_node_id)`). Never silently alters drifted schemas and fails closed before any DDL
+    /// if any validation or unmapped-row check fails.
+    pub async fn migrate_legacy_pipeline_state(
+        &self,
+        migrations: &[LegacyPipelineStateMigration],
+    ) -> SyncResult<LegacyPipelineStateMigrationReport> {
+        let mut by_pipeline: BTreeMap<&str, &LegacyPipelineStateMigration> = BTreeMap::new();
+        for spec in migrations {
+            validate_node_id(
+                &spec.pipeline_id,
+                "pipeline_id",
+                SyncError::ConfigurationError,
+            )?;
+            validate_link_node_ids(
+                &spec.source_node_id,
+                &spec.target_node_id,
+                SyncError::ConfigurationError,
+            )?;
+            if spec.inbound_source_generation == Some(0) {
+                return Err(SyncError::ConfigurationError(format!(
+                    "inbound_source_generation for pipeline {:?} must be non-zero",
+                    spec.pipeline_id
+                )));
+            }
+            if by_pipeline
+                .insert(spec.pipeline_id.as_str(), spec)
+                .is_some()
+            {
+                return Err(SyncError::ConfigurationError(format!(
+                    "duplicate pipeline_id {:?} in legacy pipeline state migration list",
+                    spec.pipeline_id
+                )));
+            }
+        }
+
+        let deadline = self.connector.query_timeout();
+        let mut conn = self.connector.get_conn().await?;
+
+        for staging_name in [
+            LEGACY_PIPELINE_STATE_NEW_TABLE,
+            LEGACY_PIPELINE_STATE_BACKUP_TABLE,
+        ] {
+            if lookup_table_with_lctn(&mut conn, deadline, &self.managed_schema, staging_name)
+                .await?
+                .is_some()
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "cannot migrate `{}`.`{TARGET_PIPELINE_STATE_TABLE}` while staging/backup table `{staging_name}` exists",
+                    self.managed_schema
+                )));
+            }
+        }
+
+        let (actual_cols, actual_pk) = inspect_innodb_table_structure_on_conn(
+            &mut conn,
+            deadline,
+            &self.managed_schema,
+            TARGET_PIPELINE_STATE_TABLE,
+        )
+        .await?;
+
+        let canonical_spec = EXPECTED_TABLES
+            .iter()
+            .find(|spec| spec.name == TARGET_PIPELINE_STATE_TABLE)
+            .expect("TARGET_PIPELINE_STATE_TABLE in EXPECTED_TABLES");
+
+        let state_q =
+            MySql55Dialect.qualified_name(&self.managed_schema, TARGET_PIPELINE_STATE_TABLE)?;
+
+        if is_exact_canonical_pipeline_state(&actual_cols, &actual_pk, canonical_spec) {
+            for spec in migrations {
+                let rows: Vec<(String, String)> = run(
+                    deadline,
+                    "verify canonical sync_pipeline_state rows for migration specs",
+                    conn.exec(
+                        format!(
+                            "SELECT `source_node_id`, `target_node_id` FROM {state_q} \
+                             WHERE BINARY `pipeline_id` = BINARY ?"
+                        ),
+                        (spec.pipeline_id.as_str(),),
+                    ),
+                )
+                .await?;
+                for (existing_src, existing_tgt) in rows {
+                    validate_link_node_ids(
+                        &existing_src,
+                        &existing_tgt,
+                        SyncError::SchemaMismatch,
+                    )?;
+                    if existing_src != spec.source_node_id || existing_tgt != spec.target_node_id {
+                        return Err(SyncError::SchemaMismatch(format!(
+                            "canonical sync_pipeline_state row for pipeline {:?} has ({existing_src:?}, {existing_tgt:?}), conflicting with migration spec ({:?}, {:?})",
+                            spec.pipeline_id, spec.source_node_id, spec.target_node_id
+                        )));
+                    }
+                }
+            }
+            return Ok(LegacyPipelineStateMigrationReport::AlreadyCanonical);
+        }
+
+        if !is_exact_legacy_pipeline_state(&actual_cols, &actual_pk) {
+            return Err(SyncError::SchemaMismatch(format!(
+                "MySQL table `{}`.`{TARGET_PIPELINE_STATE_TABLE}` matches neither canonical N-3 nor legacy M2.5 4-column schema",
+                self.managed_schema
+            )));
+        }
+
+        let legacy_rows =
+            read_legacy_pipeline_rows_on_conn(&mut conn, deadline, &state_q, false).await?;
+        let mut expected_rows = Vec::with_capacity(legacy_rows.len());
+        for row in &legacy_rows {
+            validate_node_id(
+                &row.pipeline_id,
+                "legacy sync_pipeline_state.pipeline_id",
+                SyncError::SchemaMismatch,
+            )?;
+            let Some(spec) = by_pipeline.get(row.pipeline_id.as_str()) else {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "legacy sync_pipeline_state row for pipeline {:?} has no explicit migration mapping",
+                    row.pipeline_id
+                )));
+            };
+            let effective_gen = spec
+                .inbound_source_generation
+                .unwrap_or(row.source_generation);
+            if effective_gen == 0 || row.fence_seq == 0 {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "legacy sync_pipeline_state row for pipeline {:?} has invalid effective source_generation={effective_gen} or fence_seq={}",
+                    row.pipeline_id, row.fence_seq
+                )));
+            }
+            expected_rows.push(MySqlPipelineStateRow {
+                pipeline_id: row.pipeline_id.clone(),
+                source_node_id: spec.source_node_id.clone(),
+                target_node_id: spec.target_node_id.clone(),
+                source_generation: effective_gen,
+                event_id_high_watermark: 0,
+                lease_epoch: row.lease_epoch,
+                holder_id: String::new(),
+                fence_seq: row.fence_seq,
+            });
+        }
+
+        let new_q =
+            MySql55Dialect.qualified_name(&self.managed_schema, LEGACY_PIPELINE_STATE_NEW_TABLE)?;
+        let bak_q = MySql55Dialect
+            .qualified_name(&self.managed_schema, LEGACY_PIPELINE_STATE_BACKUP_TABLE)?;
+
+        run(
+            deadline,
+            "create staging N-3 sync_pipeline_state table",
+            conn.query_drop(pipeline_state_table_ddl(&new_q)),
+        )
+        .await?;
+
+        let copy_res = async {
+            run(
+                deadline,
+                "start transaction to copy legacy sync_pipeline_state rows",
+                conn.query_drop("START TRANSACTION"),
+            )
+            .await?;
+            let tx_body = async {
+                let locked_rows =
+                    read_legacy_pipeline_rows_on_conn(&mut conn, deadline, &state_q, true).await?;
+                if locked_rows != legacy_rows {
+                    return Err(SyncError::SchemaMismatch(
+                        "concurrent modification detected on legacy sync_pipeline_state during N-3 migration"
+                            .into(),
+                    ));
+                }
+                let insert_sql = format!(
+                    "INSERT INTO {new_q} \
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                      `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`) \
+                     VALUES (?, ?, ?, ?, 0, ?, '', ?, UTC_TIMESTAMP())"
+                );
+                for row in &expected_rows {
+                    run(
+                        deadline,
+                        "copy migrated row into N-3 staging table",
+                        conn.exec_drop(
+                            &insert_sql,
+                            (
+                                row.pipeline_id.as_str(),
+                                row.source_node_id.as_str(),
+                                row.target_node_id.as_str(),
+                                row.source_generation,
+                                row.lease_epoch,
+                                row.fence_seq,
+                            ),
+                        ),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+
+            match tx_body {
+                Ok(()) => {
+                    run(
+                        deadline,
+                        "commit staging N-3 sync_pipeline_state copy",
+                        conn.query_drop("COMMIT"),
+                    )
+                    .await
+                }
+                Err(err) => {
+                    let _ = run(
+                        deadline,
+                        "rollback staging N-3 sync_pipeline_state copy",
+                        conn.query_drop("ROLLBACK"),
+                    )
+                    .await;
+                    Err(err)
+                }
+            }
+        }
+        .await;
+
+        if let Err(err) = copy_res {
+            let _ = run(
+                deadline,
+                "drop staging N-3 sync_pipeline_state table after failed copy",
+                conn.query_drop(format!("DROP TABLE IF EXISTS {new_q}")),
+            )
+            .await;
+            return Err(err);
+        }
+
+        let rename_res = run(
+            deadline,
+            "atomically swap N-3 sync_pipeline_state table",
+            conn.query_drop(format!(
+                "RENAME TABLE {state_q} TO {bak_q}, {new_q} TO {state_q}"
+            )),
+        )
+        .await;
+        if let Err(err) = rename_res {
+            if lookup_table_with_lctn(
+                &mut conn,
+                deadline,
+                &self.managed_schema,
+                LEGACY_PIPELINE_STATE_BACKUP_TABLE,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+            {
+                let _ = run(
+                    deadline,
+                    "drop staging N-3 sync_pipeline_state table after failed rename",
+                    conn.query_drop(format!("DROP TABLE IF EXISTS {new_q}")),
+                )
+                .await;
+            }
+            return Err(err);
+        }
+
+        let (post_cols, post_pk) = inspect_innodb_table_structure_on_conn(
+            &mut conn,
+            deadline,
+            &self.managed_schema,
+            TARGET_PIPELINE_STATE_TABLE,
+        )
+        .await?;
+        if !is_exact_canonical_pipeline_state(&post_cols, &post_pk, canonical_spec) {
+            return Err(SyncError::SchemaMismatch(
+                "migrated sync_pipeline_state failed canonical N-3 schema verification".into(),
+            ));
+        }
+
+        let migrated_rows =
+            read_all_canonical_pipeline_rows_on_conn(&mut conn, deadline, &state_q).await?;
+        if migrated_rows != expected_rows {
+            return Err(SyncError::SchemaMismatch(format!(
+                "migrated sync_pipeline_state rows mismatch expected snapshot (expected {} rows, got {})",
+                expected_rows.len(),
+                migrated_rows.len()
+            )));
+        }
+
+        run(
+            deadline,
+            "drop legacy sync_pipeline_state backup table",
+            conn.query_drop(format!("DROP TABLE {bak_q}")),
+        )
+        .await?;
+
+        Ok(LegacyPipelineStateMigrationReport::Migrated {
+            rows_migrated: expected_rows.len(),
+        })
     }
 
     /// Idempotently inserts the initial direction state row into `sync_pipeline_state` if absent,
@@ -1095,6 +1412,201 @@ pub(crate) async fn verify_innodb_table_on_conn(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LegacyPipelineStateRow {
+    pipeline_id: String,
+    source_generation: u64,
+    lease_epoch: u64,
+    fence_seq: u64,
+}
+
+const LEGACY_PIPELINE_STATE_COLUMNS: &[ExpectedColumn] = &[
+    col("pipeline_id", "varchar", false, false),
+    col("source_generation", "bigint", true, false),
+    col("lease_epoch", "bigint", true, false),
+    col("fence_seq", "bigint", true, false),
+];
+
+fn column_matches_spec(
+    actual_cols: &BTreeMap<String, (String, String, String)>,
+    expected: &ExpectedColumn,
+) -> SyncResult<()> {
+    let Some((data_type, column_type, is_nullable)) = actual_cols.get(expected.name) else {
+        return Err(SyncError::SchemaMismatch(format!(
+            "missing required column `{}`",
+            expected.name
+        )));
+    };
+    if !data_type.eq_ignore_ascii_case(expected.data_type) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "column `{}` has data_type {data_type:?}, expected {:?}",
+            expected.name, expected.data_type
+        )));
+    }
+    let lower_col_type = column_type.to_ascii_lowercase();
+    if expected.must_be_unsigned && !lower_col_type.contains("unsigned") {
+        return Err(SyncError::SchemaMismatch(format!(
+            "column `{}` must be UNSIGNED, got {column_type:?}",
+            expected.name
+        )));
+    }
+    let actual_nullable = is_nullable.eq_ignore_ascii_case("YES");
+    if actual_nullable != expected.nullable {
+        return Err(SyncError::SchemaMismatch(format!(
+            "column `{}` nullability is {actual_nullable}, expected {}",
+            expected.name, expected.nullable
+        )));
+    }
+    Ok(())
+}
+
+fn is_exact_legacy_pipeline_state(
+    actual_cols: &BTreeMap<String, (String, String, String)>,
+    actual_pk: &[String],
+) -> bool {
+    actual_cols.len() == LEGACY_PIPELINE_STATE_COLUMNS.len()
+        && actual_pk.len() == 1
+        && actual_pk[0] == "pipeline_id"
+        && LEGACY_PIPELINE_STATE_COLUMNS
+            .iter()
+            .all(|expected| column_matches_spec(actual_cols, expected).is_ok())
+}
+
+fn is_exact_canonical_pipeline_state(
+    actual_cols: &BTreeMap<String, (String, String, String)>,
+    actual_pk: &[String],
+    canonical_spec: &ExpectedTableSpec,
+) -> bool {
+    actual_cols.len() == canonical_spec.columns.len()
+        && actual_pk.iter().map(String::as_str).collect::<Vec<_>>() == canonical_spec.primary_key
+        && canonical_spec
+            .columns
+            .iter()
+            .all(|expected| column_matches_spec(actual_cols, expected).is_ok())
+}
+
+async fn inspect_innodb_table_structure_on_conn(
+    conn: &mut Conn,
+    deadline: Duration,
+    schema: &str,
+    table_name: &str,
+) -> SyncResult<(BTreeMap<String, (String, String, String)>, Vec<String>)> {
+    let Some((stored_schema, stored_table, engine, table_type)) =
+        lookup_table_with_lctn(conn, deadline, schema, table_name).await?
+    else {
+        return Err(SyncError::SchemaMismatch(format!(
+            "missing MySQL target system table `{schema}`.`{table_name}`"
+        )));
+    };
+    if !engine
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case("InnoDB"))
+        || !table_type.eq_ignore_ascii_case("BASE TABLE")
+    {
+        return Err(SyncError::SchemaMismatch(format!(
+            "MySQL target system table `{schema}`.`{table_name}` must be an InnoDB BASE TABLE, got engine={engine:?}, type={table_type:?}"
+        )));
+    }
+
+    let col_rows: Vec<(String, String, String, String)> = run(
+        deadline,
+        "inspect MySQL target system table columns",
+        conn.exec(
+            "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE \
+             FROM information_schema.COLUMNS \
+             WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
+             ORDER BY ORDINAL_POSITION",
+            (&stored_schema, &stored_table),
+        ),
+    )
+    .await?;
+
+    let mut actual_cols = BTreeMap::new();
+    for (name, data_type, column_type, is_nullable) in col_rows {
+        if data_type.eq_ignore_ascii_case("json") {
+            return Err(SyncError::SchemaMismatch(format!(
+                "MySQL target system table `{schema}`.`{table_name}` contains forbidden JSON column `{name}`"
+            )));
+        }
+        actual_cols.insert(name, (data_type, column_type, is_nullable));
+    }
+
+    let pk_rows: Vec<(u32, String)> = run(
+        deadline,
+        "inspect MySQL target system table primary key",
+        conn.exec(
+            "SELECT SEQ_IN_INDEX, COLUMN_NAME \
+             FROM information_schema.STATISTICS \
+             WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
+               AND INDEX_NAME = 'PRIMARY' \
+             ORDER BY SEQ_IN_INDEX",
+            (&stored_schema, &stored_table),
+        ),
+    )
+    .await?;
+    let actual_pk: Vec<String> = pk_rows.into_iter().map(|(_, c)| c).collect();
+    Ok((actual_cols, actual_pk))
+}
+
+async fn read_legacy_pipeline_rows_on_conn(
+    conn: &mut Conn,
+    deadline: Duration,
+    qualified_table: &str,
+    for_update: bool,
+) -> SyncResult<Vec<LegacyPipelineStateRow>> {
+    let lock_clause = if for_update { " FOR UPDATE" } else { "" };
+    let rows: Vec<Row> = run(
+        deadline,
+        "read legacy MySQL sync_pipeline_state rows",
+        conn.query(format!(
+            "SELECT `pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq` \
+             FROM {qualified_table} ORDER BY `pipeline_id`{lock_clause}"
+        )),
+    )
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        out.push(LegacyPipelineStateRow {
+            pipeline_id: take_string(&mut row, 0, "pipeline_id")?,
+            source_generation: take_u64(&mut row, 1, "source_generation")?,
+            lease_epoch: take_u64(&mut row, 2, "lease_epoch")?,
+            fence_seq: take_u64(&mut row, 3, "fence_seq")?,
+        });
+    }
+    Ok(out)
+}
+
+async fn read_all_canonical_pipeline_rows_on_conn(
+    conn: &mut Conn,
+    deadline: Duration,
+    qualified_table: &str,
+) -> SyncResult<Vec<MySqlPipelineStateRow>> {
+    let rows: Vec<Row> = run(
+        deadline,
+        "read migrated MySQL sync_pipeline_state rows",
+        conn.query(format!(
+            "SELECT `pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                    `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq` \
+             FROM {qualified_table} ORDER BY `pipeline_id`, `source_node_id`"
+        )),
+    )
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        out.push(MySqlPipelineStateRow {
+            pipeline_id: take_string(&mut row, 0, "pipeline_id")?,
+            source_node_id: take_string(&mut row, 1, "source_node_id")?,
+            target_node_id: take_string(&mut row, 2, "target_node_id")?,
+            source_generation: take_u64(&mut row, 3, "source_generation")?,
+            event_id_high_watermark: take_u64(&mut row, 4, "event_id_high_watermark")?,
+            lease_epoch: take_u64(&mut row, 5, "lease_epoch")?,
+            holder_id: take_string(&mut row, 6, "holder_id")?,
+            fence_seq: take_u64(&mut row, 7, "fence_seq")?,
+        });
+    }
+    Ok(out)
+}
+
 /// Fail-closed structural verification of all 6 MySQL target system tables on an active connection.
 pub(crate) async fn verify_target_system_tables_on_conn(
     conn: &mut Conn,
@@ -1104,98 +1616,32 @@ pub(crate) async fn verify_target_system_tables_on_conn(
     MySql55Dialect.quote_identifier(schema)?;
 
     for spec in EXPECTED_TABLES {
-        let Some((stored_schema, stored_table, engine, table_type)) =
-            lookup_table_with_lctn(conn, deadline, schema, spec.name).await?
-        else {
-            return Err(SyncError::SchemaMismatch(format!(
-                "missing MySQL target system table `{schema}`.`{}`",
-                spec.name
-            )));
-        };
-        if !engine
-            .as_deref()
-            .is_some_and(|e| e.eq_ignore_ascii_case("InnoDB"))
-            || !table_type.eq_ignore_ascii_case("BASE TABLE")
+        let (actual_cols, actual_pk) =
+            inspect_innodb_table_structure_on_conn(conn, deadline, schema, spec.name).await?;
+
+        if spec.name == TARGET_PIPELINE_STATE_TABLE
+            && is_exact_legacy_pipeline_state(&actual_cols, &actual_pk)
         {
             return Err(SyncError::SchemaMismatch(format!(
-                "MySQL target system table `{schema}`.`{}` must be an InnoDB BASE TABLE, got engine={engine:?}, type={table_type:?}",
+                "MySQL target system table `{schema}`.`{}` has legacy M2.5 4-column schema; run MySql55TargetSchemaManager::migrate_legacy_pipeline_state before continuing",
                 spec.name
             )));
-        }
-
-        // Read all columns using the resolved stored (TABLE_SCHEMA, TABLE_NAME).
-        let col_rows: Vec<(String, String, String, String)> = run(
-            deadline,
-            "inspect MySQL target system table columns",
-            conn.exec(
-                "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE \
-                 FROM information_schema.COLUMNS \
-                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
-                 ORDER BY ORDINAL_POSITION",
-                (&stored_schema, &stored_table),
-            ),
-        )
-        .await?;
-
-        let mut actual_cols = BTreeMap::new();
-        for (name, data_type, column_type, is_nullable) in col_rows {
-            if data_type.eq_ignore_ascii_case("json") {
-                return Err(SyncError::SchemaMismatch(format!(
-                    "MySQL target system table `{schema}`.`{}` contains forbidden JSON column `{name}`",
-                    spec.name
-                )));
-            }
-            actual_cols.insert(name, (data_type, column_type, is_nullable));
         }
 
         for expected in spec.columns {
-            let Some((data_type, column_type, is_nullable)) = actual_cols.get(expected.name) else {
-                return Err(SyncError::SchemaMismatch(format!(
-                    "MySQL target system table `{schema}`.`{}` is missing required column `{}`",
-                    spec.name, expected.name
-                )));
-            };
-            if !data_type.eq_ignore_ascii_case(expected.data_type) {
-                return Err(SyncError::SchemaMismatch(format!(
-                    "MySQL target system table `{schema}`.`{}` column `{}` has data_type {:?}, expected {:?}",
-                    spec.name, expected.name, data_type, expected.data_type
-                )));
-            }
-            let lower_col_type = column_type.to_ascii_lowercase();
-            if expected.must_be_unsigned && !lower_col_type.contains("unsigned") {
-                return Err(SyncError::SchemaMismatch(format!(
-                    "MySQL target system table `{schema}`.`{}` column `{}` must be UNSIGNED, got {:?}",
-                    spec.name, expected.name, column_type
-                )));
-            }
-            let actual_nullable = is_nullable.eq_ignore_ascii_case("YES");
-            if actual_nullable != expected.nullable {
-                return Err(SyncError::SchemaMismatch(format!(
-                    "MySQL target system table `{schema}`.`{}` column `{}` nullability is {}, expected {}",
-                    spec.name, expected.name, actual_nullable, expected.nullable
-                )));
-            }
+            column_matches_spec(&actual_cols, expected).map_err(|err| {
+                SyncError::SchemaMismatch(format!(
+                    "MySQL target system table `{schema}`.`{}`: {err}",
+                    spec.name
+                ))
+            })?;
         }
 
-        // Verify PRIMARY KEY columns and exact order using resolved stored identifiers.
-        let pk_rows: Vec<(u32, String)> = run(
-            deadline,
-            "inspect MySQL target system table primary key",
-            conn.exec(
-                "SELECT SEQ_IN_INDEX, COLUMN_NAME \
-                 FROM information_schema.STATISTICS \
-                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
-                   AND INDEX_NAME = 'PRIMARY' \
-                 ORDER BY SEQ_IN_INDEX",
-                (&stored_schema, &stored_table),
-            ),
-        )
-        .await?;
-        let actual_pk: Vec<&str> = pk_rows.iter().map(|(_, c)| c.as_str()).collect();
-        if actual_pk != spec.primary_key {
+        let pk_refs: Vec<&str> = actual_pk.iter().map(String::as_str).collect();
+        if pk_refs != spec.primary_key {
             return Err(SyncError::SchemaMismatch(format!(
                 "MySQL target system table `{schema}`.`{}` has PRIMARY KEY {:?}, expected {:?}",
-                spec.name, actual_pk, spec.primary_key
+                spec.name, pk_refs, spec.primary_key
             )));
         }
     }

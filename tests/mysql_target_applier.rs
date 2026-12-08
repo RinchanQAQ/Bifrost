@@ -13,6 +13,7 @@ use bifrost::config::{
 };
 use bifrost::connectors::mysql55::{
     CapturePools, MySql55Connector,
+    acker::{AckerConfig, MySql55Acker},
     applier::{
         ApplierFault, BidirectionalApplyOptions, MySql55TargetApplier, MySqlTargetTableSpec,
         PgCommittedConflictProof, PgRepairRowExpectation, compute_resolution_id,
@@ -26,11 +27,13 @@ use bifrost::connectors::mysql55::{
     metadata::BidirectionalPreflightOptions,
     target_schema::{
         APPLIED_EVENTS_TABLE, BOOTSTRAP_STATE_TABLE, CONFLICT_HANDOFF_TABLE, ConflictHandoffRecord,
-        DEAD_LETTER_TABLE, MySql55TargetSchemaManager, MySqlBootstrapStateRow,
-        TARGET_PIPELINE_STATE_TABLE, TARGET_ROW_VERSIONS_TABLE,
+        DEAD_LETTER_TABLE, LegacyPipelineStateMigration, LegacyPipelineStateMigrationReport,
+        MySql55TargetSchemaManager, MySqlBootstrapStateRow, TARGET_PIPELINE_STATE_TABLE,
+        TARGET_ROW_VERSIONS_TABLE,
     },
     trigger::{BidirectionalCapture, TriggerManager},
 };
+use bifrost::connectors::postgres::cleanup::PgEndpointIdentity;
 use bifrost::core::conflict::{
     AuditKey, ClockEvidence, ConflictDetectType, ConflictPolicy, ConflictResolveType,
     EventCausality, KeyVersionEvidence, NodePriority, PeerImageEvidence, RowVersion,
@@ -38,9 +41,9 @@ use bifrost::core::conflict::{
 use bifrost::core::errors::SyncError;
 use bifrost::core::metadata::{MappingFingerprint, MysqlPayloadBudget, PrimaryKeyGeneration};
 use bifrost::core::models::{
-    AckedEvents, AffectedKey, ApplyBatch, ApplyContext, BidirectionalApplyBatch,
-    BidirectionalApplyContext, ChangeRow, EventChangeMapping, EventScope, LeaseEpoch, OpType,
-    OutboxEvent, PkComponent, PkPayload, SyncValue,
+    AffectedKey, ApplyBatch, ApplyContext, BidirectionalApplyBatch, BidirectionalApplyContext,
+    ChangeRow, EventChangeMapping, EventScope, LeaseEpoch, OpType, OutboxEvent, PkComponent,
+    PkPayload, SyncValue,
 };
 use bifrost::core::row_payload::{
     RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
@@ -2291,16 +2294,34 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
                 ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?.is_empty());
             }
         }
+        let expected_pg = PgEndpointIdentity::inspect_live(
+            &pg_client,
+            std::time::Duration::from_secs(5),
+            &pg_schema,
+            "pg",
+        )
+        .await?;
+        let wrong_pg_node = PgEndpointIdentity::inspect_live(
+            &pg_client,
+            std::time::Duration::from_secs(5),
+            &pg_schema,
+            "other_pg",
+        )
+        .await?;
         let proof = PgCommittedConflictProof::inspect_committed_pg(
             &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
         ).await?;
         ensure!(matches!(
-            applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 5, std::slice::from_ref(&proof)).await,
+            applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &wrong_pg_node, std::slice::from_ref(&proof)).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 5, &expected_pg, std::slice::from_ref(&proof)).await,
             Err(SyncError::ConflictPending(_))
         ));
         ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?.is_empty());
         let final_receipt = applier_restarted
-            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof])
+            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg, &[proof])
             .await?;
         ensure!(final_receipt.ack_ready_event_ids() == [700]);
         ensure!(applier_restarted.event_watermark("pipe-m4").await?.unwrap().event_id_high_watermark == 700);
@@ -2513,7 +2534,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
                 &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
             ).await;
             if both_keys {
-                let receipt = applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof?]).await?;
+                let receipt = applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg, &[proof?]).await?;
                 ensure!(receipt.ack_ready_event_ids() == [703]);
                 ensure!(applier_restarted.event_watermark("pipe-m4").await?.unwrap().event_id_high_watermark == 700);
             } else {
@@ -2691,7 +2712,30 @@ async fn gap04_fenced_cleanup_and_high_watermark_preservation() -> Result<()> {
              WHERE pipeline_id = 'pipe-clean' AND source_node_id = 'pg'",
         )
         .await?;
-        let acked = AckedEvents::new(ctx.clone(), 7, vec![100, 200])?;
+        for ddl in MySql55Dialect.create_system_tables_sql(&db.db_name)? {
+            conn.query_drop(ddl).await?;
+        }
+        conn.query_drop(
+            "INSERT INTO sync_outbox_meta (`id`, `source_generation`, `high_water_mark`) \
+             VALUES (1, 9, 300) ON DUPLICATE KEY UPDATE `source_generation` = 9, `high_water_mark` = 300",
+        )
+        .await?;
+        for (eid, days_ago) in [(100_u64, 10_i64), (200, 10), (300, 0)] {
+            conn.exec_drop(
+                "INSERT INTO sync_outbox \
+                 (`id`, `table_name`, `op_type`, `status`, `created_at`, `next_attempt_at`, `acked_at`) \
+                 VALUES (?, 'ledger', 'I', 1, UTC_TIMESTAMP(), UTC_TIMESTAMP(), DATE_SUB(NOW(), INTERVAL ? DAY))",
+                (eid, days_ago),
+            )
+            .await?;
+        }
+        let source_acker = MySql55Acker::from_conn(
+            connector.get_conn().await?,
+            AckerConfig::new(ctx.clone())?.with_schema(&db.db_name),
+        )?;
+        let acked = source_acker.list_purge_candidates(&ctx, 7, 100).await?;
+        ensure!(acked.event_ids() == [100, 200]);
+        drop(source_acker);
         ensure!(matches!(
             applier.purge_applied(&ctx, &acked).await,
             Err(SyncError::UnsupportedOperation(_))
@@ -3418,6 +3462,629 @@ async fn node_id_non_empty_and_mismatch_fail_closed_zero_side_effects() -> Resul
             applier.load_pending_conflict_handoffs(&apply_ctx).await,
             Err(SyncError::InvalidEventOrigin(_))
         ));
+
+        drop(conn);
+        connector.close().await?;
+        Ok(())
+    }
+    .await;
+    db.cleanup().await?;
+    test_res
+}
+
+/// P1-4 real-DB counterexamples: conflict proofs inspected from a second PG schema in the same
+/// database or from a second PG database in the same cluster MUST be rejected fail-closed by
+/// `complete_handoff_and_mark_ack_ready`, leaving `ack_ready = 0`, `handoff_state` unchanged,
+/// and `event_id_high_watermark` unchanged.
+#[tokio::test]
+async fn p1_4_rejects_proof_from_different_pg_schema_or_database() -> Result<()> {
+    let mut db = IsolatedMySqlDb::create("p1_4").await?;
+    let local = PocDbConfig::from_env();
+    let pg_schema_a = format!("{}_pga", db.db_name);
+    let pg_schema_b = format!("{}_pgb", db.db_name);
+    let pg_db_2 = format!("{}_db2", db.db_name);
+    let pg_schema_c = format!("{}_pgc", db.db_name);
+
+    let pg_dsn = format!(
+        "host={} port={} dbname={} user={} password={}",
+        local.pg_host, local.pg_port, local.pg_database, local.pg_user, local.pg_password
+    );
+    let (mut pg_a, pg_conn_a) = tokio_postgres::connect(&pg_dsn, tokio_postgres::NoTls)
+        .await
+        .context("connect to primary PG database")?;
+    let pg_task_a = tokio::spawn(async move {
+        let _ = pg_conn_a.await;
+    });
+
+    let init_pg_schema = |schema: &str| {
+        format!(
+            "CREATE SCHEMA \"{schema}\";
+             CREATE TABLE \"{schema}\".accounts (id BIGINT PRIMARY KEY, col_a TEXT, col_b TEXT);
+             INSERT INTO \"{schema}\".accounts VALUES (1, 'pg_a', 'mysql_b');
+             CREATE TABLE \"{schema}\".sync_pg_row_state (
+                 pipeline_id TEXT NOT NULL, table_name TEXT NOT NULL, key_payload BYTEA NOT NULL,
+                 source_generation NUMERIC(20,0) NOT NULL, current_digest BYTEA,
+                 PRIMARY KEY (pipeline_id, table_name, key_payload)
+             );
+             CREATE TABLE \"{schema}\".sync_conflict_audit (
+                 pipeline_id TEXT NOT NULL, resolution_id BYTEA NOT NULL,
+                 table_name TEXT NOT NULL, redacted_pk_id BYTEA NOT NULL,
+                 source_node_id TEXT NOT NULL, source_generation NUMERIC(20,0) NOT NULL,
+                 source_event_id NUMERIC(20,0) NOT NULL, source_version NUMERIC(20,0) NOT NULL,
+                 peer_node_id TEXT NOT NULL, peer_generation NUMERIC(20,0) NOT NULL,
+                 peer_version NUMERIC(20,0) NOT NULL, detect_type TEXT NOT NULL,
+                 resolve_type TEXT NOT NULL, conflict_type TEXT NOT NULL,
+                 resolution_outcome TEXT NOT NULL, winner_node_id TEXT,
+                 audit_state TEXT NOT NULL, repaired_node TEXT, operator_id TEXT,
+                 PRIMARY KEY (pipeline_id, resolution_id)
+             );"
+        )
+    };
+
+    pg_a.batch_execute(&init_pg_schema(&pg_schema_a)).await?;
+    pg_a.batch_execute(&init_pg_schema(&pg_schema_b)).await?;
+    pg_a.batch_execute(&format!("CREATE DATABASE \"{pg_db_2}\""))
+        .await?;
+
+    let pg_dsn_2 = format!(
+        "host={} port={} dbname={} user={} password={}",
+        local.pg_host, local.pg_port, pg_db_2, local.pg_user, local.pg_password
+    );
+    let (mut pg_c, pg_conn_c) = tokio_postgres::connect(&pg_dsn_2, tokio_postgres::NoTls)
+        .await
+        .context("connect to second PG database")?;
+    let pg_task_c = tokio::spawn(async move {
+        let _ = pg_conn_c.await;
+    });
+    pg_c.batch_execute(&init_pg_schema(&pg_schema_c)).await?;
+
+    let test_res = async {
+        db.exec_ddl(
+            "CREATE TABLE accounts (
+                id BIGINT NOT NULL,
+                col_a VARCHAR(64) NOT NULL,
+                col_b VARCHAR(64) NOT NULL,
+                PRIMARY KEY (id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+        )
+        .await?;
+        let admin = db.connector().await?;
+        let mgr = MySql55TargetSchemaManager::new(admin.clone(), &db.db_name)?;
+        mgr.ensure_system_tables().await?;
+        let (connector, spec, fp) = db
+            .capture("accounts", &["id", "col_a", "col_b"], "pipe-p14", 4)
+            .await?;
+        let applier = MySql55TargetApplier::new(
+            connector.clone(),
+            &db.db_name,
+            "mysql",
+            "holder-p14",
+            vec![spec.clone()],
+        )?;
+        let secret = [0x91_u8; 32];
+        let (apply_ctx, bidi_ctx, audit_key) =
+            make_context("pipe-p14", "pg", "mysql", 3, 4, 1, &secret);
+        mgr.ensure_pipeline_state_row(&apply_ctx.scope, "mysql", 0, "")
+            .await?;
+        applier
+            .advance_lease_epoch(&apply_ctx.scope, "holder-p14")
+            .await?;
+
+        let orig_row = make_row_payload(
+            fp,
+            vec![
+                (RowTypeTag::I64, RowColumnValue::Inline(b"1".to_vec())),
+                (RowTypeTag::Text, RowColumnValue::Inline(b"orig_a".to_vec())),
+                (RowTypeTag::Text, RowColumnValue::Inline(b"orig_b".to_vec())),
+            ],
+        );
+        let anchor = OutboxEvent {
+            event_id: 699,
+            source_generation: 3,
+            origin_node_id: Some("pg".into()),
+            table_name: "accounts".into(),
+            op_type: OpType::Insert,
+            old_pk: None,
+            new_pk: Some(pk_i64(1)),
+            old_row_payload: None,
+            new_row_payload: Some(orig_row.clone()),
+            causality: Some(EventCausality {
+                keys: vec![KeyVersionEvidence {
+                    key: pk_i64(1),
+                    baseline: BTreeMap::from([(
+                        "pg".into(),
+                        RowVersion {
+                            generation: 3,
+                            version: 0,
+                        },
+                    )]),
+                    peer_image: None,
+                    new_version: 1,
+                }],
+                changed_columns: vec![0, 1, 2],
+            }),
+            created_at: Utc::now(),
+        };
+        let anchor_batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![anchor],
+            vec![dummy_change("accounts", OpType::Insert, 1, vec![699])],
+            BTreeMap::from([("accounts".into(), default_policy("mysql"))]),
+        );
+        applier
+            .apply_bidirectional_batch_detailed(&bidi_ctx, &anchor_batch, &Default::default())
+            .await?;
+
+        db.exec_ddl("UPDATE accounts SET col_b = 'mysql_b' WHERE id = 1")
+            .await?;
+        let pg_new_row = make_row_payload(
+            fp,
+            vec![
+                (RowTypeTag::I64, RowColumnValue::Inline(b"1".to_vec())),
+                (RowTypeTag::Text, RowColumnValue::Inline(b"pg_a".to_vec())),
+                (RowTypeTag::Text, RowColumnValue::Inline(b"orig_b".to_vec())),
+            ],
+        );
+        let ev_conflict = OutboxEvent {
+            event_id: 700,
+            source_generation: 3,
+            origin_node_id: Some("pg".into()),
+            table_name: "accounts".into(),
+            op_type: OpType::Update,
+            old_pk: Some(pk_i64(1)),
+            new_pk: Some(pk_i64(1)),
+            old_row_payload: Some(orig_row.clone()),
+            new_row_payload: Some(pg_new_row),
+            causality: Some(EventCausality {
+                keys: vec![KeyVersionEvidence {
+                    key: pk_i64(1),
+                    baseline: BTreeMap::from([
+                        (
+                            "pg".into(),
+                            RowVersion {
+                                generation: 3,
+                                version: 1,
+                            },
+                        ),
+                        (
+                            "mysql".into(),
+                            RowVersion {
+                                generation: 4,
+                                version: 1,
+                            },
+                        ),
+                    ]),
+                    peer_image: Some(PeerImageEvidence {
+                        mapping_fingerprint: fp,
+                        image_digest: orig_row.digest(RowPayloadLimits::UNBOUNDED)?,
+                        row: Some(orig_row),
+                        absent_proof: None,
+                    }),
+                    new_version: 2,
+                }],
+                changed_columns: vec![1],
+            }),
+            created_at: DateTime::from_timestamp_millis(1_700_000_005_000).unwrap(),
+        };
+        let conflict_batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![ev_conflict],
+            vec![dummy_change("accounts", OpType::Update, 1, vec![700])],
+            BTreeMap::from([("accounts".into(), default_policy("mysql"))]),
+        );
+        let out = applier
+            .apply_bidirectional_batch_detailed(&bidi_ctx, &conflict_batch, &Default::default())
+            .await?;
+        let [handoff] = out.pending_handoffs.as_slice() else {
+            anyhow::bail!("expected 1 pending handoff");
+        };
+
+        let expected_pg_a = PgEndpointIdentity::inspect_live(
+            &pg_a,
+            std::time::Duration::from_secs(5),
+            &pg_schema_a,
+            "pg",
+        )
+        .await?;
+
+        // Counterexample 1: proof from a second PG schema in the SAME database.
+        {
+            let pg_tx = pg_a.transaction().await?;
+            pg_tx
+                .execute(
+                    &format!("UPDATE \"{pg_schema_b}\".accounts SET col_b = 'mysql_b' WHERE id = 1"),
+                    &[],
+                )
+                .await?;
+            persist_pg_audit(&pg_tx, &pg_schema_b, handoff).await?;
+            pg_tx.commit().await?;
+        }
+        let proof_b = PgCommittedConflictProof::inspect_committed_pg(
+            &mut pg_a,
+            &pg_schema_b,
+            handoff,
+            &spec,
+            &audit_key,
+            Some(&PgRepairRowExpectation {
+                pg_business_schema: pg_schema_b.clone(),
+                key: pk_i64(1),
+            }),
+        )
+        .await?;
+        ensure!(matches!(
+            applier
+                .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg_a, &[proof_b])
+                .await,
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        // Counterexample 2: proof from a second PG database in the SAME cluster.
+        {
+            let pg_tx = pg_c.transaction().await?;
+            pg_tx
+                .execute(
+                    &format!("UPDATE \"{pg_schema_c}\".accounts SET col_b = 'mysql_b' WHERE id = 1"),
+                    &[],
+                )
+                .await?;
+            persist_pg_audit(&pg_tx, &pg_schema_c, handoff).await?;
+            pg_tx.commit().await?;
+        }
+        let proof_c = PgCommittedConflictProof::inspect_committed_pg(
+            &mut pg_c,
+            &pg_schema_c,
+            handoff,
+            &spec,
+            &audit_key,
+            Some(&PgRepairRowExpectation {
+                pg_business_schema: pg_schema_c.clone(),
+                key: pk_i64(1),
+            }),
+        )
+        .await?;
+        ensure!(matches!(
+            applier
+                .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg_a, &[proof_c])
+                .await,
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        // Verify MySQL rolled back completely on both mismatches: ack_ready=0, handoff_state unchanged, HWM=699.
+        let mut check_conn = admin.get_conn().await?;
+        ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?.is_empty());
+        let state_row: Option<(String, u8)> = check_conn
+            .exec_first(
+                "SELECT handoff_state, pg_audit_synced FROM sync_conflict_handoff WHERE event_id = 700",
+                (),
+            )
+            .await?;
+        ensure!(state_row == Some(("REPAIRING".into(), 0)));
+        ensure!(handoff.handoff_state == "REPAIRING");
+        ensure!(applier.event_watermark("pipe-p14").await?.unwrap().event_id_high_watermark == 699);
+
+        // Now complete using the authentic expected PG schema A.
+        {
+            let pg_tx = pg_a.transaction().await?;
+            pg_tx
+                .execute(
+                    &format!("UPDATE \"{pg_schema_a}\".accounts SET col_b = 'mysql_b' WHERE id = 1"),
+                    &[],
+                )
+                .await?;
+            persist_pg_audit(&pg_tx, &pg_schema_a, handoff).await?;
+            pg_tx.commit().await?;
+        }
+        let proof_a = PgCommittedConflictProof::inspect_committed_pg(
+            &mut pg_a,
+            &pg_schema_a,
+            handoff,
+            &spec,
+            &audit_key,
+            Some(&PgRepairRowExpectation {
+                pg_business_schema: pg_schema_a.clone(),
+                key: pk_i64(1),
+            }),
+        )
+        .await?;
+        let receipt = applier
+            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg_a, &[proof_a])
+            .await?;
+        ensure!(receipt.ack_ready_event_ids() == [700]);
+        ensure!(applier.event_watermark("pipe-p14").await?.unwrap().event_id_high_watermark == 700);
+        ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await? == vec![700]);
+
+        drop(check_conn);
+        connector.close().await?;
+        admin.close().await?;
+        Ok(())
+    }
+    .await;
+
+    drop(pg_c);
+    let _ = pg_task_c.await;
+    let _ = pg_a
+        .batch_execute(&format!("DROP DATABASE IF EXISTS \"{pg_db_2}\""))
+        .await;
+    let _ = pg_a
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{pg_schema_a}\", \"{pg_schema_b}\" CASCADE"
+        ))
+        .await;
+    drop(pg_a);
+    let _ = pg_task_a.await;
+    db.cleanup().await?;
+    test_res
+}
+
+/// P1-1 real-DB test: legacy M2.5 4-column `sync_pipeline_state` upgrade path & counterexamples.
+#[tokio::test]
+async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Result<()> {
+    let db = IsolatedMySqlDb::create("p1_1").await?;
+    let test_res = async {
+        db.exec_ddl(
+            "CREATE TABLE items (
+                id BIGINT NOT NULL,
+                val VARCHAR(128) NOT NULL,
+                PRIMARY KEY (id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+        )
+        .await?;
+        let connector = db.connector().await?;
+        let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
+        mgr.ensure_system_tables().await?;
+
+        // Replace sync_pipeline_state with the exact legacy M2.5 4-column DDL and seed rows.
+        db.exec_ddl(&format!("DROP TABLE `{TARGET_PIPELINE_STATE_TABLE}`"))
+            .await?;
+        db.exec_ddl(&format!(
+            "CREATE TABLE `{TARGET_PIPELINE_STATE_TABLE}` (
+                `pipeline_id` VARCHAR(128) NOT NULL,
+                `source_generation` BIGINT UNSIGNED NOT NULL,
+                `lease_epoch` BIGINT UNSIGNED NOT NULL,
+                `fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1,
+                PRIMARY KEY (`pipeline_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ))
+        .await?;
+        let mut conn = connector.get_conn().await?;
+        conn.query_drop(format!(
+            "INSERT INTO `{TARGET_PIPELINE_STATE_TABLE}` \
+             (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`) \
+             VALUES ('pipe-leg-a', 4, 7, 12), ('pipe-leg-b', 0, 2, 5)"
+        ))
+        .await?;
+
+        // 1. verify_system_tables & ensure_system_tables reject unmigrated legacy table with explicit message.
+        for res in [mgr.verify_system_tables().await, mgr.ensure_system_tables().await] {
+            ensure!(
+                matches!(
+                    &res,
+                    Err(SyncError::SchemaMismatch(msg)) if msg.contains("migrate_legacy_pipeline_state")
+                ),
+                "expected explicit migrate_legacy_pipeline_state SchemaMismatch, got {res:?}"
+            );
+        }
+
+        // 2. Counterexamples fail closed BEFORE any DDL and leave legacy table untouched:
+        //    (a) invalid node IDs / same src==tgt / zero inbound_source_generation / duplicate pipeline_id
+        for bad_spec in [
+            LegacyPipelineStateMigration {
+                pipeline_id: "pipe-leg-a".into(),
+                source_node_id: " pg".into(),
+                target_node_id: "mysql".into(),
+                inbound_source_generation: None,
+            },
+            LegacyPipelineStateMigration {
+                pipeline_id: "pipe-leg-a".into(),
+                source_node_id: "pg".into(),
+                target_node_id: "mysql\0".into(),
+                inbound_source_generation: None,
+            },
+            LegacyPipelineStateMigration {
+                pipeline_id: "pipe-leg-a".into(),
+                source_node_id: "pg".into(),
+                target_node_id: "pg".into(),
+                inbound_source_generation: None,
+            },
+            LegacyPipelineStateMigration {
+                pipeline_id: "pipe-leg-a".into(),
+                source_node_id: "pg".into(),
+                target_node_id: "mysql".into(),
+                inbound_source_generation: Some(0),
+            },
+        ] {
+            ensure!(matches!(
+                mgr.migrate_legacy_pipeline_state(&[bad_spec]).await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+        }
+        let dup_a = LegacyPipelineStateMigration {
+            pipeline_id: "pipe-leg-a".into(),
+            source_node_id: "pg".into(),
+            target_node_id: "mysql".into(),
+            inbound_source_generation: None,
+        };
+        ensure!(matches!(
+            mgr.migrate_legacy_pipeline_state(&[dup_a.clone(), dup_a.clone()]).await,
+            Err(SyncError::ConfigurationError(_))
+        ));
+
+        //    (b) unmapped legacy row ('pipe-leg-b' omitted)
+        ensure!(matches!(
+            mgr.migrate_legacy_pipeline_state(std::slice::from_ref(&dup_a)).await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        //    (c) effective source_generation == 0 ('pipe-leg-b' has row.source_generation=0 and None override)
+        let bad_gen_b = LegacyPipelineStateMigration {
+            pipeline_id: "pipe-leg-b".into(),
+            source_node_id: "pg".into(),
+            target_node_id: "mysql".into(),
+            inbound_source_generation: None,
+        };
+        ensure!(matches!(
+            mgr.migrate_legacy_pipeline_state(&[dup_a.clone(), bad_gen_b]).await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        //    (d) pre-existing staging/backup table fails closed without modifying anything.
+        let valid_b = LegacyPipelineStateMigration {
+            pipeline_id: "pipe-leg-b".into(),
+            source_node_id: "pg_b".into(),
+            target_node_id: "mysql".into(),
+            inbound_source_generation: Some(9),
+        };
+        db.exec_ddl("CREATE TABLE `sync_pipeline_state__n3_new` (id INT PRIMARY KEY) ENGINE=InnoDB")
+            .await?;
+        ensure!(matches!(
+            mgr.migrate_legacy_pipeline_state(&[dup_a.clone(), valid_b.clone()]).await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        db.exec_ddl("DROP TABLE `sync_pipeline_state__n3_new`").await?;
+
+        // Verify legacy table still has 4 columns and untouched 2 rows.
+        let legacy_cols: Option<u64> = conn
+            .query_first(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS \
+                 WHERE BINARY TABLE_SCHEMA = BINARY DATABASE() \
+                   AND BINARY TABLE_NAME = 'sync_pipeline_state'",
+            )
+            .await?;
+        ensure!(legacy_cols == Some(4));
+
+        // 3. Valid migration preserves lease_epoch, fence_seq, and effective source_generation.
+        let report = mgr
+            .migrate_legacy_pipeline_state(&[dup_a.clone(), valid_b.clone()])
+            .await?;
+        ensure!(report == LegacyPipelineStateMigrationReport::Migrated { rows_migrated: 2 });
+
+        let temp_leftovers: Option<u64> = conn
+            .query_first(
+                "SELECT COUNT(*) FROM information_schema.TABLES \
+                 WHERE BINARY TABLE_SCHEMA = BINARY DATABASE() \
+                   AND TABLE_NAME IN ('sync_pipeline_state__n3_new', 'sync_pipeline_state__n3_bak')",
+            )
+            .await?;
+        ensure!(temp_leftovers == Some(0));
+
+        mgr.verify_system_tables().await?;
+        mgr.ensure_system_tables().await?;
+
+        let row_a = mgr
+            .read_pipeline_state("pipe-leg-a", "pg")
+            .await?
+            .context("migrated pipe-leg-a")?;
+        ensure!(
+            row_a.target_node_id == "mysql"
+                && row_a.source_generation == 4
+                && row_a.lease_epoch == 7
+                && row_a.fence_seq == 12
+                && row_a.event_id_high_watermark == 0
+                && row_a.holder_id.is_empty()
+        );
+        let row_b = mgr
+            .read_pipeline_state("pipe-leg-b", "pg_b")
+            .await?
+            .context("migrated pipe-leg-b")?;
+        ensure!(
+            row_b.target_node_id == "mysql"
+                && row_b.source_generation == 9
+                && row_b.lease_epoch == 2
+                && row_b.fence_seq == 5
+                && row_b.event_id_high_watermark == 0
+                && row_b.holder_id.is_empty()
+        );
+
+        // 4. Idempotent re-run returns AlreadyCanonical; conflicting target_node_id fails closed.
+        let rerun = mgr
+            .migrate_legacy_pipeline_state(&[dup_a, valid_b])
+            .await?;
+        ensure!(rerun == LegacyPipelineStateMigrationReport::AlreadyCanonical);
+        ensure!(matches!(
+            mgr.migrate_legacy_pipeline_state(&[LegacyPipelineStateMigration {
+                pipeline_id: "pipe-leg-a".into(),
+                source_node_id: "pg".into(),
+                target_node_id: "other_mysql".into(),
+                inbound_source_generation: None,
+            }])
+            .await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        // 5. Live MySql55TargetApplier works seamlessly after migration.
+        let (mapping, cols) = GuardedTargetMapping::inspect_ordered(
+            &connector.metadata(),
+            "items",
+            &db.db_name,
+            "items",
+            vec!["id".into(), "val".into()],
+        )
+        .await?;
+        let spec = MySqlTargetTableSpec::new(mapping, cols, vec![])?;
+        let applier = MySql55TargetApplier::new(
+            connector.clone(),
+            &db.db_name,
+            "mysql",
+            "holder-migrated",
+            vec![spec],
+        )?;
+        let scope = EventScope {
+            pipeline_id: "pipe-leg-a".into(),
+            source_node_id: "pg".into(),
+            source_generation: 4,
+        };
+        let next_epoch = applier.advance_lease_epoch(&scope, "holder-migrated").await?;
+        ensure!(next_epoch == LeaseEpoch(8));
+        let apply_ctx = ApplyContext {
+            scope: scope.clone(),
+            lease_epoch: next_epoch,
+        };
+        let ev = OutboxEvent {
+            event_id: 55,
+            source_generation: 4,
+            origin_node_id: None,
+            table_name: "items".into(),
+            op_type: OpType::Insert,
+            old_pk: None,
+            new_pk: Some(pk_i64(55)),
+            old_row_payload: None,
+            new_row_payload: None,
+            causality: None,
+            created_at: Utc::now(),
+        };
+        let mut values = IndexMap::new();
+        values.insert("val".into(), SyncValue::String("migrated_ok".into()));
+        let batch = ApplyBatch::new(
+            scope,
+            vec![ev],
+            vec![EventChangeMapping {
+                source_key: AffectedKey {
+                    table_name: "items".into(),
+                    pk: pk_i64(55),
+                },
+                change: ChangeRow {
+                    table_name: "items".into(),
+                    op_type: OpType::Insert,
+                    pk_values: vec![SyncValue::I64(55)],
+                    values,
+                },
+                source_event_ids: vec![55],
+            }],
+        )?;
+        let committed = applier.apply_batch(&apply_ctx, &batch).await?;
+        ensure!(committed.event_ids() == [55]);
+        let item_val: Option<String> = conn
+            .query_first("SELECT val FROM items WHERE id = 55")
+            .await?;
+        ensure!(item_val.as_deref() == Some("migrated_ok"));
+        ensure!(
+            applier
+                .event_watermark("pipe-leg-a")
+                .await?
+                .unwrap()
+                .event_id_high_watermark
+                == 55
+        );
 
         drop(conn);
         connector.close().await?;

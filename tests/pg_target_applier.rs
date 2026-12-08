@@ -10,10 +10,15 @@ use bifrost::config::{
     TlsConfig, TlsMode,
 };
 use bifrost::connectors::mysql55::MySql55Connector;
+use bifrost::connectors::mysql55::acker::{AckerConfig, MySql55Acker};
 use bifrost::connectors::mysql55::apply_guard::{
     GuardedApplyTxn, GuardedTargetMapping, GuardedWrite,
 };
 use bifrost::connectors::mysql55::dialect::MySql55Dialect;
+use bifrost::connectors::mysql55::target_schema::create_target_system_tables_sql;
+use bifrost::connectors::postgres::acker::PgAcker;
+use bifrost::connectors::postgres::lease::PgLease;
+use bifrost::connectors::postgres::outbox::PgSourceScope;
 use bifrost::connectors::postgres::schema::{
     APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE,
     PIPELINE_STATE_TABLE, quote_pg_identifier, quote_qualified_pg_table,
@@ -31,9 +36,9 @@ use bifrost::core::conflict::{
 use bifrost::core::errors::SyncError;
 use bifrost::core::metadata::MappingFingerprint;
 use bifrost::core::models::{
-    AckedEvents, AffectedKey, ApplyBatch, ApplyContext, BidirectionalApplyBatch,
-    BidirectionalApplyContext, ChangeRow, EventChangeMapping, EventScope, LeaseEpoch, OpType,
-    OutboxEvent, PkComponent, PkPayload, SyncValue,
+    AffectedKey, ApplyBatch, ApplyContext, BidirectionalApplyBatch, BidirectionalApplyContext,
+    ChangeRow, EventChangeMapping, EventIdentity, EventScope, LeaseEpoch, OpType, OutboxEvent,
+    PkComponent, PkPayload, SyncValue,
 };
 use bifrost::core::row_payload::{
     RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
@@ -971,13 +976,8 @@ async fn one_way_fencing_fk_topological_composite_pk_and_dedup() -> Result<()> {
         scope: scope.clone(),
         lease_epoch: LeaseEpoch(4),
     };
-    let acked = AckedEvents::new(purge_ctx.clone(), 0, vec![1, 2, 3, 4, 5])?;
-    assert!(matches!(
-        applier.purge_applied(&purge_ctx, &acked).await,
-        Err(SyncError::UnsupportedOperation(_))
-    ));
 
-    // Instead, purge via endpoint-bound PgSourceAckProof (`purge_applied_with_proof`).
+    // Purge via endpoint-bound PgSourceAckProof (`purge_applied_with_proof`).
     fixture.seed_outbox_meta(scope.source_generation).await?;
     let qoutbox = quote_qualified_pg_table(&fixture.schema, OUTBOX_TABLE)?;
     pg_client
@@ -1009,6 +1009,12 @@ async fn one_way_fencing_fk_topological_composite_pk_and_dedup() -> Result<()> {
         .select_pg_outbox_purge_candidates(&mut lease_conn, &purge_ctx, &tgt_ep, holder_id, 7, 100)
         .await?;
     assert_eq!(candidates.event_ids(), &[1, 2, 3, 4, 5]);
+    assert!(matches!(
+        applier
+            .purge_applied(&purge_ctx, candidates.proof().acked())
+            .await,
+        Err(SyncError::UnsupportedOperation(_))
+    ));
     let cleanup_receipt = applier
         .purge_applied_with_proof(&purge_ctx, candidates.proof())
         .await?;
@@ -2355,6 +2361,9 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             let mut mc = mysql_root.get_conn().await?;
             mc.query_drop(format!("CREATE DATABASE `{repair_mysql_db}`"))
                 .await?;
+            for stmt in create_target_system_tables_sql(&repair_mysql_db)? {
+                mc.query_drop(stmt).await?;
+            }
             for stmt in MySql55Dialect.create_bidirectional_system_tables_sql(&repair_mysql_db)? {
                 mc.query_drop(stmt).await?;
             }
@@ -4900,35 +4909,130 @@ async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
         let mut cfg = r2_mysql_probe_config();
         cfg.database = db.clone();
         let expected = MySqlEndpointIdentity::inspect_live(&cfg, &db, R2_MYSQL).await?;
-        let purge = |ids: Vec<u64>| AckedEvents::new(ctx.clone(), 7, ids);
 
-        for (ids, why) in [
-            (vec![1, 2], "event 2 is not ACKed on the MySQL source"),
-            (vec![3], "event 3 is within the retention window"),
-            (vec![6], "event 6 is the MAX(id) sentinel"),
-            (vec![4], "event 4 is still held (ack_ready = 0) on PG"),
-        ] {
-            let res = env
-                .applier
-                .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &purge(ids)?)
-                .await;
-            ensure!(matches!(res, Err(SyncError::ConflictPending(_))), "{why}: {res:?}");
-        }
+        // Obtain genuine `AckedEvents` from `MySql55Acker::list_purge_candidates` on real MySQL 5.5.62.
+        let mut acker_conn = root.get_conn().await?;
+        acker_conn.query_drop(format!("USE `{db}`")).await?;
+        let acker = MySql55Acker::from_conn(
+            acker_conn,
+            AckerConfig::new(ctx.clone())?.with_schema(&db),
+        )?;
+
+        // 1. With rows 1, 4, 5 past retention, event 4 is held (ack_ready = 0) on PG -> PG rolls back,
+        //    no CleanedEvents is issued, and zero PG or MySQL rows are deleted!
+        let acked_1_4_5 = acker.list_purge_candidates(&ctx, 7, 100).await?;
+        ensure!(acked_1_4_5.event_ids() == [1, 4, 5]);
+        let held_res = env
+            .applier
+            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &acked_1_4_5)
+            .await;
         ensure!(
-            env.ledger().await?.len() == 5,
-            "refused cleanups must keep every PG dedup row"
+            matches!(held_res, Err(SyncError::ConflictPending(_))),
+            "held PG row (ack_ready = 0) must fail closed: {held_res:?}"
         );
-        // The unverified trait entry stays closed.
+        ensure!(env.ledger().await?.len() == 5, "PG ledger must remain intact");
+        let mysql_count: u64 = mc
+            .query_first(format!("SELECT COUNT(*) FROM `{db}`.`sync_outbox`"))
+            .await?
+            .unwrap_or(0);
+        ensure!(mysql_count == 6, "MySQL outbox must remain intact");
+
+        // 2. Even when `ids.is_empty()` (retention_days = 30), PG fence verification STILL executes!
+        let empty_acked = acker.list_purge_candidates(&ctx, 30, 100).await?;
+        ensure!(empty_acked.event_ids().is_empty());
+        let wrong_holder_applier = env
+            .fixture
+            .build_applier(env.pipeline_id, R2_PG, "wrong-holder")
+            .await?;
+        let empty_bad_fence = wrong_holder_applier
+            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &empty_acked)
+            .await;
+        ensure!(
+            matches!(empty_bad_fence, Err(SyncError::LeaseLost(_))),
+            "empty AckedEvents must still enforce PG fence: {empty_bad_fence:?}"
+        );
+        let empty_ok = env
+            .applier
+            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &empty_acked)
+            .await?;
+        ensure!(empty_ok.target_node_id() == R2_PG);
+        ensure!(empty_ok.target_fence_seq() > 0);
+        ensure!(empty_ok.deleted_rows() == 0);
+
+        // 3. Narrow MySQL retention window on event 4 so `list_purge_candidates` returns `[1, 5]`.
+        mc.query_drop(format!(
+            "UPDATE `{db}`.`sync_outbox` SET `acked_at` = DATE_SUB(NOW(), INTERVAL 1 DAY) WHERE `id` = 4"
+        ))
+        .await?;
+        let acked_1_5 = acker.list_purge_candidates(&ctx, 7, 100).await?;
+        ensure!(acked_1_5.event_ids() == [1, 5]);
+
+        // 3a. PG fence mismatch on non-empty `AckedEvents` rejects cleanup with zero PG/MySQL deletions.
+        let bad_fence = wrong_holder_applier
+            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &acked_1_5)
+            .await;
+        ensure!(
+            matches!(bad_fence, Err(SyncError::LeaseLost(_))),
+            "PG fence mismatch must fail closed: {bad_fence:?}"
+        );
+        ensure!(env.ledger().await?.len() == 5);
+
+        // 3b. Empty or mismatched `origin_node_id` on MySQL source fails closed.
+        for bad_origin in ["", "foreign_node"] {
+            mc.exec_drop(
+                format!("UPDATE `{db}`.`sync_outbox` SET `origin_node_id` = ? WHERE `id` = 1"),
+                (bad_origin,),
+            )
+            .await?;
+            let bad_origin_res = env
+                .applier
+                .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &acked_1_5)
+                .await;
+            ensure!(
+                matches!(bad_origin_res, Err(SyncError::InvalidEventOrigin(_))),
+                "bad origin_node_id {bad_origin:?} must fail closed: {bad_origin_res:?}"
+            );
+            ensure!(env.ledger().await?.len() == 5);
+        }
+        mc.exec_drop(
+            format!("UPDATE `{db}`.`sync_outbox` SET `origin_node_id` = ? WHERE `id` = 1"),
+            (R2_MYSQL,),
+        )
+        .await?;
+
+        // 3c. If row 1 reverts to status=0 after candidate listing, MySQL proof rejects cleanup.
+        mc.query_drop(format!(
+            "UPDATE `{db}`.`sync_outbox` SET `status` = 0, `acked_at` = NULL WHERE `id` = 1"
+        ))
+        .await?;
+        let unacked_res = env
+            .applier
+            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &acked_1_5)
+            .await;
+        ensure!(
+            matches!(unacked_res, Err(SyncError::ConflictPending(_))),
+            "un-ACKed MySQL source row must fail closed: {unacked_res:?}"
+        );
+        ensure!(env.ledger().await?.len() == 5);
+        mc.query_drop(format!(
+            "UPDATE `{db}`.`sync_outbox` SET `status` = 1, `acked_at` = DATE_SUB(NOW(), INTERVAL 10 DAY) WHERE `id` = 1"
+        ))
+        .await?;
+
+        // The unverified trait entry stays closed even with a genuine `AckedEvents`.
         ensure!(matches!(
-            env.applier.purge_applied(&ctx, &purge(vec![1])?).await,
+            env.applier.purge_applied(&ctx, &acked_1_5).await,
             Err(SyncError::UnsupportedOperation(_))
         ));
 
         let cleaned = env
             .applier
-            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &purge(vec![1, 5])?)
+            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &acked_1_5)
             .await?;
         ensure!(cleaned.acked().event_ids() == [1, 5]);
+        ensure!(cleaned.target_node_id() == R2_PG);
+        ensure!(cleaned.target_fence_seq() > 0);
+        ensure!(cleaned.deleted_rows() == 2);
         ensure!(env.ledger().await?.iter().map(|(id, _)| *id).collect::<Vec<_>>() == vec![2, 3, 4]);
         Ok(())
     }
@@ -5509,4 +5613,649 @@ async fn pg_target_applier_rejects_empty_and_mismatched_node_ids_fail_closed() -
 
     fixture.cleanup().await?;
     Ok(())
+}
+
+/// P2-1 Test 1: Holding MySQL `sync_pipeline_state FOR UPDATE` on a second MySQL connection must
+/// NOT cause `complete_repair_with_live_mysql` to hold PG `sync_outbox_meta` or
+/// `sync_pipeline_state` locks while waiting on MySQL.
+#[tokio::test]
+async fn p2_1_complete_repair_does_not_hold_pg_locks_while_waiting_on_mysql() -> Result<()> {
+    let fixture = IsolatedPgApplierFixture::new("p21lock").await?;
+    let pipeline_id = "pipe_p21_lock";
+    let mysql_node = "mysql_src";
+    let pg_node = "pg_tgt";
+    let holder_id = "holder_p21_lock";
+    let mysql_gen = 5_u64;
+    let pg_gen = 9_u64;
+    let reverse_epoch = 7_u64;
+
+    fixture
+        .seed_pipeline_fence(pipeline_id, mysql_node, pg_node, mysql_gen, 1, holder_id)
+        .await?;
+    fixture.seed_outbox_meta(pg_gen).await?;
+    fixture.register_capture_layouts(pg_gen).await?;
+
+    let audit_key = AuditKey::for_pipeline(b"p21_lock_audit_key_0000000000001", pipeline_id)?;
+    let applier = fixture
+        .build_applier(pipeline_id, pg_node, holder_id)
+        .await?
+        .with_audit_key(audit_key.clone());
+    applier.ensure_applier_tables().await?;
+    let scope = EventScope {
+        pipeline_id: pipeline_id.into(),
+        source_node_id: mysql_node.into(),
+        source_generation: mysql_gen,
+    };
+    let bidi_ctx = BidirectionalApplyContext::new(
+        ApplyContext {
+            scope: scope.clone(),
+            lease_epoch: LeaseEpoch(1),
+        },
+        pg_node.into(),
+    )?
+    .with_target_authority(pg_gen, audit_key.clone())?;
+
+    let pg_client = fixture.pool.get_client_with_reconnect().await?;
+    let qparents = quote_qualified_pg_table(&fixture.schema, "parents")?;
+    let qrow_state = quote_qualified_pg_table(&fixture.schema, ROW_STATE_TABLE)?;
+    let qstate = quote_qualified_pg_table(&fixture.schema, PIPELINE_STATE_TABLE)?;
+    let qmeta = quote_qualified_pg_table(&fixture.schema, OUTBOX_META_TABLE)?;
+    let qcand = quote_qualified_pg_table(&fixture.schema, CONFLICT_CANDIDATES_TABLE)?;
+    let qaudit = quote_qualified_pg_table(&fixture.schema, CONFLICT_AUDIT_TABLE)?;
+    let fp = MappingFingerprint([0x11; 32]);
+
+    let base_payload = parent_row_payload(2, "shared_base", 10)?;
+    let base_digest = base_payload.digest(RowPayloadLimits::UNBOUNDED)?;
+    pg_client
+        .execute(
+            &format!("INSERT INTO {qparents} (\"id\", \"name\", \"score\") VALUES (2, 'pg_winner_val', 55)"),
+            &[],
+        )
+        .await?;
+    pg_client
+        .execute(
+            &format!(
+                "INSERT INTO {qrow_state} (\"pipeline_id\", \"table_name\", \"key_payload\", \"source_generation\", \"local_version\", \"peer_baseline\")
+                 VALUES ($1, 'parents', $2, $3::text::numeric(20,0), 2, $4)"
+            ),
+            &[
+                &pipeline_id,
+                &single_pk(2).encode()?.as_slice(),
+                &pg_gen.to_string(),
+                &encode_peer_baseline(mysql_gen, 1, fp, base_digest).as_slice(),
+            ],
+        )
+        .await?;
+
+    let policy = ConflictPolicy {
+        detect_type: ConflictDetectType::UseVersion,
+        resolve_type: ConflictResolveType::NodePriority,
+        node_priority: NodePriority {
+            preferred_node: pg_node.into(),
+        },
+        max_clock_skew_ms: None,
+    };
+    let ev = make_bidi_event(
+        &scope,
+        pg_node,
+        pg_gen,
+        103,
+        2,
+        "mysql_loser_val",
+        77,
+        1,
+        2,
+        vec![1, 2],
+    )?;
+    let batch = BidirectionalApplyBatch {
+        batch: ApplyBatch::new(
+            scope.clone(),
+            vec![ev],
+            vec![mapping(
+                "parents",
+                single_pk(2),
+                parent_change(OpType::Update, 2, "mysql_loser_val", 77),
+                vec![103],
+            )],
+        )?,
+        policy_version: 1,
+        policies: BTreeMap::from([("parents".into(), policy)]),
+    };
+    let apply_res = applier
+        .apply_bidirectional_fenced(&bidi_ctx, &batch, None)
+        .await?;
+    assert_eq!(apply_res.held_conflict_event_ids(), &[103]);
+    let cand = applier
+        .inspect_pending_repairs(pipeline_id)
+        .await?
+        .into_iter()
+        .find(|c| c.source_event_id == 103)
+        .context("expected Repairing candidate for event 103")?;
+
+    let token = unique_token()?;
+    let repair_mysql_db = format!("bifrost_m3_p21lock_{token}");
+    let local = PocDbConfig::from_env();
+    let mysql_root = local.mysql_root_pool();
+    let outcome: Result<()> = async {
+        {
+            let mut mc = mysql_root.get_conn().await?;
+            mc.query_drop(format!("CREATE DATABASE `{repair_mysql_db}`"))
+                .await?;
+            for stmt in create_target_system_tables_sql(&repair_mysql_db)? {
+                mc.query_drop(stmt).await?;
+            }
+            for stmt in MySql55Dialect.create_bidirectional_system_tables_sql(&repair_mysql_db)? {
+                mc.query_drop(stmt).await?;
+            }
+            mc.query_drop(format!(
+                "CREATE TABLE `{repair_mysql_db}`.`parents` (
+                    `id` BIGINT NOT NULL PRIMARY KEY,
+                    `name` VARCHAR(128) NOT NULL,
+                    `score` BIGINT NOT NULL
+                 ) ENGINE=InnoDB"
+            ))
+            .await?;
+            mc.exec_drop(
+                format!(
+                    "INSERT INTO `{repair_mysql_db}`.`sync_pipeline_state`
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`)
+                     VALUES (?, ?, ?, ?, ?, '', 1, UTC_TIMESTAMP())"
+                ),
+                (pipeline_id, pg_node, mysql_node, pg_gen, reverse_epoch),
+            )
+            .await?;
+            mc.query_drop(format!(
+                "INSERT INTO `{repair_mysql_db}`.`parents` (`id`, `name`, `score`)
+                 VALUES (2, 'pg_winner_val', 55)"
+            ))
+            .await?;
+        }
+
+        let mut mysql_node_cfg = r2_mysql_probe_config();
+        mysql_node_cfg.database = repair_mysql_db.clone();
+        let expected_mysql =
+            MySqlEndpointIdentity::inspect_live(&mysql_node_cfg, &repair_mysql_db, mysql_node)
+                .await?;
+        let reverse_ctx = ApplyContext {
+            scope: EventScope {
+                pipeline_id: pipeline_id.into(),
+                source_node_id: pg_node.into(),
+                source_generation: pg_gen,
+            },
+            lease_epoch: LeaseEpoch(reverse_epoch),
+        };
+        let pg_win_digest =
+            parent_row_payload(2, "pg_winner_val", 55)?.digest(RowPayloadLimits::UNBOUNDED)?;
+        {
+            let mut mconn = mysql_root.get_conn().await?;
+            mconn.query_drop(format!("USE `{repair_mysql_db}`")).await?;
+            seed_mysql_capture_version(
+                &mut mconn,
+                &repair_mysql_db,
+                &single_pk(2),
+                mysql_gen,
+                2,
+                encode_peer_baseline(pg_gen, 2, fp, pg_win_digest),
+            )
+            .await?;
+        }
+
+        // Hold MySQL `sync_pipeline_state FOR UPDATE` on a second MySQL connection.
+        let mut mconn_blocker = mysql_root.get_conn().await?;
+        mconn_blocker
+            .query_drop(format!("USE `{repair_mysql_db}`"))
+            .await?;
+        mconn_blocker.query_drop("START TRANSACTION").await?;
+        let locked_seq: Option<u64> = mconn_blocker
+            .exec_first(
+                format!(
+                    "SELECT `fence_seq` FROM `{repair_mysql_db}`.`sync_pipeline_state`
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?
+                     FOR UPDATE"
+                ),
+                (pipeline_id, pg_node),
+            )
+            .await?;
+        ensure!(locked_seq == Some(1));
+
+        let mut mconn_repair = mysql_root.get_conn().await?;
+        mconn_repair
+            .query_drop(format!("USE `{repair_mysql_db}`"))
+            .await?;
+        let repair_conn_id: u64 = mconn_repair
+            .query_first("SELECT CONNECTION_ID()")
+            .await?
+            .context("expected MySQL CONNECTION_ID()")?;
+        let applier_task = applier.clone();
+        let bidi_task = bidi_ctx.clone();
+        let cfg_task = mysql_node_cfg.clone();
+        let expected_task = expected_mysql.clone();
+        let reverse_task = reverse_ctx.clone();
+        let res_id = cand.resolution_id;
+        let repair_handle = tokio::spawn(async move {
+            applier_task
+                .complete_repair_with_live_mysql(
+                    &bidi_task,
+                    res_id,
+                    &mut mconn_repair,
+                    &cfg_task,
+                    &expected_task,
+                    &reverse_task,
+                )
+                .await
+        });
+
+        // Wait until `repair_handle` is genuinely blocked waiting on MySQL's `sync_pipeline_state` lock.
+        let mut probe_mysql = mysql_root.get_conn().await?;
+        let mut blocked = false;
+        let mut last_proc: Option<(String, Option<String>, Option<String>)> = None;
+        for _ in 0..80 {
+            if repair_handle.is_finished() {
+                let res = repair_handle.await.context("join repair task")?;
+                anyhow::bail!(
+                    "expected complete_repair_with_live_mysql to block on MySQL sync_pipeline_state FOR UPDATE, but it finished early with: {res:?}"
+                );
+            }
+            let proc_row: Option<(String, Option<String>, Option<String>)> = probe_mysql
+                .exec_first(
+                    "SELECT COMMAND, STATE, INFO FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = ?",
+                    (repair_conn_id,),
+                )
+                .await?;
+            if let Some((ref cmd, _, Some(ref info))) = proc_row
+                && (cmd == "Execute" || cmd == "Query")
+                && info.contains("sync_pipeline_state")
+                && info.contains("FOR UPDATE")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                ensure!(
+                    !repair_handle.is_finished(),
+                    "expected complete_repair_with_live_mysql to remain blocked on MySQL lock"
+                );
+                blocked = true;
+                break;
+            }
+            last_proc = proc_row;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        ensure!(
+            blocked,
+            "expected complete_repair_with_live_mysql to block on MySQL sync_pipeline_state FOR UPDATE (last PROCESSLIST={last_proc:?})"
+        );
+
+        // Prove PG locks (`sync_pipeline_state`, `sync_outbox_meta`, `sync_pg_conflict_candidates`)
+        // are NOT held while waiting on MySQL!
+        let mut pg_probe = fixture.pool.get_client_with_reconnect().await?;
+        let pg_tx = pg_probe.transaction().await?;
+        let pg_state_seq: i64 = pg_tx
+            .query_one(
+                &format!(
+                    "SELECT \"fence_seq\" FROM {qstate}
+                     WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2
+                     FOR UPDATE NOWAIT"
+                ),
+                &[&pipeline_id, &mysql_node],
+            )
+            .await
+            .context("PG sync_pipeline_state FOR UPDATE NOWAIT must succeed immediately while MySQL lock is held")?
+            .get(0);
+        ensure!(pg_state_seq > 0);
+        let pg_meta_gen: String = pg_tx
+            .query_one(
+                &format!("SELECT \"source_generation\"::text FROM {qmeta} WHERE \"id\" = 1 FOR UPDATE NOWAIT"),
+                &[],
+            )
+            .await
+            .context("PG sync_outbox_meta FOR UPDATE NOWAIT must succeed immediately while MySQL lock is held")?
+            .get(0);
+        ensure!(pg_meta_gen == pg_gen.to_string());
+        let pg_cand_state: String = pg_tx
+            .query_one(
+                &format!(
+                    "SELECT \"audit_state\" FROM {qcand}
+                     WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
+                     FOR UPDATE NOWAIT"
+                ),
+                &[&pipeline_id, &cand.resolution_id.as_slice()],
+            )
+            .await
+            .context("PG sync_pg_conflict_candidates FOR UPDATE NOWAIT must succeed immediately")?
+            .get(0);
+        ensure!(pg_cand_state == "Repairing");
+        pg_tx.rollback().await?;
+
+        // Release MySQL lock and verify `complete_repair_with_live_mysql` completes cleanly.
+        mconn_blocker.query_drop("COMMIT").await?;
+        repair_handle
+            .await
+            .context("join repair task")?
+            .context("complete_repair_with_live_mysql should succeed once MySQL lock is released")?;
+
+        let audit_state: String = pg_client
+            .query_one(
+                &format!(
+                    "SELECT \"audit_state\" FROM {qaudit} WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = 103"
+                ),
+                &[&pipeline_id],
+            )
+            .await?
+            .get(0);
+        ensure!(audit_state == "Converged");
+        Ok(())
+    }
+    .await;
+
+    {
+        let mut mc = mysql_root.get_conn().await?;
+        mc.query_drop(format!("DROP DATABASE IF EXISTS `{repair_mysql_db}`"))
+            .await?;
+    }
+    mysql_root.disconnect().await?;
+    outcome?;
+    fixture.cleanup().await
+}
+
+/// P2-1 Test 2: Concurrent `complete_repair_with_live_mysql` and `PgAcker::ack_events` against the
+/// same live MySQL + PG instances both follow `MySQL -> PostgreSQL` lock order and complete cleanly
+/// with zero deadlock.
+#[tokio::test]
+async fn p2_1_concurrent_complete_repair_and_pg_acker_zero_deadlock() -> Result<()> {
+    let fixture = IsolatedPgApplierFixture::new("p21ack").await?;
+    let pipeline_id = "pipe_p21_ack";
+    let mysql_node = "mysql_src";
+    let pg_node = "pg_tgt";
+    let holder_id = "holder_p21_ack";
+    let mysql_gen = 5_u64;
+    let pg_gen = 9_u64;
+
+    fixture
+        .seed_pipeline_fence(pipeline_id, mysql_node, pg_node, mysql_gen, 1, holder_id)
+        .await?;
+    fixture.seed_outbox_meta(pg_gen).await?;
+    fixture.register_capture_layouts(pg_gen).await?;
+
+    let audit_key = AuditKey::for_pipeline(b"p21_ack_audit_key_00000000000001", pipeline_id)?;
+    let applier = fixture
+        .build_applier(pipeline_id, pg_node, holder_id)
+        .await?
+        .with_audit_key(audit_key.clone());
+    applier.ensure_applier_tables().await?;
+    let scope = EventScope {
+        pipeline_id: pipeline_id.into(),
+        source_node_id: mysql_node.into(),
+        source_generation: mysql_gen,
+    };
+    let bidi_ctx = BidirectionalApplyContext::new(
+        ApplyContext {
+            scope: scope.clone(),
+            lease_epoch: LeaseEpoch(1),
+        },
+        pg_node.into(),
+    )?
+    .with_target_authority(pg_gen, audit_key.clone())?;
+
+    let pg_client = fixture.pool.get_client_with_reconnect().await?;
+    let qparents = quote_qualified_pg_table(&fixture.schema, "parents")?;
+    let qrow_state = quote_qualified_pg_table(&fixture.schema, ROW_STATE_TABLE)?;
+    let qoutbox = quote_qualified_pg_table(&fixture.schema, OUTBOX_TABLE)?;
+    let qaudit = quote_qualified_pg_table(&fixture.schema, CONFLICT_AUDIT_TABLE)?;
+    let qapplied = quote_qualified_pg_table(&fixture.schema, APPLIED_EVENTS_TABLE)?;
+    let qschema = quote_pg_identifier(&fixture.schema)?;
+    let fp = MappingFingerprint([0x11; 32]);
+
+    let base_payload = parent_row_payload(2, "shared_base", 10)?;
+    let base_digest = base_payload.digest(RowPayloadLimits::UNBOUNDED)?;
+    pg_client
+        .execute(
+            &format!("INSERT INTO {qparents} (\"id\", \"name\", \"score\") VALUES (2, 'pg_winner_val', 55)"),
+            &[],
+        )
+        .await?;
+    pg_client
+        .execute(
+            &format!(
+                "INSERT INTO {qrow_state} (\"pipeline_id\", \"table_name\", \"key_payload\", \"source_generation\", \"local_version\", \"peer_baseline\")
+                 VALUES ($1, 'parents', $2, $3::text::numeric(20,0), 2, $4)"
+            ),
+            &[
+                &pipeline_id,
+                &single_pk(2).encode()?.as_slice(),
+                &pg_gen.to_string(),
+                &encode_peer_baseline(mysql_gen, 1, fp, base_digest).as_slice(),
+            ],
+        )
+        .await?;
+
+    // Seed `sync_pg_outbox_owner` and pending PG outbox rows so `PgLease` + `PgAcker::ack_events`
+    // execute on real PG source tables.
+    pg_client
+        .batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS {qschema}.\"sync_pg_outbox_owner\" (
+                \"id\" smallint PRIMARY KEY CHECK (\"id\" = 1),
+                \"pipeline_id\" text NOT NULL,
+                \"source_node_id\" text NOT NULL,
+                \"peer_node_id\" text NOT NULL,
+                \"source_generation\" numeric(20,0) NOT NULL
+             );"
+        ))
+        .await?;
+    pg_client
+        .execute(
+            &format!(
+                "INSERT INTO {qschema}.\"sync_pg_outbox_owner\" (\"id\", \"pipeline_id\", \"source_node_id\", \"peer_node_id\", \"source_generation\")
+                 VALUES (1, $1, $2, $3, $4::text::numeric(20,0))"
+            ),
+            &[&pipeline_id, &pg_node, &mysql_node, &pg_gen.to_string()],
+        )
+        .await?;
+    for _ in 0..3 {
+        pg_client
+            .execute(
+                &format!(
+                    "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"origin_node_id\", \"peer_node_id\", \"capture_generation\", \"status\", \"created_at\")
+                     VALUES ('parents', 'I', $1, $2, $3::text::numeric(20,0), 0, NOW())"
+                ),
+                &[&pg_node, &mysql_node, &pg_gen.to_string()],
+            )
+            .await?;
+    }
+
+    let policy = ConflictPolicy {
+        detect_type: ConflictDetectType::UseVersion,
+        resolve_type: ConflictResolveType::NodePriority,
+        node_priority: NodePriority {
+            preferred_node: pg_node.into(),
+        },
+        max_clock_skew_ms: None,
+    };
+    let ev = make_bidi_event(
+        &scope,
+        pg_node,
+        pg_gen,
+        103,
+        2,
+        "mysql_loser_val",
+        77,
+        1,
+        2,
+        vec![1, 2],
+    )?;
+    let batch = BidirectionalApplyBatch {
+        batch: ApplyBatch::new(
+            scope.clone(),
+            vec![ev],
+            vec![mapping(
+                "parents",
+                single_pk(2),
+                parent_change(OpType::Update, 2, "mysql_loser_val", 77),
+                vec![103],
+            )],
+        )?,
+        policy_version: 1,
+        policies: BTreeMap::from([("parents".into(), policy)]),
+    };
+    let apply_res = applier
+        .apply_bidirectional_fenced(&bidi_ctx, &batch, None)
+        .await?;
+    assert_eq!(apply_res.held_conflict_event_ids(), &[103]);
+    let cand = applier
+        .inspect_pending_repairs(pipeline_id)
+        .await?
+        .into_iter()
+        .find(|c| c.source_event_id == 103)
+        .context("expected Repairing candidate for event 103")?;
+
+    let token = unique_token()?;
+    let repair_mysql_db = format!("bifrost_m3_p21ack_{token}");
+    let local = PocDbConfig::from_env();
+    let mysql_root = local.mysql_root_pool();
+    let outcome: Result<()> = async {
+        {
+            let mut mc = mysql_root.get_conn().await?;
+            mc.query_drop(format!("CREATE DATABASE `{repair_mysql_db}`"))
+                .await?;
+            for stmt in create_target_system_tables_sql(&repair_mysql_db)? {
+                mc.query_drop(stmt).await?;
+            }
+            for stmt in MySql55Dialect.create_bidirectional_system_tables_sql(&repair_mysql_db)? {
+                mc.query_drop(stmt).await?;
+            }
+            mc.query_drop(format!(
+                "CREATE TABLE `{repair_mysql_db}`.`parents` (
+                    `id` BIGINT NOT NULL PRIMARY KEY,
+                    `name` VARCHAR(128) NOT NULL,
+                    `score` BIGINT NOT NULL
+                 ) ENGINE=InnoDB"
+            ))
+            .await?;
+            mc.exec_drop(
+                format!(
+                    "INSERT INTO `{repair_mysql_db}`.`sync_pipeline_state`
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`)
+                     VALUES (?, ?, ?, ?, 0, '', 1, UTC_TIMESTAMP())"
+                ),
+                (pipeline_id, pg_node, mysql_node, pg_gen),
+            )
+            .await?;
+            mc.query_drop(format!(
+                "INSERT INTO `{repair_mysql_db}`.`parents` (`id`, `name`, `score`)
+                 VALUES (2, 'pg_winner_val', 55)"
+            ))
+            .await?;
+            for eid in [1_u64, 2, 3] {
+                mc.exec_drop(
+                    format!(
+                        "INSERT INTO `{repair_mysql_db}`.`sync_applied_events`
+                         (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`, `ack_ready`)
+                         VALUES (?, ?, ?, ?, 1)"
+                    ),
+                    (pipeline_id, pg_node, pg_gen, eid),
+                )
+                .await?;
+            }
+        }
+
+        let mut mysql_node_cfg = r2_mysql_probe_config();
+        mysql_node_cfg.database = repair_mysql_db.clone();
+        let mysql_connector = MySql55Connector::new(mysql_node_cfg.clone())?;
+        mysql_connector.connect().await?;
+        let expected_mysql =
+            MySqlEndpointIdentity::inspect_live(&mysql_node_cfg, &repair_mysql_db, mysql_node)
+                .await?;
+        let pg_win_digest =
+            parent_row_payload(2, "pg_winner_val", 55)?.digest(RowPayloadLimits::UNBOUNDED)?;
+        {
+            let mut mconn = mysql_root.get_conn().await?;
+            mconn.query_drop(format!("USE `{repair_mysql_db}`")).await?;
+            seed_mysql_capture_version(
+                &mut mconn,
+                &repair_mysql_db,
+                &single_pk(2),
+                mysql_gen,
+                2,
+                encode_peer_baseline(pg_gen, 2, fp, pg_win_digest),
+            )
+            .await?;
+        }
+
+        let reverse_scope = PgSourceScope {
+            pipeline_id: pipeline_id.into(),
+            source_node_id: pg_node.into(),
+            peer_node_id: mysql_node.into(),
+            source_generation: pg_gen,
+        };
+        let mut pg_lease =
+            PgLease::acquire(&fixture.admin, &mysql_connector, reverse_scope).await?;
+        let reverse_ctx = pg_lease.context().clone();
+
+        let mut mconn_repair = mysql_root.get_conn().await?;
+        mconn_repair
+            .query_drop(format!("USE `{repair_mysql_db}`"))
+            .await?;
+
+        let events = [1_u64, 2, 3].map(|event_id| EventIdentity {
+            source_generation: pg_gen,
+            event_id,
+        });
+        let repair_fut = applier.complete_repair_with_live_mysql(
+            &bidi_ctx,
+            cand.resolution_id,
+            &mut mconn_repair,
+            &mysql_node_cfg,
+            &expected_mysql,
+            &reverse_ctx,
+        );
+        let ack_fut = async {
+            let mut acker = PgAcker::new(&mut pg_lease);
+            acker.ack_events(&events).await
+        };
+        let (repair_res, ack_res) = tokio::join!(repair_fut, ack_fut);
+        repair_res.context("concurrent complete_repair_with_live_mysql must succeed")?;
+        ack_res.context("concurrent PgAcker::ack_events must succeed")?;
+
+        mysql_connector.close().await?;
+
+        let audit_state: String = pg_client
+            .query_one(
+                &format!(
+                    "SELECT \"audit_state\" FROM {qaudit} WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = 103"
+                ),
+                &[&pipeline_id],
+            )
+            .await?
+            .get(0);
+        ensure!(audit_state == "Converged");
+
+        let ack_ready: i16 = pg_client
+            .query_one(
+                &format!(
+                    "SELECT \"ack_ready\" FROM {qapplied}
+                     WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2 AND \"event_id\" = 103"
+                ),
+                &[&pipeline_id, &mysql_node],
+            )
+            .await?
+            .get(0);
+        ensure!(ack_ready == 1);
+
+        let acked_count: i64 = pg_client
+            .query_one(
+                &format!("SELECT COUNT(*) FROM {qoutbox} WHERE \"status\" = 1 AND \"id\" IN (1, 2, 3)"),
+                &[],
+            )
+            .await?
+            .get(0);
+        ensure!(acked_count == 3);
+        Ok(())
+    }
+    .await;
+
+    {
+        let mut mc = mysql_root.get_conn().await?;
+        mc.query_drop(format!("DROP DATABASE IF EXISTS `{repair_mysql_db}`"))
+            .await?;
+    }
+    mysql_root.disconnect().await?;
+    outcome?;
+    fixture.cleanup().await
 }

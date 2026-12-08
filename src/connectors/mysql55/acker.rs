@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use tracing::{debug, warn};
 
-use super::validate_node_id;
+use super::{is_valid_node_id, validate_node_id};
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn as MySqlConn, Params as MySqlParams, Row as MySqlRow, Value as MySqlValue};
@@ -30,7 +30,7 @@ use tokio::sync::Mutex;
 use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::models::{
     AckedEvents, ApplyContext, CleanedEvents, CommittedEvents, EventIdentity, EventScope,
-    SourceGeneration,
+    SourceGeneration, TargetCleanupBinding,
 };
 
 /// Default source outbox table name (`SPEC.md` §7.1).
@@ -194,6 +194,15 @@ impl From<SqlParam> for MySqlValue {
     }
 }
 
+/// Outcome of auditing `sync_outbox.origin_node_id` rows inside an active acker transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutboxRowIdentityAudit {
+    pub has_origin_column: bool,
+    pub matched_rows: u64,
+    pub invalid_origin_rows: u64,
+    pub mismatched_origin_rows: u64,
+}
+
 /// Low-level MySQL session abstraction used by [`MySql55Acker`].
 ///
 /// Implemented for [`mysql_async::Conn`] for production execution on the dedicated
@@ -227,15 +236,17 @@ pub trait OutboxSession: Send {
     /// Queries an optional `BIGINT UNSIGNED` scalar (e.g. `SELECT MAX(id) FROM sync_outbox`).
     async fn query_opt_u64(&mut self, sql: &str, params: Vec<SqlParam>) -> SyncResult<Option<u64>>;
 
-    /// Counts `ids` stored as bidirectional events (non-empty `origin_node_id`). A legacy outbox
-    /// without that column holds no bidirectional events.
-    async fn count_bidirectional_events(
+    /// Inspects whether `origin_node_id` exists on `outbox_table` and, when present and `ids` is
+    /// non-empty, locks matching rows (`FOR UPDATE`) and classifies each row's `origin_node_id`
+    /// against `expected_source_node_id` using strict SPEC §4.2 #3 validation.
+    async fn audit_outbox_identities(
         &mut self,
         schema: Option<&str>,
         outbox_table: &str,
         qualified_outbox_table: &str,
         ids: &[u64],
-    ) -> SyncResult<u64>;
+        expected_source_node_id: &str,
+    ) -> SyncResult<OutboxRowIdentityAudit>;
 }
 
 #[async_trait]
@@ -354,13 +365,14 @@ impl OutboxSession for MySqlConn {
         Ok(value)
     }
 
-    async fn count_bidirectional_events(
+    async fn audit_outbox_identities(
         &mut self,
         schema: Option<&str>,
         outbox_table: &str,
         qualified_outbox_table: &str,
         ids: &[u64],
-    ) -> SyncResult<u64> {
+        expected_source_node_id: &str,
+    ) -> SyncResult<OutboxRowIdentityAudit> {
         // Resolve the Outbox exactly as the server does: identifier case rules come from
         // lower_case_table_names; anything else, or an unresolvable table, fails closed.
         let session: Option<(u64, Option<String>)> = self
@@ -374,12 +386,13 @@ impl OutboxSession for MySqlConn {
         };
         let Some(schema) = schema.map(str::to_owned).or(current_schema) else {
             return Err(SyncError::ConfigurationError(
-                "cannot resolve the Outbox schema to classify ACKed events".into(),
+                "cannot resolve the Outbox schema to audit outbox identities".into(),
             ));
         };
         let candidates: Vec<(String, String)> = self
             .exec(
-                "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES                  WHERE LOWER(TABLE_SCHEMA) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)",
+                "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES \
+                 WHERE LOWER(TABLE_SCHEMA) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)",
                 (&schema, outbox_table),
             )
             .await
@@ -400,26 +413,64 @@ impl OutboxSession for MySqlConn {
         };
         let has_origin: Option<u64> = self
             .exec_first(
-                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS                  WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?                  AND LOWER(COLUMN_NAME) = 'origin_node_id'",
+                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
+                 AND LOWER(COLUMN_NAME) = 'origin_node_id'",
                 (stored_schema, stored_table),
             )
             .await
             .map_err(|e| map_mysql_error("inspect outbox origin column", e))?;
-        if has_origin.unwrap_or(0) == 0 || ids.is_empty() {
-            return Ok(0);
+        let has_origin_column = has_origin.unwrap_or(0) > 0;
+        let mut audit = OutboxRowIdentityAudit {
+            has_origin_column,
+            ..Default::default()
+        };
+        if !has_origin_column || ids.is_empty() {
+            return Ok(audit);
         }
         let placeholders = build_placeholders(ids.len());
-        let count: Option<u64> = self
-            .exec_first(
+        let rows: Vec<MySqlRow> = self
+            .exec(
                 format!(
-                    "SELECT COUNT(*) FROM {qualified_outbox_table} \
-                     WHERE `id` IN ({placeholders}) AND `origin_node_id` <> ''"
+                    "SELECT `id`, `origin_node_id` FROM {qualified_outbox_table} \
+                     WHERE `id` IN ({placeholders}) FOR UPDATE"
                 ),
                 MySqlParams::Positional(ids.iter().copied().map(MySqlValue::from).collect()),
             )
             .await
-            .map_err(|e| map_mysql_error("count bidirectional outbox events", e))?;
-        Ok(count.unwrap_or(0))
+            .map_err(|e| map_mysql_error("audit outbox row identities", e))?;
+        for mut row in rows {
+            let _id: u64 = row.take(0).ok_or_else(|| {
+                SyncError::DataConversionError(
+                    "expected BIGINT UNSIGNED id column in outbox audit".into(),
+                )
+            })?;
+            let origin_opt: Option<String> = match row.take_opt::<Option<String>, _>(1) {
+                Some(Ok(v)) => v,
+                Some(Err(_)) => {
+                    audit.invalid_origin_rows += 1;
+                    continue;
+                }
+                None => {
+                    return Err(SyncError::SchemaMismatch(
+                        "outbox identity audit missing origin_node_id column".into(),
+                    ));
+                }
+            };
+            match origin_opt {
+                Some(origin) if is_valid_node_id(&origin) => {
+                    if origin == expected_source_node_id {
+                        audit.matched_rows += 1;
+                    } else {
+                        audit.mismatched_origin_rows += 1;
+                    }
+                }
+                _ => {
+                    audit.invalid_origin_rows += 1;
+                }
+            }
+        }
+        Ok(audit)
     }
 }
 
@@ -458,6 +509,8 @@ pub struct AckerConfig {
     pub max_error_bytes: usize,
     /// Maximum IDs per `IN (?, ...)` statement when chunking large batches.
     pub max_in_batch_size: usize,
+    /// Verified live target endpoint binding required by GAP-04 `purge_acked`.
+    pub target_cleanup_binding: Option<TargetCleanupBinding>,
 }
 
 impl AckerConfig {
@@ -471,6 +524,7 @@ impl AckerConfig {
             lock_name: None,
             max_error_bytes: DEFAULT_MAX_ERROR_BYTES,
             max_in_batch_size: DEFAULT_MAX_IN_BATCH_SIZE,
+            target_cleanup_binding: None,
         };
         config.validate()?;
         Ok(config)
@@ -497,6 +551,12 @@ impl AckerConfig {
     /// Sets the chunk size for parameterized `IN (?, ...)` clauses.
     pub fn with_max_in_batch_size(mut self, max_in_batch_size: usize) -> Self {
         self.max_in_batch_size = max_in_batch_size;
+        self
+    }
+
+    /// Binds this acker to a verified live target endpoint for GAP-04 `purge_acked`.
+    pub fn with_target_cleanup_binding(mut self, binding: TargetCleanupBinding) -> Self {
+        self.target_cleanup_binding = Some(binding);
         self
     }
 
@@ -621,21 +681,34 @@ impl<S: OutboxSession> MySql55Acker<S> {
         let tx_result = async {
             let meta = self.lock_and_verify_meta(&mut *session, context).await?;
 
-            // A bidirectional event may be ACKed only with the receipt of the committed guarded
-            // target transaction that wrote it (decided from the stored rows, not the caller).
-            if !committed.is_guarded() {
-                for chunk in ids.chunks(self.config.max_in_batch_size) {
-                    let bidirectional = session
-                        .count_bidirectional_events(
-                            self.config.schema_name.as_deref(),
-                            &self.config.outbox_table,
-                            &self.outbox_table_sql,
-                            chunk,
-                        )
-                        .await?;
-                    if bidirectional != 0 {
+            // Persist node identity verification on every row before any mutation (P1-2).
+            let mut has_origin_column = false;
+            for chunk in ids.chunks(self.config.max_in_batch_size) {
+                let audit = session
+                    .audit_outbox_identities(
+                        self.config.schema_name.as_deref(),
+                        &self.config.outbox_table,
+                        &self.outbox_table_sql,
+                        chunk,
+                        &context.scope.source_node_id,
+                    )
+                    .await?;
+                if audit.has_origin_column {
+                    has_origin_column = true;
+                    if audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0 {
+                        return Err(SyncError::InvalidEventOrigin(format!(
+                            "refusing to ACK outbox rows with {} invalid and {} mismatched origin_node_id(s) (expected {:?})",
+                            audit.invalid_origin_rows,
+                            audit.mismatched_origin_rows,
+                            context.scope.source_node_id
+                        )));
+                    }
+                    // A bidirectional event may be ACKed only with the receipt of the committed guarded
+                    // target transaction that wrote it (decided from the stored rows, not the caller).
+                    if !committed.is_guarded() && audit.matched_rows > 0 {
                         return Err(SyncError::LoopGuardViolation(format!(
-                            "{bidirectional} bidirectional event(s) can only be ACKed with a committed guarded target transaction receipt"
+                            "{} bidirectional event(s) can only be ACKed with a committed guarded target transaction receipt",
+                            audit.matched_rows
                         )));
                     }
                 }
@@ -643,8 +716,21 @@ impl<S: OutboxSession> MySql55Acker<S> {
 
             let mut newly_acked = 0u64;
             for chunk in ids.chunks(self.config.max_in_batch_size) {
-                let sql = build_ack_events_sql(&self.outbox_table_sql, chunk.len())?;
-                let params: Vec<SqlParam> = chunk.iter().copied().map(SqlParam::U64).collect();
+                let (sql, mut params) = if has_origin_column {
+                    (
+                        build_ack_events_with_origin_sql(&self.outbox_table_sql, chunk.len())?,
+                        Vec::with_capacity(chunk.len() + 1),
+                    )
+                } else {
+                    (
+                        build_ack_events_sql(&self.outbox_table_sql, chunk.len())?,
+                        Vec::with_capacity(chunk.len()),
+                    )
+                };
+                params.extend(chunk.iter().copied().map(SqlParam::U64));
+                if has_origin_column {
+                    params.push(SqlParam::Str(context.scope.source_node_id.clone()));
+                }
                 newly_acked = newly_acked.saturating_add(session.exec_dml(&sql, params).await?);
             }
 
@@ -704,13 +790,44 @@ impl<S: OutboxSession> MySql55Acker<S> {
 
         let tx_result = async {
             let _meta = self.lock_and_verify_meta(&mut *session, context).await?;
+            let audit = session
+                .audit_outbox_identities(
+                    self.config.schema_name.as_deref(),
+                    &self.config.outbox_table,
+                    &self.outbox_table_sql,
+                    &[event.event_id],
+                    &context.scope.source_node_id,
+                )
+                .await?;
+            if audit.has_origin_column
+                && (audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0)
+            {
+                return Err(SyncError::InvalidEventOrigin(format!(
+                    "refusing retry for event {} with invalid/mismatched origin_node_id (expected {:?})",
+                    event.event_id, context.scope.source_node_id
+                )));
+            }
 
-            let sql = build_schedule_retry_sql(&self.outbox_table_sql);
-            let params = vec![
-                SqlParam::U64(delay_secs),
-                SqlParam::Str(sanitized_error),
-                SqlParam::U64(event.event_id),
-            ];
+            let (sql, params) = if audit.has_origin_column {
+                (
+                    build_schedule_retry_with_origin_sql(&self.outbox_table_sql),
+                    vec![
+                        SqlParam::U64(delay_secs),
+                        SqlParam::Str(sanitized_error),
+                        SqlParam::U64(event.event_id),
+                        SqlParam::Str(context.scope.source_node_id.clone()),
+                    ],
+                )
+            } else {
+                (
+                    build_schedule_retry_sql(&self.outbox_table_sql),
+                    vec![
+                        SqlParam::U64(delay_secs),
+                        SqlParam::Str(sanitized_error),
+                        SqlParam::U64(event.event_id),
+                    ],
+                )
+            };
             let updated = session.exec_dml(&sql, params).await?;
             if updated > 0 {
                 debug!(
@@ -781,11 +898,33 @@ impl<S: OutboxSession> MySql55Acker<S> {
                 return AckedEvents::new(context.clone(), retention_days, Vec::new());
             }
 
-            let sql = build_list_purge_candidates_sql(&self.outbox_table_sql);
+            let audit = session
+                .audit_outbox_identities(
+                    self.config.schema_name.as_deref(),
+                    &self.config.outbox_table,
+                    &self.outbox_table_sql,
+                    &[],
+                    &context.scope.source_node_id,
+                )
+                .await?;
             let limit_u64 = u64::try_from(limit).map_err(|_| {
                 SyncError::ConfigurationError(format!("purge limit {limit} exceeds u64"))
             })?;
-            let params = vec![SqlParam::U32(retention_days), SqlParam::U64(limit_u64)];
+            let (sql, params) = if audit.has_origin_column {
+                (
+                    build_list_purge_candidates_with_origin_sql(&self.outbox_table_sql),
+                    vec![
+                        SqlParam::U32(retention_days),
+                        SqlParam::Str(context.scope.source_node_id.clone()),
+                        SqlParam::U64(limit_u64),
+                    ],
+                )
+            } else {
+                (
+                    build_list_purge_candidates_sql(&self.outbox_table_sql),
+                    vec![SqlParam::U32(retention_days), SqlParam::U64(limit_u64)],
+                )
+            };
             let ids = session.query_u64_column(&sql, params).await?;
             AckedEvents::new(context.clone(), retention_days, ids)
         }
@@ -795,19 +934,37 @@ impl<S: OutboxSession> MySql55Acker<S> {
     }
 
     /// Deletes only the exact event IDs proven cleaned on the target (`CleanedEvents`),
-    /// after verifying `sync_outbox_meta` (`id = 1`) generation and re-checking `status = 1`,
-    /// retention window, and `id < MAX(id)` sentinel protection directly in SQL
-    /// (`GAP-01` & `GAP-04`).
+    /// after verifying the bound target endpoint cleanup proof, `sync_outbox_meta` (`id = 1`)
+    /// generation, persisted `origin_node_id` identity, `status = 1`, retention window, and
+    /// `id < MAX(id)` sentinel protection directly in SQL (`GAP-01` & `GAP-04`).
     ///
     /// Never deletes `PENDING`/`DEAD_LETTER`/`PAUSED` rows and never performs range deletes
     /// such as `DELETE ... WHERE id <= ?`.
     pub async fn purge_acked(&self, cleaned: &CleanedEvents) -> SyncResult<u64> {
+        let Some(binding) = self.config.target_cleanup_binding.as_ref() else {
+            return Err(SyncError::LeaseLost(
+                "purge_acked requires a verified target cleanup endpoint binding".into(),
+            ));
+        };
         let acked = cleaned.acked();
         let context = acked.context();
         let retention_days = acked.retention_days();
         let ids = acked.event_ids();
 
         self.validate_apply_context(context)?;
+        let active = &self.config.active_context;
+        if !binding.matches_cleaned(cleaned)
+            || cleaned.target_lease_epoch() != active.lease_epoch.0
+            || cleaned.target_node_id() == active.scope.source_node_id
+        {
+            return Err(SyncError::LeaseLost(format!(
+                "target cleanup receipt failed verification against bound endpoint (bound_target={:?}, proof_target={:?}, expected_epoch={}, proof_epoch={})",
+                binding.target_node_id(),
+                cleaned.target_node_id(),
+                active.lease_epoch.0,
+                cleaned.target_lease_epoch(),
+            )));
+        }
         validate_retention_days(retention_days)?;
         validate_optional_unique_ids(ids)?;
 
@@ -823,11 +980,47 @@ impl<S: OutboxSession> MySql55Acker<S> {
                 return Ok(0);
             }
 
+            let mut has_origin_column = false;
+            for chunk in ids.chunks(self.config.max_in_batch_size) {
+                let audit = session
+                    .audit_outbox_identities(
+                        self.config.schema_name.as_deref(),
+                        &self.config.outbox_table,
+                        &self.outbox_table_sql,
+                        chunk,
+                        &context.scope.source_node_id,
+                    )
+                    .await?;
+                if audit.has_origin_column {
+                    has_origin_column = true;
+                    if audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0 {
+                        return Err(SyncError::InvalidEventOrigin(format!(
+                            "refusing to purge outbox rows with {} invalid and {} mismatched origin_node_id(s) (expected {:?})",
+                            audit.invalid_origin_rows,
+                            audit.mismatched_origin_rows,
+                            context.scope.source_node_id
+                        )));
+                    }
+                }
+            }
+
             let mut deleted = 0u64;
             for chunk in ids.chunks(self.config.max_in_batch_size) {
-                let sql = build_purge_acked_sql(&self.outbox_table_sql, chunk.len())?;
-                let mut params = Vec::with_capacity(1 + chunk.len());
+                let (sql, mut params) = if has_origin_column {
+                    (
+                        build_purge_acked_with_origin_sql(&self.outbox_table_sql, chunk.len())?,
+                        Vec::with_capacity(2 + chunk.len()),
+                    )
+                } else {
+                    (
+                        build_purge_acked_sql(&self.outbox_table_sql, chunk.len())?,
+                        Vec::with_capacity(1 + chunk.len()),
+                    )
+                };
                 params.push(SqlParam::U32(retention_days));
+                if has_origin_column {
+                    params.push(SqlParam::Str(context.scope.source_node_id.clone()));
+                }
                 params.extend(chunk.iter().copied().map(SqlParam::U64));
                 deleted = deleted.saturating_add(session.exec_dml(&sql, params).await?);
             }
@@ -862,13 +1055,44 @@ impl<S: OutboxSession> MySql55Acker<S> {
 
         let tx_result = async {
             let _meta = self.lock_and_verify_meta(&mut *session, context).await?;
+            let audit = session
+                .audit_outbox_identities(
+                    self.config.schema_name.as_deref(),
+                    &self.config.outbox_table,
+                    &self.outbox_table_sql,
+                    &[event.event_id],
+                    &context.scope.source_node_id,
+                )
+                .await?;
+            if audit.has_origin_column
+                && (audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0)
+            {
+                return Err(SyncError::InvalidEventOrigin(format!(
+                    "refusing status transition to {} for event {} with invalid/mismatched origin_node_id (expected {:?})",
+                    target_status, event.event_id, context.scope.source_node_id
+                )));
+            }
 
-            let sql = build_mark_status_sql(&self.outbox_table_sql);
-            let params = vec![
-                SqlParam::U8(target_status.as_u8()),
-                SqlParam::Str(sanitized_error),
-                SqlParam::U64(event.event_id),
-            ];
+            let (sql, params) = if audit.has_origin_column {
+                (
+                    build_mark_status_with_origin_sql(&self.outbox_table_sql),
+                    vec![
+                        SqlParam::U8(target_status.as_u8()),
+                        SqlParam::Str(sanitized_error),
+                        SqlParam::U64(event.event_id),
+                        SqlParam::Str(context.scope.source_node_id.clone()),
+                    ],
+                )
+            } else {
+                (
+                    build_mark_status_sql(&self.outbox_table_sql),
+                    vec![
+                        SqlParam::U8(target_status.as_u8()),
+                        SqlParam::Str(sanitized_error),
+                        SqlParam::U64(event.event_id),
+                    ],
+                )
+            };
             let updated = session.exec_dml(&sql, params).await?;
             if updated > 0 {
                 debug!(
@@ -1152,6 +1376,24 @@ pub fn build_ack_events_sql(qualified_outbox_table: &str, id_count: usize) -> Sy
     ))
 }
 
+/// Builds the origin-scoped `UPDATE` SQL for [`MySql55Acker::ack_events`].
+pub fn build_ack_events_with_origin_sql(
+    qualified_outbox_table: &str,
+    id_count: usize,
+) -> SyncResult<String> {
+    if id_count == 0 {
+        return Err(SyncError::DataConversionError(
+            "cannot build ACK SQL with zero event IDs".into(),
+        ));
+    }
+    let placeholders = build_placeholders(id_count);
+    Ok(format!(
+        "UPDATE {qualified_outbox_table} \
+         SET `status` = 1, `acked_at` = NOW() \
+         WHERE `status` = 0 AND `id` IN ({placeholders}) AND BINARY `origin_node_id` = BINARY ?"
+    ))
+}
+
 /// Builds the `SELECT ... FOR UPDATE` SQL locking the singleton `sync_outbox_meta` row (`id = 1`).
 pub fn build_lock_meta_sql(qualified_meta_table: &str) -> String {
     format!(
@@ -1183,12 +1425,32 @@ pub fn build_schedule_retry_sql(qualified_outbox_table: &str) -> String {
     )
 }
 
+/// Builds the origin-scoped retry-scheduling SQL.
+pub fn build_schedule_retry_with_origin_sql(qualified_outbox_table: &str) -> String {
+    format!(
+        "UPDATE {qualified_outbox_table} \
+         SET `attempts` = `attempts` + 1, \
+             `next_attempt_at` = DATE_ADD(NOW(), INTERVAL ? SECOND), \
+             `last_error` = ? \
+         WHERE `id` = ? AND `status` = 0 AND BINARY `origin_node_id` = BINARY ?"
+    )
+}
+
 /// Builds the parameterized `PENDING -> DEAD_LETTER / PAUSED` transition SQL.
 pub fn build_mark_status_sql(qualified_outbox_table: &str) -> String {
     format!(
         "UPDATE {qualified_outbox_table} \
          SET `status` = ?, `last_error` = ? \
          WHERE `id` = ? AND `status` = 0"
+    )
+}
+
+/// Builds the origin-scoped `PENDING -> DEAD_LETTER / PAUSED` transition SQL.
+pub fn build_mark_status_with_origin_sql(qualified_outbox_table: &str) -> String {
+    format!(
+        "UPDATE {qualified_outbox_table} \
+         SET `status` = ?, `last_error` = ? \
+         WHERE `id` = ? AND `status` = 0 AND BINARY `origin_node_id` = BINARY ?"
     )
 }
 
@@ -1217,6 +1479,22 @@ pub fn build_list_purge_candidates_sql(qualified_outbox_table: &str) -> String {
     )
 }
 
+/// Builds the origin-scoped sentinel-protected purge candidate query (`GAP-01` & `GAP-04`).
+pub fn build_list_purge_candidates_with_origin_sql(qualified_outbox_table: &str) -> String {
+    format!(
+        "SELECT `o`.`id` \
+         FROM {qualified_outbox_table} AS `o` \
+         INNER JOIN (SELECT MAX(`id`) AS `max_id` FROM {qualified_outbox_table}) AS `sentinel` \
+           ON `o`.`id` < `sentinel`.`max_id` \
+         WHERE `o`.`status` = 1 \
+           AND `o`.`acked_at` IS NOT NULL \
+           AND `o`.`acked_at` <= DATE_SUB(NOW(), INTERVAL ? DAY) \
+           AND BINARY `o`.`origin_node_id` = BINARY ? \
+         ORDER BY `o`.`acked_at` ASC, `o`.`id` ASC \
+         LIMIT ?"
+    )
+}
+
 /// Builds the MySQL 5.5-safe exact-ID `DELETE` SQL with status, retention, and
 /// `id < MAX(id)` sentinel guards (`GAP-01` & `GAP-04`).
 ///
@@ -1234,6 +1512,28 @@ pub fn build_purge_acked_sql(qualified_outbox_table: &str, id_count: usize) -> S
          WHERE `status` = 1 \
            AND `acked_at` IS NOT NULL \
            AND `acked_at` <= DATE_SUB(NOW(), INTERVAL ? DAY) \
+           AND `id` < (SELECT `sentinel`.`max_id` FROM (SELECT MAX(`id`) AS `max_id` FROM {qualified_outbox_table}) AS `sentinel`) \
+           AND `id` IN ({placeholders})"
+    ))
+}
+
+/// Builds the origin-scoped MySQL 5.5-safe exact-ID `DELETE` SQL (`GAP-01` & `GAP-04`).
+pub fn build_purge_acked_with_origin_sql(
+    qualified_outbox_table: &str,
+    id_count: usize,
+) -> SyncResult<String> {
+    if id_count == 0 {
+        return Err(SyncError::DataConversionError(
+            "cannot build purge SQL with zero event IDs".into(),
+        ));
+    }
+    let placeholders = build_placeholders(id_count);
+    Ok(format!(
+        "DELETE FROM {qualified_outbox_table} \
+         WHERE `status` = 1 \
+           AND `acked_at` IS NOT NULL \
+           AND `acked_at` <= DATE_SUB(NOW(), INTERVAL ? DAY) \
+           AND BINARY `origin_node_id` = BINARY ? \
            AND `id` < (SELECT `sentinel`.`max_id` FROM (SELECT MAX(`id`) AS `max_id` FROM {qualified_outbox_table}) AS `sentinel`) \
            AND `id` IN ({placeholders})"
     ))
@@ -1595,13 +1895,14 @@ mod tests {
 
     use super::*;
     use crate::core::models::{
-        AffectedKey, ApplyBatch, ApplyStats, ChangeRow, EventChangeMapping, LeaseEpoch, OpType,
-        OutboxEvent, PkComponent, PkPayload, SyncValue,
+        AffectedKey, ApplyBatch, ApplyStats, ChangeRow, CommittedTargetCleanupProof,
+        EventChangeMapping, LeaseEpoch, OpType, OutboxEvent, PkComponent, PkPayload, SyncValue,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct FakeOutboxRow {
         id: u64,
+        origin_node_id: Option<String>,
         status: OutboxStatus,
         attempts: u32,
         created_at: DateTime<Utc>,
@@ -1630,7 +1931,7 @@ mod tests {
         in_tx: Option<FakeDbState>,
         recorded: Vec<RecordedQuery>,
         fail_next_dml: Option<SyncError>,
-        bidirectional_ids: HashSet<u64>,
+        has_origin_column: bool,
     }
 
     impl FakeMySqlSession {
@@ -1655,8 +1956,13 @@ mod tests {
                 in_tx: None,
                 recorded: Vec::new(),
                 fail_next_dml: None,
-                bidirectional_ids: HashSet::new(),
+                has_origin_column: false,
             }
+        }
+
+        fn with_origin_column(mut self, has_origin_column: bool) -> Self {
+            self.has_origin_column = has_origin_column;
+            self
         }
 
         fn active_state_mut(&mut self) -> &mut FakeDbState {
@@ -1705,13 +2011,25 @@ mod tests {
             let now = state.now;
 
             if sql.starts_with("UPDATE ") && sql.contains("SET `status` = 1, `acked_at` = NOW()") {
+                let (id_params, expected_origin) =
+                    if sql.contains("AND BINARY `origin_node_id` = BINARY ?") {
+                        let (last, head) = params.split_last().expect("origin param");
+                        let SqlParam::Str(origin) = last else {
+                            panic!("expected Str origin param");
+                        };
+                        (head, Some(origin.as_str()))
+                    } else {
+                        (params.as_slice(), None)
+                    };
                 let mut affected = 0u64;
-                for param in params {
+                for param in id_params {
                     let SqlParam::U64(id) = param else {
                         panic!("expected u64 ID param");
                     };
-                    if let Some(row) = state.outbox.get_mut(&id)
+                    if let Some(row) = state.outbox.get_mut(id)
                         && row.status == OutboxStatus::Pending
+                        && expected_origin
+                            .is_none_or(|exp| row.origin_node_id.as_deref() == Some(exp))
                     {
                         row.status = OutboxStatus::Acked;
                         row.acked_at = Some(now);
@@ -1743,16 +2061,32 @@ mod tests {
             }
 
             if sql.starts_with("UPDATE ") && sql.contains("SET `attempts` = `attempts` + 1") {
-                let [
-                    SqlParam::U64(delay_secs),
-                    SqlParam::Str(last_error),
-                    SqlParam::U64(event_id),
-                ] = params.as_slice()
-                else {
-                    panic!("unexpected retry params: {params:?}");
-                };
+                let (delay_secs, last_error, event_id, expected_origin) =
+                    if sql.contains("AND BINARY `origin_node_id` = BINARY ?") {
+                        let [
+                            SqlParam::U64(delay_secs),
+                            SqlParam::Str(last_error),
+                            SqlParam::U64(event_id),
+                            SqlParam::Str(origin),
+                        ] = params.as_slice()
+                        else {
+                            panic!("unexpected scoped retry params: {params:?}");
+                        };
+                        (delay_secs, last_error, event_id, Some(origin.as_str()))
+                    } else {
+                        let [
+                            SqlParam::U64(delay_secs),
+                            SqlParam::Str(last_error),
+                            SqlParam::U64(event_id),
+                        ] = params.as_slice()
+                        else {
+                            panic!("unexpected retry params: {params:?}");
+                        };
+                        (delay_secs, last_error, event_id, None)
+                    };
                 if let Some(row) = state.outbox.get_mut(event_id)
                     && row.status == OutboxStatus::Pending
+                    && expected_origin.is_none_or(|exp| row.origin_node_id.as_deref() == Some(exp))
                 {
                     row.attempts += 1;
                     row.next_attempt_at =
@@ -1764,17 +2098,33 @@ mod tests {
             }
 
             if sql.starts_with("UPDATE ") && sql.contains("SET `status` = ?, `last_error` = ?") {
-                let [
-                    SqlParam::U8(status_code),
-                    SqlParam::Str(last_error),
-                    SqlParam::U64(event_id),
-                ] = params.as_slice()
-                else {
-                    panic!("unexpected mark status params: {params:?}");
-                };
+                let (status_code, last_error, event_id, expected_origin) =
+                    if sql.contains("AND BINARY `origin_node_id` = BINARY ?") {
+                        let [
+                            SqlParam::U8(status_code),
+                            SqlParam::Str(last_error),
+                            SqlParam::U64(event_id),
+                            SqlParam::Str(origin),
+                        ] = params.as_slice()
+                        else {
+                            panic!("unexpected scoped mark status params: {params:?}");
+                        };
+                        (status_code, last_error, event_id, Some(origin.as_str()))
+                    } else {
+                        let [
+                            SqlParam::U8(status_code),
+                            SqlParam::Str(last_error),
+                            SqlParam::U64(event_id),
+                        ] = params.as_slice()
+                        else {
+                            panic!("unexpected mark status params: {params:?}");
+                        };
+                        (status_code, last_error, event_id, None)
+                    };
                 let target = OutboxStatus::try_from(*status_code)?;
                 if let Some(row) = state.outbox.get_mut(event_id)
                     && row.status == OutboxStatus::Pending
+                    && expected_origin.is_none_or(|exp| row.origin_node_id.as_deref() == Some(exp))
                 {
                     row.status = target;
                     row.last_error = Some(last_error.clone());
@@ -1784,9 +2134,24 @@ mod tests {
             }
 
             if sql.starts_with("DELETE FROM ") {
-                let Some((SqlParam::U32(retention_days), id_params)) = params.split_first() else {
-                    panic!("unexpected purge params: {params:?}");
-                };
+                let (retention_days, expected_origin, id_params) =
+                    if sql.contains("AND BINARY `origin_node_id` = BINARY ?") {
+                        let [
+                            SqlParam::U32(retention_days),
+                            SqlParam::Str(origin),
+                            rest @ ..,
+                        ] = params.as_slice()
+                        else {
+                            panic!("unexpected scoped purge params: {params:?}");
+                        };
+                        (retention_days, Some(origin.as_str()), rest)
+                    } else {
+                        let Some((SqlParam::U32(retention_days), id_params)) = params.split_first()
+                        else {
+                            panic!("unexpected purge params: {params:?}");
+                        };
+                        (retention_days, None, id_params)
+                    };
                 let cutoff = now - Duration::days(i64::from(*retention_days));
                 let Some(max_id) = state.outbox.keys().next_back().copied() else {
                     return Ok(0);
@@ -1807,6 +2172,8 @@ mod tests {
                             && row.acked_at.is_some_and(|ts| ts <= cutoff)
                             && row.id < max_id
                             && target_ids.contains(&row.id)
+                            && expected_origin
+                                .is_none_or(|exp| row.origin_node_id.as_deref() == Some(exp))
                     })
                     .map(|row| row.id)
                     .collect();
@@ -1844,9 +2211,24 @@ mod tests {
                 sql: sql.to_owned(),
                 params: params.clone(),
             });
-            let [SqlParam::U32(retention_days), SqlParam::U64(limit)] = params.as_slice() else {
-                panic!("unexpected list_purge_candidates params: {params:?}");
-            };
+            let (retention_days, expected_origin, limit) =
+                if sql.contains("AND BINARY `o`.`origin_node_id` = BINARY ?") {
+                    let [
+                        SqlParam::U32(retention_days),
+                        SqlParam::Str(origin),
+                        SqlParam::U64(limit),
+                    ] = params.as_slice()
+                    else {
+                        panic!("unexpected scoped list_purge_candidates params: {params:?}");
+                    };
+                    (retention_days, Some(origin.as_str()), limit)
+                } else {
+                    let [SqlParam::U32(retention_days), SqlParam::U64(limit)] = params.as_slice()
+                    else {
+                        panic!("unexpected list_purge_candidates params: {params:?}");
+                    };
+                    (retention_days, None, limit)
+                };
             let state = self.active_state();
             let Some(max_id) = state.outbox.keys().next_back().copied() else {
                 return Ok(Vec::new());
@@ -1859,6 +2241,8 @@ mod tests {
                     row.status == OutboxStatus::Acked
                         && row.acked_at.is_some_and(|ts| ts <= cutoff)
                         && row.id < max_id
+                        && expected_origin
+                            .is_none_or(|exp| row.origin_node_id.as_deref() == Some(exp))
                 })
                 .collect();
             eligible.sort_by_key(|row| (row.acked_at, row.id));
@@ -1902,21 +2286,43 @@ mod tests {
             Ok(self.active_state().outbox.keys().next_back().copied())
         }
 
-        async fn count_bidirectional_events(
+        async fn audit_outbox_identities(
             &mut self,
             _schema: Option<&str>,
             _outbox_table: &str,
             qualified_outbox_table: &str,
             ids: &[u64],
-        ) -> SyncResult<u64> {
+            expected_source_node_id: &str,
+        ) -> SyncResult<OutboxRowIdentityAudit> {
             self.recorded.push(RecordedQuery {
-                sql: format!("COUNT bidirectional FROM {qualified_outbox_table}"),
+                sql: format!("AUDIT identities FROM {qualified_outbox_table}"),
                 params: ids.iter().copied().map(SqlParam::U64).collect(),
             });
-            Ok(ids
-                .iter()
-                .filter(|id| self.bidirectional_ids.contains(id))
-                .count() as u64)
+            let mut audit = OutboxRowIdentityAudit {
+                has_origin_column: self.has_origin_column,
+                ..Default::default()
+            };
+            if !self.has_origin_column || ids.is_empty() {
+                return Ok(audit);
+            }
+            let state = self.active_state();
+            for id in ids {
+                if let Some(row) = state.outbox.get(id) {
+                    match row.origin_node_id.as_deref() {
+                        Some(origin) if is_valid_node_id(origin) => {
+                            if origin == expected_source_node_id {
+                                audit.matched_rows += 1;
+                            } else {
+                                audit.mismatched_origin_rows += 1;
+                            }
+                        }
+                        _ => {
+                            audit.invalid_origin_rows += 1;
+                        }
+                    }
+                }
+            }
+            Ok(audit)
         }
     }
 
@@ -1944,6 +2350,7 @@ mod tests {
     fn pending_row(id: u64) -> FakeOutboxRow {
         FakeOutboxRow {
             id,
+            origin_node_id: Some("mysql_source".into()),
             status: OutboxStatus::Pending,
             attempts: 0,
             created_at: base_time() - Duration::hours(1),
@@ -1956,6 +2363,7 @@ mod tests {
     fn acked_row(id: u64, acked_days_ago: i64) -> FakeOutboxRow {
         FakeOutboxRow {
             id,
+            origin_node_id: Some("mysql_source".into()),
             status: OutboxStatus::Acked,
             attempts: 0,
             created_at: base_time() - Duration::days(acked_days_ago + 1),
@@ -1963,6 +2371,46 @@ mod tests {
             acked_at: Some(base_time() - Duration::days(acked_days_ago)),
             last_error: None,
         }
+    }
+
+    fn test_binding(target_node_id: &str, fp: [u8; 32]) -> TargetCleanupBinding {
+        TargetCleanupBinding::new(target_node_id.into(), fp).unwrap()
+    }
+
+    fn build_cleaned_events(
+        acked: &AckedEvents,
+        target_node_id: &str,
+        fp: [u8; 32],
+        lease_epoch: u64,
+        fence_seq: u64,
+    ) -> CleanedEvents {
+        CleanedEvents::from_committed_target_cleanup(
+            acked,
+            CommittedTargetCleanupProof {
+                target_node_id: target_node_id.into(),
+                target_endpoint_fingerprint: fp,
+                target_lease_epoch: lease_epoch,
+                target_fence_seq: fence_seq,
+                deleted_rows: acked.event_ids().len() as u64,
+            },
+        )
+        .unwrap()
+    }
+
+    fn build_guarded_committed_events(
+        context: &ApplyContext,
+        event_ids: &[u64],
+    ) -> CommittedEvents {
+        CommittedEvents::from_verified_ack_ready(
+            context.clone(),
+            event_ids.to_vec(),
+            ApplyStats::default(),
+            Some(crate::core::conflict::GuardedTxnIdentity::new(
+                1,
+                [0x77_u8; 32],
+            )),
+        )
+        .unwrap()
     }
 
     fn build_committed_events(context: &ApplyContext, event_ids: &[u64]) -> CommittedEvents {
@@ -2127,12 +2575,12 @@ mod tests {
     #[tokio::test]
     async fn bidirectional_events_require_a_guarded_commit_receipt() {
         let ctx = test_context(3, 7);
-        let mut fake = FakeMySqlSession::new(
+        let fake = FakeMySqlSession::new(
             ctx.scope.source_generation,
             1,
             vec![pending_row(5), pending_row(6)],
-        );
-        fake.bidirectional_ids.insert(6);
+        )
+        .with_origin_column(true);
         let session = Arc::new(Mutex::new(fake));
         let config = AckerConfig::new(ctx.clone())
             .unwrap()
@@ -2152,12 +2600,117 @@ mod tests {
             assert_eq!(guard.committed.outbox[&6].status, OutboxStatus::Pending);
             assert_eq!(guard.committed.meta.unwrap().high_water_mark, 1);
         }
-        // Legacy one-way events are still ACKed with an ordinary receipt.
-        let report = acker
+
+        // With a guarded commit receipt and valid origin_node_id, ACK succeeds.
+        let guarded = build_guarded_committed_events(&ctx, &[5, 6]);
+        let report = acker.ack_events(&guarded).await.unwrap();
+        assert_eq!(report.newly_acked, 2);
+
+        // Legacy one-way outbox (no origin_node_id column) ACKs with an ordinary receipt.
+        let legacy_session = Arc::new(Mutex::new(FakeMySqlSession::new(
+            ctx.scope.source_generation,
+            1,
+            vec![pending_row(5)],
+        )));
+        let legacy_acker =
+            MySql55Acker::with_session(legacy_session, AckerConfig::new(ctx.clone()).unwrap())
+                .unwrap();
+        let report = legacy_acker
             .ack_events(&build_committed_events(&ctx, &[5]))
             .await
             .unwrap();
         assert_eq!(report.newly_acked, 1);
+    }
+
+    #[tokio::test]
+    async fn origin_node_id_audit_rejects_invalid_and_mismatched_origins_across_all_paths() {
+        let ctx = test_context(3, 7);
+        let mut empty_origin = pending_row(10);
+        empty_origin.origin_node_id = Some(String::new());
+        let mut null_origin = pending_row(11);
+        null_origin.origin_node_id = None;
+        let mut foreign_origin = pending_row(12);
+        foreign_origin.origin_node_id = Some("foreign_node".into());
+        let mut acked_foreign = acked_row(13, 30);
+        acked_foreign.origin_node_id = Some("foreign_node".into());
+        let mut acked_empty = acked_row(14, 30);
+        acked_empty.origin_node_id = Some(String::new());
+        let valid_acked = acked_row(15, 30);
+        let sentinel = acked_row(20, 30);
+
+        let fake = FakeMySqlSession::new(
+            ctx.scope.source_generation,
+            5,
+            vec![
+                empty_origin,
+                null_origin,
+                foreign_origin,
+                acked_foreign,
+                acked_empty,
+                valid_acked,
+                sentinel,
+            ],
+        )
+        .with_origin_column(true);
+        let session = Arc::new(Mutex::new(fake));
+        let fp = [0xC1; 32];
+        let config = AckerConfig::new(ctx.clone())
+            .unwrap()
+            .with_target_cleanup_binding(test_binding("pg_target", fp));
+        let acker = MySql55Acker::with_session(Arc::clone(&session), config).unwrap();
+
+        for bad_id in [10, 11, 12] {
+            // Even a guarded receipt MUST be rejected when persisted origin_node_id is empty/NULL/foreign!
+            let guarded = build_guarded_committed_events(&ctx, &[bad_id]);
+            assert!(
+                matches!(
+                    acker.ack_events(&guarded).await,
+                    Err(SyncError::InvalidEventOrigin(_))
+                ),
+                "ack_events must reject bad origin for event {bad_id}"
+            );
+            let identity = EventIdentity {
+                source_generation: ctx.scope.source_generation,
+                event_id: bad_id,
+            };
+            let err = SyncError::ConnectionError("test".into());
+            assert!(matches!(
+                acker.schedule_retry(&ctx, identity, &err, 10).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            assert!(matches!(
+                acker.mark_dead_letter(&ctx, identity, &err).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            assert!(matches!(
+                acker.mark_paused(&ctx, identity, &err).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+        }
+
+        // list_purge_candidates skips foreign/empty origins and returns only valid matched ID 15.
+        let candidates = acker.list_purge_candidates(&ctx, 7, 100).await.unwrap();
+        assert_eq!(candidates.event_ids(), &[15]);
+
+        // purge_acked rejects foreign/empty origin_node_id with InvalidEventOrigin and 0 rows deleted.
+        for bad_acked_id in [13, 14] {
+            let acked = AckedEvents::new(ctx.clone(), 7, vec![bad_acked_id, 15]).unwrap();
+            let cleaned = build_cleaned_events(&acked, "pg_target", fp, ctx.lease_epoch.0, 1);
+            assert!(matches!(
+                acker.purge_acked(&cleaned).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+        }
+
+        let guard = session.lock().await;
+        for id in [10, 11, 12] {
+            assert_eq!(guard.committed.outbox[&id].status, OutboxStatus::Pending);
+            assert_eq!(guard.committed.outbox[&id].attempts, 0);
+        }
+        assert!(guard.committed.outbox.contains_key(&13));
+        assert!(guard.committed.outbox.contains_key(&14));
+        assert!(guard.committed.outbox.contains_key(&15));
+        assert_eq!(guard.committed.meta.unwrap().high_water_mark, 5);
     }
 
     #[tokio::test]
@@ -2421,9 +2974,12 @@ mod tests {
                 acked_row(60, 30),
             ],
         )));
+        let fp = [0x11_u8; 32];
         let acker = MySql55Acker::with_session(
             Arc::clone(&session),
-            AckerConfig::new(ctx.clone()).unwrap(),
+            AckerConfig::new(ctx.clone())
+                .unwrap()
+                .with_target_cleanup_binding(test_binding("pg_target", fp)),
         )
         .unwrap();
 
@@ -2431,10 +2987,11 @@ mod tests {
         assert_eq!(candidates.event_ids(), &[10, 30]);
         assert_eq!(candidates.retention_days(), 7);
 
-        // Even if a forged CleanedEvents includes PENDING (20), fresh ACKED (40),
+        // Even if a CleanedEvents includes PENDING (20), fresh ACKED (40),
         // DEAD_LETTER (50), and sentinel MAX(id) (60), SQL re-checks protect them all!
         let forged_acked = AckedEvents::new(ctx.clone(), 7, vec![10, 20, 40, 50, 60]).unwrap();
-        let forged_cleaned = CleanedEvents::from_committed_cleanup(&forged_acked);
+        let forged_cleaned =
+            build_cleaned_events(&forged_acked, "pg_target", fp, ctx.lease_epoch.0, 1);
         let deleted = acker.purge_acked(&forged_cleaned).await.unwrap();
         assert_eq!(deleted, 1); // Only ID 10 was eligible and in the exact ID set (30 was NOT in forged set!)
 
@@ -2460,17 +3017,24 @@ mod tests {
             999,
             vec![acked_row(999, 365)],
         )));
+        let fp = [0x22_u8; 32];
         let acker = MySql55Acker::with_session(
             Arc::clone(&session),
-            AckerConfig::new(ctx.clone()).unwrap(),
+            AckerConfig::new(ctx.clone())
+                .unwrap()
+                .with_target_cleanup_binding(test_binding("pg_target", fp)),
         )
         .unwrap();
 
         let candidates = acker.list_purge_candidates(&ctx, 7, 100).await.unwrap();
         assert!(candidates.event_ids().is_empty());
 
-        let forced = CleanedEvents::from_committed_cleanup(
+        let forced = build_cleaned_events(
             &AckedEvents::new(ctx.clone(), 7, vec![999]).unwrap(),
+            "pg_target",
+            fp,
+            ctx.lease_epoch.0,
+            1,
         );
         let deleted = acker.purge_acked(&forced).await.unwrap();
         assert_eq!(deleted, 0);
@@ -2485,9 +3049,11 @@ mod tests {
             100,
             vec![pending_row(101), acked_row(50, 30), acked_row(100, 1)],
         )));
+        let fp = [0x33_u8; 32];
         let config = AckerConfig::new(active_ctx.clone())
             .unwrap()
-            .with_lock_name("bifrost:v1:mysql-to-pg");
+            .with_lock_name("bifrost:v1:mysql-to-pg")
+            .with_target_cleanup_binding(test_binding("pg_target", fp));
         let acker = MySql55Acker::with_session(Arc::clone(&session), config).unwrap();
 
         // 1. Stale generation in CommittedEvents / ApplyContext.
@@ -2540,8 +3106,13 @@ mod tests {
                 ..
             })
         ));
-        let stale_cleaned = CleanedEvents::from_committed_cleanup(
+        let stale_lease_epoch = stale_lease_ctx.lease_epoch.0;
+        let stale_cleaned = build_cleaned_events(
             &AckedEvents::new(stale_lease_ctx, 7, vec![50]).unwrap(),
+            "pg_target",
+            fp,
+            stale_lease_epoch,
+            1,
         );
         assert!(matches!(
             acker.purge_acked(&stale_cleaned).await,
@@ -2571,8 +3142,12 @@ mod tests {
                 ..
             })
         ));
-        let valid_cleaned = CleanedEvents::from_committed_cleanup(
+        let valid_cleaned = build_cleaned_events(
             &AckedEvents::new(active_ctx.clone(), 7, vec![50]).unwrap(),
+            "pg_target",
+            fp,
+            active_ctx.lease_epoch.0,
+            1,
         );
         assert!(matches!(
             acker.purge_acked(&valid_cleaned).await,
@@ -2648,9 +3223,12 @@ mod tests {
             100,
             vec![acked_row(10, 30), acked_row(50, 30)],
         )));
+        let fp = [0x44_u8; 32];
         let acker = MySql55Acker::with_session(
             Arc::clone(&session),
-            AckerConfig::new(ctx.clone()).unwrap(),
+            AckerConfig::new(ctx.clone())
+                .unwrap()
+                .with_target_cleanup_binding(test_binding("pg_target", fp)),
         )
         .unwrap();
 
@@ -2661,8 +3239,12 @@ mod tests {
                 ..
             })
         ));
-        let cleaned = CleanedEvents::from_committed_cleanup(
+        let cleaned = build_cleaned_events(
             &AckedEvents::new(ctx.clone(), 7, vec![10]).unwrap(),
+            "pg_target",
+            fp,
+            ctx.lease_epoch.0,
+            1,
         );
         assert!(matches!(
             acker.purge_acked(&cleaned).await,
@@ -2683,17 +3265,90 @@ mod tests {
             10,
             vec![acked_row(10, 30)],
         )));
+        let fp = [0x55_u8; 32];
         let acker = MySql55Acker::with_session(
             Arc::clone(&session),
-            AckerConfig::new(ctx.clone()).unwrap(),
+            AckerConfig::new(ctx.clone())
+                .unwrap()
+                .with_target_cleanup_binding(test_binding("pg_target", fp)),
         )
         .unwrap();
 
         let empty_candidates = acker.list_purge_candidates(&ctx, 7, 0).await.unwrap();
         assert!(empty_candidates.event_ids().is_empty());
 
-        let empty_cleaned = CleanedEvents::from_committed_cleanup(&empty_candidates);
+        let empty_cleaned =
+            build_cleaned_events(&empty_candidates, "pg_target", fp, ctx.lease_epoch.0, 1);
         assert_eq!(acker.purge_acked(&empty_cleaned).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn purge_acked_fails_closed_on_unbound_or_mismatched_target_cleanup_proof() {
+        let ctx = test_context(8, 3);
+        let fp = [0x66_u8; 32];
+        let session = Arc::new(Mutex::new(FakeMySqlSession::new(
+            ctx.scope.source_generation,
+            20,
+            vec![acked_row(10, 30), acked_row(20, 0)],
+        )));
+        let acked = AckedEvents::new(ctx.clone(), 7, vec![10]).unwrap();
+        let valid_cleaned = build_cleaned_events(&acked, "pg_target", fp, ctx.lease_epoch.0, 9);
+
+        // 1. Unbound acker fails closed with zero rows deleted.
+        let unbound = MySql55Acker::with_session(
+            Arc::clone(&session),
+            AckerConfig::new(ctx.clone()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            unbound.purge_acked(&valid_cleaned).await,
+            Err(SyncError::LeaseLost(msg)) if msg.contains("target cleanup endpoint binding")
+        ));
+
+        // Bound acker for negative proof checks.
+        let bound = MySql55Acker::with_session(
+            Arc::clone(&session),
+            AckerConfig::new(ctx.clone())
+                .unwrap()
+                .with_target_cleanup_binding(test_binding("pg_target", fp)),
+        )
+        .unwrap();
+
+        // 2. Wrong target endpoint fingerprint.
+        let wrong_fp =
+            build_cleaned_events(&acked, "pg_target", [0x77_u8; 32], ctx.lease_epoch.0, 9);
+        assert!(matches!(
+            bound.purge_acked(&wrong_fp).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 3. Wrong target node_id.
+        let wrong_node = build_cleaned_events(&acked, "other_pg", fp, ctx.lease_epoch.0, 9);
+        assert!(matches!(
+            bound.purge_acked(&wrong_node).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 4. Proof with target_lease_epoch != active.lease_epoch.0 (constructed via matching acked epoch).
+        let wrong_epoch_ctx = test_context(8, ctx.lease_epoch.0 + 1);
+        let wrong_epoch_acked = AckedEvents::new(wrong_epoch_ctx.clone(), 7, vec![10]).unwrap();
+        let wrong_epoch_cleaned = build_cleaned_events(
+            &wrong_epoch_acked,
+            "pg_target",
+            fp,
+            wrong_epoch_ctx.lease_epoch.0,
+            9,
+        );
+        assert!(matches!(
+            bound.purge_acked(&wrong_epoch_cleaned).await,
+            Err(SyncError::TransactionError {
+                kind: TransactionKind::LeaseLost,
+                ..
+            } | SyncError::LeaseLost(_))
+        ));
+
+        // Verify row 10 was never deleted by any failed purge.
+        assert!(session.lock().await.committed.outbox.contains_key(&10));
     }
 
     #[test]

@@ -1101,6 +1101,60 @@ impl CommittedEvents {
     }
 }
 
+const MAX_SCOPE_IDENTIFIER_BYTES: usize = 128;
+
+fn is_valid_scope_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.len() <= MAX_SCOPE_IDENTIFIER_BYTES
+        && !value.contains('\0')
+}
+
+/// Crate-private proof extracted from a committed target cleanup transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommittedTargetCleanupProof {
+    pub(crate) target_node_id: String,
+    pub(crate) target_endpoint_fingerprint: [u8; 32],
+    pub(crate) target_lease_epoch: u64,
+    pub(crate) target_fence_seq: u64,
+    pub(crate) deleted_rows: u64,
+}
+
+/// Opaque binding to a verified live target endpoint for cleanup verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetCleanupBinding {
+    target_node_id: String,
+    endpoint_fingerprint: [u8; 32],
+}
+
+impl TargetCleanupBinding {
+    pub(crate) fn new(target_node_id: String, endpoint_fingerprint: [u8; 32]) -> SyncResult<Self> {
+        if !is_valid_scope_identifier(&target_node_id) || endpoint_fingerprint == [0u8; 32] {
+            return Err(SyncError::LeaseLost(
+                "target cleanup binding requires valid target_node_id and non-zero endpoint_fingerprint"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            target_node_id,
+            endpoint_fingerprint,
+        })
+    }
+
+    pub fn target_node_id(&self) -> &str {
+        &self.target_node_id
+    }
+
+    pub(crate) fn endpoint_fingerprint(&self) -> [u8; 32] {
+        self.endpoint_fingerprint
+    }
+
+    pub(crate) fn matches_cleaned(&self, cleaned: &CleanedEvents) -> bool {
+        self.target_node_id == cleaned.target_node_id()
+            && self.endpoint_fingerprint == cleaned.target_endpoint_fingerprint()
+    }
+}
+
 /// Exact cleanup candidates with existing source ACK records under the active lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AckedEvents {
@@ -1110,11 +1164,21 @@ pub struct AckedEvents {
 }
 
 impl AckedEvents {
-    pub fn new(
+    pub(crate) fn new(
         context: ApplyContext,
         retention_days: u32,
         event_ids: Vec<u64>,
     ) -> SyncResult<Self> {
+        if !is_valid_scope_identifier(&context.scope.pipeline_id)
+            || !is_valid_scope_identifier(&context.scope.source_node_id)
+            || context.scope.source_generation == 0
+            || context.lease_epoch.0 == 0
+        {
+            return Err(SyncError::LeaseLost(
+                "acked events require valid scope identifiers, active source_generation (> 0), and lease_epoch (> 0)"
+                    .into(),
+            ));
+        }
         validate_event_ids(event_ids.iter().copied())?;
         Ok(Self {
             context,
@@ -1136,14 +1200,61 @@ impl AckedEvents {
 
 /// Receipt for the same exact ACK candidate set after confirmed target cleanup commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CleanedEvents(AckedEvents);
+pub struct CleanedEvents {
+    acked: AckedEvents,
+    proof: CommittedTargetCleanupProof,
+}
 
 impl CleanedEvents {
-    pub fn from_committed_cleanup(acked: &AckedEvents) -> Self {
-        Self(acked.clone())
+    pub(crate) fn from_committed_target_cleanup(
+        acked: &AckedEvents,
+        proof: CommittedTargetCleanupProof,
+    ) -> SyncResult<Self> {
+        let scope = &acked.context().scope;
+        if !is_valid_scope_identifier(&scope.pipeline_id)
+            || !is_valid_scope_identifier(&scope.source_node_id)
+            || !is_valid_scope_identifier(&proof.target_node_id)
+            || proof.target_node_id == scope.source_node_id
+            || scope.source_generation == 0
+            || acked.context().lease_epoch.0 == 0
+            || proof.target_lease_epoch != acked.context().lease_epoch.0
+            || proof.target_fence_seq == 0
+            || proof.target_endpoint_fingerprint == [0u8; 32]
+        {
+            return Err(SyncError::LeaseLost(
+                "target cleanup receipt requires valid distinct scope/target identifiers, active lease epoch, non-zero target fence_seq, and non-zero target endpoint fingerprint"
+                    .into(),
+            ));
+        }
+        validate_event_ids(acked.event_ids().iter().copied())?;
+        Ok(Self {
+            acked: acked.clone(),
+            proof,
+        })
     }
+
     pub fn acked(&self) -> &AckedEvents {
-        &self.0
+        &self.acked
+    }
+
+    pub fn target_node_id(&self) -> &str {
+        &self.proof.target_node_id
+    }
+
+    pub fn target_fence_seq(&self) -> u64 {
+        self.proof.target_fence_seq
+    }
+
+    pub fn deleted_rows(&self) -> u64 {
+        self.proof.deleted_rows
+    }
+
+    pub(crate) fn target_lease_epoch(&self) -> u64 {
+        self.proof.target_lease_epoch
+    }
+
+    pub(crate) fn target_endpoint_fingerprint(&self) -> [u8; 32] {
+        self.proof.target_endpoint_fingerprint
     }
 }
 
@@ -1952,11 +2063,154 @@ mod tests {
         assert_eq!(committed.context(), &context);
         assert_eq!(committed.stats().deduplicated_events, 1);
 
+        assert!(AckedEvents::new(context.clone(), 7, vec![0]).is_err());
         assert!(AckedEvents::new(context.clone(), 7, vec![1, 1]).is_err());
-        let acked = AckedEvents::new(context, 7, vec![1, u64::MAX]).unwrap();
-        assert_eq!(
-            CleanedEvents::from_committed_cleanup(&acked).acked(),
-            &acked
-        );
+
+        // AckedEvents::new rejects invalid scope identifiers, zero generation, and zero lease_epoch.
+        let max_len_id = "n".repeat(128);
+        let too_long_id = "n".repeat(129);
+        let too_long_utf8 = "🚀".repeat(33);
+        let valid_utf8_128 = "🚀".repeat(32);
+        for bad_id in [
+            "",
+            " ",
+            " source",
+            "source ",
+            "src\0id",
+            &too_long_id,
+            &too_long_utf8,
+        ] {
+            let bad_pipeline = ApplyContext {
+                scope: EventScope {
+                    pipeline_id: bad_id.into(),
+                    ..scope()
+                },
+                lease_epoch: context.lease_epoch,
+            };
+            assert!(matches!(
+                AckedEvents::new(bad_pipeline, 7, vec![1]),
+                Err(SyncError::LeaseLost(_))
+            ));
+            let bad_source = ApplyContext {
+                scope: EventScope {
+                    source_node_id: bad_id.into(),
+                    ..scope()
+                },
+                lease_epoch: context.lease_epoch,
+            };
+            assert!(matches!(
+                AckedEvents::new(bad_source, 7, vec![1]),
+                Err(SyncError::LeaseLost(_))
+            ));
+        }
+        let zero_gen = ApplyContext {
+            scope: EventScope {
+                source_generation: 0,
+                ..scope()
+            },
+            lease_epoch: context.lease_epoch,
+        };
+        assert!(matches!(
+            AckedEvents::new(zero_gen, 7, vec![1]),
+            Err(SyncError::LeaseLost(_))
+        ));
+        let zero_epoch = ApplyContext {
+            scope: scope(),
+            lease_epoch: LeaseEpoch(0),
+        };
+        assert!(matches!(
+            AckedEvents::new(zero_epoch, 7, vec![1]),
+            Err(SyncError::LeaseLost(_))
+        ));
+        let boundary_ctx = ApplyContext {
+            scope: EventScope {
+                pipeline_id: max_len_id,
+                source_node_id: valid_utf8_128,
+                source_generation: 3,
+            },
+            lease_epoch: LeaseEpoch(9),
+        };
+        assert!(AckedEvents::new(boundary_ctx, 7, vec![1]).is_ok());
+
+        let acked = AckedEvents::new(context.clone(), 7, vec![1, u64::MAX]).unwrap();
+        let fp = [0xA5; 32];
+        let binding = TargetCleanupBinding::new("target".into(), fp).unwrap();
+        assert_eq!(binding.target_node_id(), "target");
+        assert_eq!(binding.endpoint_fingerprint(), fp);
+
+        // TargetCleanupBinding rejects zero fingerprint and invalid target_node_id.
+        assert!(matches!(
+            TargetCleanupBinding::new("target".into(), [0u8; 32]),
+            Err(SyncError::LeaseLost(_))
+        ));
+        for bad_target in ["", " ", " target", "target ", "tgt\0id", &too_long_id] {
+            assert!(matches!(
+                TargetCleanupBinding::new(bad_target.into(), fp),
+                Err(SyncError::LeaseLost(_))
+            ));
+        }
+
+        let valid_proof = CommittedTargetCleanupProof {
+            target_node_id: "target".into(),
+            target_endpoint_fingerprint: fp,
+            target_lease_epoch: context.lease_epoch.0,
+            target_fence_seq: 42,
+            deleted_rows: 2,
+        };
+        let cleaned =
+            CleanedEvents::from_committed_target_cleanup(&acked, valid_proof.clone()).unwrap();
+        assert_eq!(cleaned.acked(), &acked);
+        assert_eq!(cleaned.target_node_id(), "target");
+        assert_eq!(cleaned.target_fence_seq(), 42);
+        assert_eq!(cleaned.deleted_rows(), 2);
+        assert_eq!(cleaned.target_lease_epoch(), context.lease_epoch.0);
+        assert_eq!(cleaned.target_endpoint_fingerprint(), fp);
+        assert!(binding.matches_cleaned(&cleaned));
+
+        let other_node_binding = TargetCleanupBinding::new("other".into(), fp).unwrap();
+        assert!(!other_node_binding.matches_cleaned(&cleaned));
+        let other_fp_binding = TargetCleanupBinding::new("target".into(), [0x5A; 32]).unwrap();
+        assert!(!other_fp_binding.matches_cleaned(&cleaned));
+
+        // CleanedEvents::from_committed_target_cleanup counterexamples.
+        let mut zero_fp = valid_proof.clone();
+        zero_fp.target_endpoint_fingerprint = [0u8; 32];
+        assert!(matches!(
+            CleanedEvents::from_committed_target_cleanup(&acked, zero_fp),
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        for bad_epoch in [0, context.lease_epoch.0 + 1] {
+            let mut wrong_epoch = valid_proof.clone();
+            wrong_epoch.target_lease_epoch = bad_epoch;
+            assert!(matches!(
+                CleanedEvents::from_committed_target_cleanup(&acked, wrong_epoch),
+                Err(SyncError::LeaseLost(_))
+            ));
+        }
+
+        let mut zero_fence = valid_proof.clone();
+        zero_fence.target_fence_seq = 0;
+        assert!(matches!(
+            CleanedEvents::from_committed_target_cleanup(&acked, zero_fence),
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        for bad_target in [
+            "",
+            " ",
+            " target",
+            "target ",
+            "tgt\0id",
+            &too_long_id,
+            &acked.context().scope.source_node_id,
+        ] {
+            let mut bad_proof = valid_proof.clone();
+            bad_proof.target_node_id = bad_target.into();
+            assert!(matches!(
+                CleanedEvents::from_committed_target_cleanup(&acked, bad_proof),
+                Err(SyncError::LeaseLost(_))
+            ));
+        }
     }
 }

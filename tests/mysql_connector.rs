@@ -1,6 +1,7 @@
 //! Milestone 2 acceptance against the local MySQL 5.5.62 PoC container.
 
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -37,9 +38,18 @@ use bifrost::connectors::mysql55::{
         InstalledCapture, LegacyOutboxPolicy, TriggerError, TriggerLifecycleFault, TriggerManager,
     },
 };
+use bifrost::connectors::postgres::{
+    MySqlEndpointIdentity, PgApplierTableSpec, PgEndpointIdentity, PgPoolManager, PgTargetApplier,
+    PostgresConnector,
+    schema::{
+        APPLIED_EVENTS_TABLE as PG_APPLIED_EVENTS_TABLE,
+        PIPELINE_STATE_TABLE as PG_PIPELINE_STATE_TABLE, quote_pg_identifier,
+        quote_qualified_pg_table,
+    },
+};
 use bifrost::core::conflict::{
-    AuditKey, ConflictDetectType, ConflictPolicy, ConflictResolveType, NodePriority,
-    PeerImageEvidence,
+    AuditKey, ConflictDetectType, ConflictPolicy, ConflictResolveType, EventCausality,
+    KeyVersionEvidence, NodePriority, PeerImageEvidence,
 };
 use bifrost::core::errors::{SyncError, TransactionKind};
 use bifrost::core::metadata::{
@@ -47,10 +57,10 @@ use bifrost::core::metadata::{
     VerifiedMysqlPacketBudget,
 };
 use bifrost::core::models::{
-    AckedEvents, AffectedKey, ApplyBatch, ApplyContext, ApplyStats, BidirectionalApplyBatch,
-    BidirectionalApplyContext, ChangeRow, CleanedEvents, CommittedEvents, EventChangeMapping,
-    EventIdentity, EventScope, LeaseEpoch, OpType, OutboxEvent, PkComponent, PkPayload, RowPayload,
-    RowVersion, SyncValue,
+    AffectedKey, ApplyBatch, ApplyContext, ApplyStats, BidirectionalApplyBatch,
+    BidirectionalApplyContext, ChangeRow, CommittedEvents, EventChangeMapping, EventIdentity,
+    EventScope, LeaseEpoch, OpType, OutboxEvent, PkComponent, PkPayload, RowPayload, RowVersion,
+    SyncValue,
 };
 use bifrost::core::row_payload::{
     ExternalColumnRead, RowColumn, RowColumnValue, RowPayloadLimits, RowTypeTag,
@@ -1788,7 +1798,7 @@ fn node_config(
 
 async fn exercise_connector(config: NodeConfig, schema: &str) -> Result<()> {
     let connector = MySql55Connector::new(config.clone())?;
-    let mut runtime_only = config;
+    let mut runtime_only = config.clone();
     runtime_only.install_credentials = None;
 
     connector.connect().await?;
@@ -1875,14 +1885,131 @@ async fn exercise_connector(config: NodeConfig, schema: &str) -> Result<()> {
     let manager = TriggerManager::new(schema)?;
     trigger_lifecycle(&manager, &mut install, &connector, &items, &scope).await?;
     capture_and_resolve(&connector, &mut install, &manager, &items, &scope).await?;
-    verify_outbox_state_machine(&connector, &mut install, &items, &scope).await?;
+    verify_outbox_state_machine(&connector, &config, &mut install, &items, &scope).await?;
     install.disconnect().await?;
     connector.close().await?;
     Ok(())
 }
 
+async fn setup_pg_target_for_mysql_cleanup(
+    local: &PocDbConfig,
+    pg_schema: &str,
+    scope: &EventScope,
+    target_node_id: &str,
+    holder_id: &str,
+    applied_ids: &[u64],
+) -> Result<(PostgresConnector, PgTargetApplier, PgEndpointIdentity)> {
+    let pg_cfg = NodeConfig {
+        driver: DbDriver::Postgres,
+        host: local.pg_host.clone(),
+        port: local.pg_port,
+        database: local.pg_database.clone(),
+        username: local.pg_user.clone(),
+        password: Some(SecretString::new(local.pg_password.clone())),
+        password_env: None,
+        schema: Some(pg_schema.to_owned()),
+        timezone: Some("UTC".into()),
+        charset: None,
+        pool: Default::default(),
+        tls: bifrost::config::TlsConfig {
+            mode: TlsMode::Disable,
+            ..Default::default()
+        },
+        timeouts: Default::default(),
+        install_credentials: None,
+    };
+    let pg_conn_mgr = PostgresConnector::new(pg_cfg.clone())?;
+    pg_conn_mgr.connect().await?;
+    let qschema = quote_pg_identifier(pg_schema)?;
+    {
+        let client = pg_conn_mgr.pool().get_client_with_reconnect().await?;
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {qschema};
+                 CREATE TABLE {qschema}.\"items\" (id BIGINT PRIMARY KEY, label TEXT);"
+            ))
+            .await?;
+    }
+    pg_conn_mgr.ensure_system_tables().await?;
+
+    let pool = PgPoolManager::new(pg_cfg)?;
+    pool.connect().await?;
+    let items_meta = pg_conn_mgr
+        .metadata()
+        .inspect_table_detail(pg_schema, "items")
+        .await?;
+    let mut tags = std::collections::HashMap::new();
+    tags.insert("id".into(), RowTypeTag::I64);
+    tags.insert("label".into(), RowTypeTag::Text);
+    let spec = PgApplierTableSpec::from_pg_metadata(
+        "items",
+        &items_meta,
+        &tags,
+        MappingFingerprint([0x11; 32]),
+        vec![],
+    )?;
+    let applier = PgTargetApplier::new(pool.clone(), target_node_id, holder_id, vec![spec])?;
+
+    let state_q = quote_qualified_pg_table(pg_schema, PG_PIPELINE_STATE_TABLE)?;
+    let applied_q = quote_qualified_pg_table(pg_schema, PG_APPLIED_EVENTS_TABLE)?;
+    let client = pool.get_client_with_reconnect().await?;
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {state_q} \
+                 (\"pipeline_id\", \"source_node_id\", \"target_node_id\", \"source_generation\", \
+                  \"event_id_high_watermark\", \"lease_epoch\", \"holder_id\", \"fence_seq\") \
+                 VALUES ($1, $2, $3, $4::text::numeric, 0, 1, $5, 1)"
+            ),
+            &[
+                &scope.pipeline_id,
+                &scope.source_node_id,
+                &target_node_id,
+                &scope.source_generation.to_string(),
+                &holder_id,
+            ],
+        )
+        .await?;
+    for &eid in applied_ids {
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {applied_q} \
+                     (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \
+                      \"table_name\", \"write_committed\", \"ack_ready\") \
+                     VALUES ($1, $2, $3::text::numeric, $4::text::numeric, 'items', TRUE, 1)"
+                ),
+                &[
+                    &scope.pipeline_id,
+                    &scope.source_node_id,
+                    &scope.source_generation.to_string(),
+                    &eid.to_string(),
+                ],
+            )
+            .await?;
+    }
+    let endpoint = PgEndpointIdentity::inspect_live(
+        &client,
+        std::time::Duration::from_secs(5),
+        pg_schema,
+        target_node_id,
+    )
+    .await?;
+    Ok((pg_conn_mgr, applier, endpoint))
+}
+
+async fn drop_pg_schema(pg: &PostgresConnector, schema: &str) -> Result<()> {
+    let qschema = quote_pg_identifier(schema)?;
+    let client = pg.pool().get_client_with_reconnect().await?;
+    client
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS {qschema} CASCADE"))
+        .await?;
+    Ok(())
+}
+
 async fn verify_outbox_state_machine(
     connector: &MySql55Connector,
+    mysql_cfg: &NodeConfig,
     admin: &mut Conn,
     items: &TableSchema,
     scope: &EventScope,
@@ -2008,75 +2135,201 @@ async fn verify_outbox_state_machine(
         .await?;
     let selected = pipeline.list_purge_candidates(&context, 7, 100).await?;
     ensure!(selected.event_ids() == [events[0].event_id]);
-    let mixed = AckedEvents::new(
-        context.clone(),
-        7,
-        events.iter().map(|event| event.event_id).collect(),
-    )?;
-    ensure!(
-        pipeline
-            .purge_acked(&CleanedEvents::from_committed_cleanup(&mixed))
-            .await?
-            == 1
-    );
-    ensure!(
-        pipeline
-            .purge_acked(&CleanedEvents::from_committed_cleanup(&selected))
-            .await?
-            == 0
-    );
-    let rows: Vec<u64> = writer
-        .exec(
-            "SELECT id FROM sync_outbox WHERE id BETWEEN ? AND ? ORDER BY id",
-            (events[0].event_id, max_id),
-        )
-        .await?;
-    ensure!(
-        rows == events[1..]
-            .iter()
-            .map(|event| event.event_id)
-            .collect::<Vec<_>>()
-    );
-    ensure!(pipeline.outbox_watermark().await?.max_event_id == Some(max_id));
-    println!(
-        "validated exact retention purge, rechecked statuses/age, and retained the maximum ID"
-    );
 
-    // Simulate a changed generation in the disposable schema while the old process still holds its lock.
-    admin
-        .exec_drop(
-            "UPDATE sync_outbox_meta SET source_generation = ? WHERE id = 1",
-            (GENERATION + 1,),
-        )
-        .await?;
-    ensure!(matches!(
-        pipeline.ack_events(&retry).await,
-        Err(SyncError::TransactionError {
-            kind: TransactionKind::LeaseLost,
-            ..
-        })
-    ));
-    let retry_status: Option<u8> = writer
-        .exec_first(
-            "SELECT status FROM sync_outbox WHERE id = ?",
-            (events[1].event_id,),
-        )
-        .await?;
-    ensure!(retry_status == Some(OutboxStatus::Pending.as_u8()));
-    ensure!(matches!(
-        pipeline.poll_pending(100).await,
-        Err(SyncError::TransactionError {
-            kind: TransactionKind::LeaseLost,
-            ..
-        })
-    ));
-    connector
-        .acquire_lease(&scope.pipeline_id)
-        .await?
-        .release()
-        .await?;
-    println!("validated stale generation rejection and failure closed");
-    Ok(())
+    // Real dual-DB cleanup on MySQL 5.5.62 + PostgreSQL 18.7 (P1-3):
+    // 1. Setup primary PG target schema and a second ("wrong") PG target schema.
+    let local = PocDbConfig::from_env();
+    let tok = unique_test_token()?;
+    let pg_schema_ok = format!("bifrost_m25_pg_ok_{:x}_{:x}", std::process::id(), tok);
+    let pg_schema_wrong = format!("bifrost_m25_pg_bad_{:x}_{:x}", std::process::id(), tok);
+    let (pg_ok, pg_applier_ok, pg_ep_ok) = setup_pg_target_for_mysql_cleanup(
+        &local,
+        &pg_schema_ok,
+        scope,
+        "pg_target",
+        "pg-holder-ok",
+        &[events[0].event_id],
+    )
+    .await?;
+    let (pg_wrong, pg_applier_wrong, _pg_ep_wrong) = setup_pg_target_for_mysql_cleanup(
+        &local,
+        &pg_schema_wrong,
+        scope,
+        "pg_target",
+        "pg-holder-wrong",
+        &[events[0].event_id],
+    )
+    .await?;
+
+    let cleanup_res = async {
+        let mysql_ep =
+            MySqlEndpointIdentity::inspect_live(mysql_cfg, &items.schema_name, &scope.source_node_id)
+                .await?;
+        let mut purge_mysql_conn = connector.get_conn().await?;
+
+        // Real PG cleanup on the primary schema produces a genuine sealed CleanedEvents.
+        let cleaned_ok = pg_applier_ok
+            .purge_applied_with_mysql_source(
+                &context,
+                &mut purge_mysql_conn,
+                mysql_cfg,
+                &mysql_ep,
+                None,
+                &selected,
+            )
+            .await?;
+
+        // Counterexample 1: unbound MySql55SourceReader / MySql55Acker MUST fail closed with 0 rows deleted!
+        let unbound_err = source.purge_acked(&cleaned_ok).await;
+        ensure!(
+            matches!(unbound_err, Err(SyncError::LeaseLost(_))),
+            "unbound purge_acked must fail closed, got {unbound_err:?}"
+        );
+        let remaining_before: Option<u64> = writer
+            .exec_first(
+                "SELECT COUNT(*) FROM sync_outbox WHERE id = ?",
+                (events[0].event_id,),
+            )
+            .await?;
+        ensure!(remaining_before == Some(1));
+
+        // Counterexample 2: CleanedEvents from a DIFFERENT PG schema MUST fail closed on a bound acker with 0 rows deleted!
+        let cleaned_wrong = pg_applier_wrong
+            .purge_applied_with_mysql_source(
+                &context,
+                &mut purge_mysql_conn,
+                mysql_cfg,
+                &mysql_ep,
+                None,
+                &selected,
+            )
+            .await?;
+
+        drop(writer);
+        source.release().await?;
+        let bound_lease = connector.acquire_lease(&scope.pipeline_id).await?;
+        let bound_source = connector
+            .source_reader(
+                MySql55ReaderConfig::new(&items.schema_name, GENERATION)
+                    .with_table_schema(items.clone()),
+                context.clone(),
+                bound_lease,
+                60,
+            )
+            .await?
+            .with_target_cleanup_binding(pg_ep_ok.cleanup_binding()?);
+
+        let wrong_schema_err = bound_source.purge_acked(&cleaned_wrong).await;
+        ensure!(
+            matches!(wrong_schema_err, Err(SyncError::LeaseLost(_))),
+            "wrong-PG-schema CleanedEvents must fail closed, got {wrong_schema_err:?}"
+        );
+
+        let mut writer2 = connector.get_conn().await?;
+        let still_present: Option<u64> = writer2
+            .exec_first(
+                "SELECT COUNT(*) FROM sync_outbox WHERE id = ?",
+                (events[0].event_id,),
+            )
+            .await?;
+        ensure!(still_present == Some(1));
+
+        // Re-seed events[0] in pg_schema_ok (consumed during unbound test) and execute real end-to-end cleanup!
+        {
+            let applied_q = quote_qualified_pg_table(&pg_schema_ok, PG_APPLIED_EVENTS_TABLE)?;
+            let c = pg_ok.pool().get_client_with_reconnect().await?;
+            c.execute(
+                &format!(
+                    "INSERT INTO {applied_q} \
+                     (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \
+                      \"table_name\", \"write_committed\", \"ack_ready\") \
+                     VALUES ($1, $2, $3::text::numeric, $4::text::numeric, 'items', TRUE, 1)"
+                ),
+                &[
+                    &scope.pipeline_id,
+                    &scope.source_node_id,
+                    &scope.source_generation.to_string(),
+                    &events[0].event_id.to_string(),
+                ],
+            )
+            .await?;
+        }
+        let selected_2 = bound_source.list_purge_candidates(&context, 7, 100).await?;
+        ensure!(selected_2.event_ids() == [events[0].event_id]);
+        let cleaned_2 = pg_applier_ok
+            .purge_applied_with_mysql_source(
+                &context,
+                &mut purge_mysql_conn,
+                mysql_cfg,
+                &mysql_ep,
+                None,
+                &selected_2,
+            )
+            .await?;
+        ensure!(bound_source.purge_acked(&cleaned_2).await? == 1);
+        ensure!(bound_source.purge_acked(&cleaned_2).await? == 0);
+
+        let rows: Vec<u64> = writer2
+            .exec(
+                "SELECT id FROM sync_outbox WHERE id BETWEEN ? AND ? ORDER BY id",
+                (events[0].event_id, max_id),
+            )
+            .await?;
+        ensure!(
+            rows == events[1..]
+                .iter()
+                .map(|event| event.event_id)
+                .collect::<Vec<_>>()
+        );
+        ensure!(bound_source.outbox_watermark().await?.max_event_id == Some(max_id));
+        println!(
+            "validated real dual-DB retention purge, endpoint binding counterexamples, and retained the maximum ID"
+        );
+
+        // Simulate a changed generation in the disposable schema while the old process still holds its lock.
+        admin
+            .exec_drop(
+                "UPDATE sync_outbox_meta SET source_generation = ? WHERE id = 1",
+                (GENERATION + 1,),
+            )
+            .await?;
+        ensure!(matches!(
+            bound_source.ack_events(&retry).await,
+            Err(SyncError::TransactionError {
+                kind: TransactionKind::LeaseLost,
+                ..
+            })
+        ));
+        let retry_status: Option<u8> = writer2
+            .exec_first(
+                "SELECT status FROM sync_outbox WHERE id = ?",
+                (events[1].event_id,),
+            )
+            .await?;
+        ensure!(retry_status == Some(OutboxStatus::Pending.as_u8()));
+        ensure!(matches!(
+            bound_source.poll_pending(100).await,
+            Err(SyncError::TransactionError {
+                kind: TransactionKind::LeaseLost,
+                ..
+            })
+        ));
+        drop(bound_source);
+        connector
+            .acquire_lease(&scope.pipeline_id)
+            .await?
+            .release()
+            .await?;
+        println!("validated stale generation rejection and failure closed");
+        Ok(())
+    }
+    .await;
+
+    let _ = drop_pg_schema(&pg_ok, &pg_schema_ok).await;
+    let _ = drop_pg_schema(&pg_wrong, &pg_schema_wrong).await;
+    let _ = pg_ok.close().await;
+    let _ = pg_wrong.close().await;
+    cleanup_res
 }
 
 async fn committed_fixture(
@@ -4525,4 +4778,338 @@ async fn mysql_source_and_guard_node_id_and_n3_fence_counterexamples() -> Result
     }
     .await;
     db.finish(res, &[&writer]).await
+}
+
+/// P1-2 real-DB counterexamples: persisted `sync_outbox.origin_node_id` = `''`, `NULL`, and
+/// `'foreign_node'` MUST be rejected with `SyncError::InvalidEventOrigin` on `ack_events` (even
+/// with a real committed `GuardedCommitReceipt`), `schedule_retry`, `mark_dead_letter`,
+/// `mark_paused`, and `purge_acked`, leaving `status` and `high_water_mark` unchanged.
+#[tokio::test]
+async fn p1_2_acker_origin_identity_audit_real_db_counterexamples() -> Result<()> {
+    let mut db = IsolatedMysqlDb::new("p1_2_audit").await?;
+    let local = PocDbConfig::from_env();
+    let tok = unique_test_token()?;
+    let pg_schema = format!("bifrost_m25_p1_2_{:x}_{:x}", std::process::id(), tok);
+    let pipeline_id = format!("{}_p12", db.schema);
+    let scope = EventScope {
+        pipeline_id: pipeline_id.clone(),
+        source_node_id: "mysql_src".into(),
+        source_generation: 7,
+    };
+    let apply_ctx = ApplyContext {
+        scope: scope.clone(),
+        lease_epoch: LeaseEpoch(1),
+    };
+
+    let (pg_conn_mgr, pg_applier, pg_endpoint) = setup_pg_target_for_mysql_cleanup(
+        &local,
+        &pg_schema,
+        &scope,
+        "pg_tgt",
+        "pg-holder-p12",
+        &[24],
+    )
+    .await?;
+
+    let mut cfg = node_config(
+        &db.local,
+        &db.schema,
+        "root".into(),
+        db.local.mysql_root_password.clone(),
+    );
+    cfg.install_credentials = None;
+
+    let res = async {
+        db.admin.query_drop(format!("USE {}", db.quoted)).await?;
+        let connector = MySql55Connector::new(cfg.clone())?;
+        connector.connect().await?;
+        for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&db.schema)? {
+            db.admin.query_drop(ddl).await?;
+        }
+        // Allow NULL origin_node_id in this schema to test NULL origin counterexamples directly.
+        db.admin
+            .query_drop("ALTER TABLE sync_outbox MODIFY COLUMN `origin_node_id` VARCHAR(128) NULL")
+            .await?;
+        db.admin
+            .query_drop("CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY) ENGINE=InnoDB")
+            .await?;
+        db.admin
+            .exec_drop(
+                "INSERT INTO sync_outbox_meta (`id`, `source_generation`, `high_water_mark`) \
+                 VALUES (1, 7, 10) ON DUPLICATE KEY UPDATE `source_generation` = 7, `high_water_mark` = 10",
+                (),
+            )
+            .await?;
+        db.admin
+            .exec_drop(
+                format!(
+                    "INSERT INTO {PIPELINE_STATE_TABLE} \
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                      `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`) \
+                     VALUES (?, 'mysql_src', 'pg_tgt', 7, 0, 1, 'h-p12', 1, UTC_TIMESTAMP())"
+                ),
+                (pipeline_id.as_str(),),
+            )
+            .await?;
+
+        // Seed PENDING rows 11 (''), 12 (NULL), 13 ('foreign_node'), 14 ('mysql_src'),
+        // and ACKED rows 21 (''), 22 (NULL), 23 ('foreign_node'), 24 ('mysql_src'), 25 (sentinel).
+        let pk_for = |id: i64| PkPayload::new(vec![PkComponent::I64(id)]).encode().unwrap();
+        for (id, origin) in [
+            (11_u64, Some("")),
+            (12, None),
+            (13, Some("foreign_node")),
+            (14, Some("mysql_src")),
+        ] {
+            db.admin
+                .exec_drop(
+                    "INSERT INTO sync_outbox \
+                     (`id`, `table_name`, `op_type`, `new_pk_payload`, `origin_node_id`, `peer_node_id`, \
+                      `capture_generation`, `status`, `created_at`, `next_attempt_at`) \
+                     VALUES (?, 'items', 'I', ?, ?, 'pg_tgt', 7, 0, UTC_TIMESTAMP(), UTC_TIMESTAMP())",
+                    (id, pk_for(id as i64), origin),
+                )
+                .await?;
+        }
+        for (id, origin) in [
+            (21_u64, Some("")),
+            (22, None),
+            (23, Some("foreign_node")),
+            (24, Some("mysql_src")),
+            (25, Some("mysql_src")),
+        ] {
+            db.admin
+                .exec_drop(
+                    "INSERT INTO sync_outbox \
+                     (`id`, `table_name`, `op_type`, `new_pk_payload`, `origin_node_id`, `peer_node_id`, \
+                      `capture_generation`, `status`, `created_at`, `next_attempt_at`, `acked_at`) \
+                     VALUES (?, 'items', 'I', ?, ?, 'pg_tgt', 7, 1, UTC_TIMESTAMP(), UTC_TIMESTAMP(), DATE_SUB(NOW(), INTERVAL 10 DAY))",
+                    (id, pk_for(id as i64), origin),
+                )
+                .await?;
+        }
+
+        // Build real committed GuardedCommitReceipt -> CommittedEvents (is_guarded() == true)
+        // for IDs 11, 12, 13, 14 via GuardedApplyTxn.
+        let (mapping, _) = GuardedTargetMapping::inspect_ordered(
+            &connector.metadata(),
+            "items",
+            &db.schema,
+            "items",
+            vec!["id".into()],
+        )
+        .await?;
+        let fp = mapping.fingerprint();
+        let audit_key = AuditKey::for_pipeline(&[0x55_u8; 32], &pipeline_id)?;
+        let bidi_ctx = BidirectionalApplyContext::new(apply_ctx.clone(), "pg_tgt".into())?
+            .with_target_authority(7, audit_key)?;
+
+        let build_real_guarded_committed = |event_id: u64| {
+            let connector = connector.clone();
+            let schema = db.schema.clone();
+            let scope = scope.clone();
+            let bidi_ctx = bidi_ctx.clone();
+            let mapping = mapping.clone();
+            async move {
+                let row_img = RowPayload::new(
+                    fp,
+                    vec![RowColumn {
+                        type_tag: RowTypeTag::I64,
+                        value: RowColumnValue::Inline(event_id.to_string().into_bytes()),
+                    }],
+                );
+                let pk = PkPayload::new(vec![PkComponent::I64(event_id as i64)]);
+                let ev = OutboxEvent {
+                    event_id,
+                    source_generation: 7,
+                    origin_node_id: Some("mysql_src".into()),
+                    table_name: "items".into(),
+                    op_type: OpType::Insert,
+                    old_pk: None,
+                    new_pk: Some(pk.clone()),
+                    old_row_payload: None,
+                    new_row_payload: Some(row_img),
+                    causality: Some(EventCausality {
+                        keys: vec![KeyVersionEvidence {
+                            key: pk.clone(),
+                            baseline: BTreeMap::from([(
+                                "mysql_src".into(),
+                                RowVersion {
+                                    generation: 7,
+                                    version: 0,
+                                },
+                            )]),
+                            peer_image: None,
+                            new_version: 1,
+                        }],
+                        changed_columns: vec![0],
+                    }),
+                    created_at: chrono::Utc::now(),
+                };
+                let changes = vec![EventChangeMapping {
+                    source_key: AffectedKey {
+                        table_name: "items".into(),
+                        pk,
+                    },
+                    change: ChangeRow {
+                        table_name: "items".into(),
+                        op_type: OpType::Insert,
+                        pk_values: vec![SyncValue::I64(event_id as i64)],
+                        values: indexmap::IndexMap::new(),
+                    },
+                    source_event_ids: vec![event_id],
+                }];
+                let txn = GuardedApplyTxn::begin(
+                    connector.get_conn().await?,
+                    &schema,
+                    &bidi_ctx,
+                    [mapping],
+                )
+                .await?;
+                let proofs = txn.observe_absent(&ev).await?;
+                let verified = txn.verify(&ev, proofs).await?;
+                let batch = BidirectionalApplyBatch {
+                    batch: ApplyBatch::new(
+                        scope,
+                        vec![verified.event().clone()],
+                        changes,
+                    )?,
+                    policy_version: 1,
+                    policies: [(
+                        "items".into(),
+                        ConflictPolicy {
+                            detect_type: ConflictDetectType::UseChangedData,
+                            resolve_type: ConflictResolveType::NodePriority,
+                            node_priority: NodePriority {
+                                preferred_node: "mysql_src".into(),
+                            },
+                            max_clock_skew_ms: None,
+                        },
+                    )]
+                    .into(),
+                };
+                txn.execute(&verified, GuardedWrite::Insert { columns: &[] })
+                    .await?;
+                drop(verified);
+                let (_c, receipt) = txn.commit().await?;
+                let committed = CommittedEvents::from_guarded_commit(
+                    &bidi_ctx,
+                    &batch,
+                    &receipt,
+                    ApplyStats {
+                        applied_events: 1,
+                        ..Default::default()
+                    },
+                )?;
+                ensure!(committed.is_guarded());
+                Ok::<CommittedEvents, anyhow::Error>(committed)
+            }
+        };
+
+        let acker_cfg = AckerConfig::new(apply_ctx.clone())?
+            .with_schema(&db.schema)
+            .with_target_cleanup_binding(pg_endpoint.cleanup_binding()?);
+        let acker = MySql55Acker::from_conn(connector.get_conn().await?, acker_cfg)?;
+
+        for bad_id in [11_u64, 12, 13] {
+            let guarded_committed = build_real_guarded_committed(bad_id).await?;
+            ensure!(matches!(
+                acker.ack_events(&guarded_committed).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            let ident = EventIdentity {
+                source_generation: 7,
+                event_id: bad_id,
+            };
+            let err = SyncError::ConnectionError("test err".into());
+            ensure!(matches!(
+                acker.schedule_retry(&apply_ctx, ident, &err, 10).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            ensure!(matches!(
+                acker.mark_dead_letter(&apply_ctx, ident, &err).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            ensure!(matches!(
+                acker.mark_paused(&apply_ctx, ident, &err).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+
+            let row_state: Option<(u8, u32)> = db
+                .admin
+                .exec_first(
+                    "SELECT status, attempts FROM sync_outbox WHERE id = ?",
+                    (bad_id,),
+                )
+                .await?;
+            ensure!(row_state == Some((OutboxStatus::Pending.as_u8(), 0)));
+        }
+        let hwm_before: Option<u64> = db
+            .admin
+            .query_first("SELECT high_water_mark FROM sync_outbox_meta WHERE id = 1")
+            .await?;
+        ensure!(hwm_before == Some(10));
+
+        // Valid origin row 14 succeeds and advances HWM to 14.
+        let valid_committed = build_real_guarded_committed(14).await?;
+        let ack_report = acker.ack_events(&valid_committed).await?;
+        ensure!(ack_report.newly_acked == 1 && ack_report.high_water_mark == 14);
+
+        // list_purge_candidates skips 21 (''), 22 (NULL), 23 ('foreign_node') and returns only [24].
+        let candidates = acker.list_purge_candidates(&apply_ctx, 7, 100).await?;
+        ensure!(candidates.event_ids() == [24]);
+
+        let mysql_ep = MySqlEndpointIdentity::inspect_live(&cfg, &db.schema, "mysql_src").await?;
+        let mut mysql_proof_conn = connector.get_conn().await?;
+        let cleaned = pg_applier
+            .purge_applied_with_mysql_source(
+                &apply_ctx,
+                &mut mysql_proof_conn,
+                &cfg,
+                &mysql_ep,
+                None,
+                &candidates,
+            )
+            .await?;
+
+        // Corrupt row 24's origin_node_id in MySQL to '', NULL, 'foreign_node' -> purge_acked fails closed!
+        for bad_origin in [Some(""), None, Some("foreign_node")] {
+            db.admin
+                .exec_drop(
+                    "UPDATE sync_outbox SET origin_node_id = ? WHERE id = 24",
+                    (bad_origin,),
+                )
+                .await?;
+            ensure!(matches!(
+                acker.purge_acked(&cleaned).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            let cnt: Option<u64> = db
+                .admin
+                .query_first("SELECT COUNT(*) FROM sync_outbox WHERE id = 24")
+                .await?;
+            ensure!(cnt == Some(1), "failed purge_acked must delete 0 rows");
+        }
+
+        // Restore valid origin on 24 -> purge_acked deletes only 24 while 21, 22, 23, 25 remain.
+        db.admin
+            .query_drop("UPDATE sync_outbox SET origin_node_id = 'mysql_src' WHERE id = 24")
+            .await?;
+        ensure!(acker.purge_acked(&cleaned).await? == 1);
+        let remaining_purge_ids: Vec<u64> = db
+            .admin
+            .query("SELECT id FROM sync_outbox WHERE id >= 21 ORDER BY id")
+            .await?;
+        ensure!(remaining_purge_ids == vec![21, 22, 23, 25]);
+
+        drop(mysql_proof_conn);
+        drop(acker);
+        connector.close().await?;
+        Ok(())
+    }
+    .await;
+
+    let _ = drop_pg_schema(&pg_conn_mgr, &pg_schema).await;
+    let _ = pg_conn_mgr.close().await;
+    db.finish(res, &[]).await
 }
