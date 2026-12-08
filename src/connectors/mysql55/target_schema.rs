@@ -1,0 +1,1037 @@
+//! MySQL 5.5 target-side system tables, idempotent DDL installation, and fail-closed structural
+//! verification (PLAN §3.5, SPEC §3.4, §3.8, §4.1, §7.6).
+//!
+//! All tables use `ENGINE=InnoDB` and avoid JSON types or MySQL 5.6+ features such as
+//! `DATETIME DEFAULT CURRENT_TIMESTAMP`.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use mysql_async::{Conn, Params, Row, Value, prelude::Queryable};
+
+use crate::core::errors::{SyncError, SyncResult};
+use crate::core::models::EventScope;
+use crate::core::traits::DdlDialect;
+
+use super::dialect::{MySql55Dialect, PIPELINE_STATE_TABLE};
+use super::{MySql55Connector, run};
+
+pub const APPLIED_EVENTS_TABLE: &str = "sync_applied_events";
+pub const TARGET_PIPELINE_STATE_TABLE: &str = PIPELINE_STATE_TABLE;
+pub const DEAD_LETTER_TABLE: &str = "sync_dead_letter";
+pub const BOOTSTRAP_STATE_TABLE: &str = "sync_bootstrap_state";
+pub const TARGET_ROW_VERSIONS_TABLE: &str = "sync_target_row_versions";
+pub const CONFLICT_HANDOFF_TABLE: &str = "sync_conflict_handoff";
+
+/// All 6 MySQL 5.5 target-side InnoDB system tables managed by this module.
+pub const ALL_MYSQL_TARGET_TABLES: &[&str] = &[
+    APPLIED_EVENTS_TABLE,
+    TARGET_PIPELINE_STATE_TABLE,
+    DEAD_LETTER_TABLE,
+    BOOTSTRAP_STATE_TABLE,
+    TARGET_ROW_VERSIONS_TABLE,
+    CONFLICT_HANDOFF_TABLE,
+];
+
+/// Persisted snapshot of one direction row in MySQL `sync_pipeline_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySqlPipelineStateRow {
+    pub pipeline_id: String,
+    pub source_node_id: String,
+    pub target_node_id: String,
+    pub source_generation: u64,
+    pub event_id_high_watermark: u64,
+    pub lease_epoch: u64,
+    pub holder_id: String,
+    pub fence_seq: u64,
+}
+
+/// Durable conflict-handoff progress stored in MySQL `sync_conflict_handoff`.
+///
+/// Reconstructed solely from durable tables after a crash (M4 recovery), with zero reliance on
+/// in-memory state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictHandoffRecord {
+    pub pipeline_id: String,
+    pub source_node_id: String,
+    pub source_generation: u64,
+    pub event_id: u64,
+    pub resolution_id: [u8; 32],
+    pub table_name: String,
+    pub redacted_key_id: [u8; 32],
+    pub policy_version: u64,
+    pub detect_type: String,
+    pub resolve_type: String,
+    pub preferred_node: String,
+    pub conflict_type: String,
+    pub resolution_outcome: String,
+    pub winner_node_id: Option<String>,
+    pub local_generation: u64,
+    pub local_version: u64,
+    pub peer_generation: u64,
+    pub peer_version: u64,
+    pub mysql_applied: bool,
+    pub peer_repair_required: bool,
+    pub peer_repaired: bool,
+    pub pg_audit_synced: bool,
+    pub handoff_state: String,
+    pub operator_id: Option<String>,
+    pub repair_payload: Option<Vec<u8>>,
+}
+
+/// Persisted row-level sync version & tombstone state in `sync_target_row_versions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetRowVersionRecord {
+    pub pipeline_id: String,
+    pub table_name: String,
+    pub key_digest: [u8; 32],
+    pub key_payload: Vec<u8>,
+    pub local_generation: u64,
+    pub local_version: u64,
+    pub peer_generation: u64,
+    pub peer_version: u64,
+    pub is_tombstone: bool,
+    pub mapping_fingerprint: [u8; 32],
+    pub row_digest: [u8; 32],
+    pub row_payload: Option<Vec<u8>>,
+    pub last_origin_node_id: String,
+    pub last_event_timestamp_ms: i64,
+}
+
+/// Persisted bootstrap progress row in `sync_bootstrap_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySqlBootstrapStateRow {
+    pub pipeline_id: String,
+    pub source_node_id: String,
+    pub target_node_id: String,
+    pub source_generation: u64,
+    pub strategy: String,
+    pub phase: String,
+    pub schema_fingerprint: Option<[u8; 32]>,
+    pub last_table_name: Option<String>,
+    pub last_pk_cursor: Option<Vec<u8>>,
+    pub rows_processed: u64,
+    pub last_error: Option<String>,
+}
+
+/// Generates idempotent MySQL 5.5 DDL statements for all target-side system tables.
+///
+/// Every table is InnoDB, avoids JSON types, obeys MySQL 5.5 Antelope 767-byte single-column
+/// index limits (`VARCHAR(128)` under `utf8mb4` is 512 bytes) and 3072-byte composite key limits,
+/// and avoids MySQL 5.6+ `DATETIME DEFAULT CURRENT_TIMESTAMP`.
+pub fn create_target_system_tables_sql(schema_name: &str) -> SyncResult<Vec<String>> {
+    let dialect = MySql55Dialect;
+    let applied = dialect.qualified_name(schema_name, APPLIED_EVENTS_TABLE)?;
+    let pipeline_state = dialect.qualified_name(schema_name, TARGET_PIPELINE_STATE_TABLE)?;
+    let dead_letter = dialect.qualified_name(schema_name, DEAD_LETTER_TABLE)?;
+    let bootstrap_state = dialect.qualified_name(schema_name, BOOTSTRAP_STATE_TABLE)?;
+    let row_versions = dialect.qualified_name(schema_name, TARGET_ROW_VERSIONS_TABLE)?;
+    let conflict_handoff = dialect.qualified_name(schema_name, CONFLICT_HANDOFF_TABLE)?;
+
+    Ok(vec![
+        // 1. Exact event deduplication ledger with persistent ack_ready gate (aligned with B-track PgAcker).
+        format!(
+            "CREATE TABLE IF NOT EXISTS {applied} (
+    `pipeline_id` VARCHAR(128) NOT NULL,
+    `source_node_id` VARCHAR(128) NOT NULL,
+    `source_generation` BIGINT UNSIGNED NOT NULL,
+    `event_id` BIGINT UNSIGNED NOT NULL,
+    `table_name` VARCHAR(128) NOT NULL,
+    `ack_ready` TINYINT(1) NOT NULL DEFAULT 0,
+    `resolution_id` BINARY(32) NULL,
+    `applied_at` DATETIME NOT NULL,
+    PRIMARY KEY (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`),
+    KEY `idx_applied_ack_ready` (`pipeline_id`, `source_node_id`, `source_generation`, `ack_ready`, `event_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ),
+        // 2. Per-direction persistent watermark, lease_epoch fence, holder_id, and fence_seq.
+        format!(
+            "CREATE TABLE IF NOT EXISTS {pipeline_state} (
+    `pipeline_id` VARCHAR(128) NOT NULL,
+    `source_node_id` VARCHAR(128) NOT NULL,
+    `target_node_id` VARCHAR(128) NOT NULL,
+    `source_generation` BIGINT UNSIGNED NOT NULL,
+    `event_id_high_watermark` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `lease_epoch` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `holder_id` VARCHAR(128) NOT NULL DEFAULT '',
+    `fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    `updated_at` DATETIME NOT NULL,
+    PRIMARY KEY (`pipeline_id`, `source_node_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ),
+        // 3. Dead-letter persistence scoped by full EventIdentity.
+        format!(
+            "CREATE TABLE IF NOT EXISTS {dead_letter} (
+    `pipeline_id` VARCHAR(128) NOT NULL,
+    `source_node_id` VARCHAR(128) NOT NULL,
+    `source_generation` BIGINT UNSIGNED NOT NULL,
+    `event_id` BIGINT UNSIGNED NOT NULL,
+    `origin_node_id` VARCHAR(128) NULL,
+    `table_name` VARCHAR(128) NOT NULL,
+    `op_type` CHAR(1) CHARACTER SET ascii NOT NULL,
+    `old_pk_payload` MEDIUMBLOB NULL,
+    `new_pk_payload` MEDIUMBLOB NULL,
+    `old_row_payload` LONGBLOB NULL,
+    `new_row_payload` LONGBLOB NULL,
+    `error_class` VARCHAR(64) NOT NULL,
+    `error_message` TEXT NOT NULL,
+    `attempts` INT UNSIGNED NOT NULL DEFAULT 1,
+    `failed_at` DATETIME NOT NULL,
+    PRIMARY KEY (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`),
+    KEY `idx_dlq_table_failed` (`pipeline_id`, `table_name`, `failed_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ),
+        // 4. Target-side bootstrap & recovery state.
+        format!(
+            "CREATE TABLE IF NOT EXISTS {bootstrap_state} (
+    `pipeline_id` VARCHAR(128) NOT NULL,
+    `source_node_id` VARCHAR(128) NOT NULL,
+    `target_node_id` VARCHAR(128) NOT NULL,
+    `source_generation` BIGINT UNSIGNED NOT NULL,
+    `strategy` VARCHAR(64) NOT NULL,
+    `phase` VARCHAR(64) NOT NULL,
+    `schema_fingerprint` BINARY(32) NULL,
+    `last_table_name` VARCHAR(128) NULL,
+    `last_pk_cursor` VARBINARY(3154) NULL,
+    `rows_processed` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `last_error` TEXT NULL,
+    `updated_at` DATETIME NOT NULL,
+    PRIMARY KEY (`pipeline_id`, `source_node_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ),
+        // 5. Row-level sync version, baseline digest, and deletion tombstone ledger (SPEC §3.8.1).
+        format!(
+            "CREATE TABLE IF NOT EXISTS {row_versions} (
+    `pipeline_id` VARCHAR(128) NOT NULL,
+    `table_name` VARCHAR(128) NOT NULL,
+    `key_digest` BINARY(32) NOT NULL,
+    `key_payload` VARBINARY(3154) NOT NULL,
+    `local_generation` BIGINT UNSIGNED NOT NULL,
+    `local_version` BIGINT UNSIGNED NOT NULL,
+    `peer_generation` BIGINT UNSIGNED NOT NULL,
+    `peer_version` BIGINT UNSIGNED NOT NULL,
+    `is_tombstone` TINYINT(1) NOT NULL DEFAULT 0,
+    `mapping_fingerprint` BINARY(32) NOT NULL,
+    `row_digest` BINARY(32) NOT NULL,
+    `row_payload` LONGBLOB NULL,
+    `last_origin_node_id` VARCHAR(128) NOT NULL,
+    `last_event_timestamp_ms` BIGINT NOT NULL DEFAULT 0,
+    `updated_at` DATETIME NOT NULL,
+    PRIMARY KEY (`pipeline_id`, `table_name`, `key_digest`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ),
+        // 6. Durable conflict resolution & PG unified audit handoff progress (SPEC §3.8.2, §3.8.3, §4.1).
+        format!(
+            "CREATE TABLE IF NOT EXISTS {conflict_handoff} (
+    `pipeline_id` VARCHAR(128) NOT NULL,
+    `source_node_id` VARCHAR(128) NOT NULL,
+    `source_generation` BIGINT UNSIGNED NOT NULL,
+    `event_id` BIGINT UNSIGNED NOT NULL,
+    `resolution_id` BINARY(32) NOT NULL,
+    `table_name` VARCHAR(128) NOT NULL,
+    `redacted_key_id` BINARY(32) NOT NULL,
+    `policy_version` BIGINT UNSIGNED NOT NULL,
+    `detect_type` VARCHAR(32) NOT NULL,
+    `resolve_type` VARCHAR(32) NOT NULL,
+    `preferred_node` VARCHAR(128) NOT NULL,
+    `conflict_type` VARCHAR(32) NOT NULL,
+    `resolution_outcome` VARCHAR(32) NOT NULL,
+    `winner_node_id` VARCHAR(128) NULL,
+    `local_generation` BIGINT UNSIGNED NOT NULL,
+    `local_version` BIGINT UNSIGNED NOT NULL,
+    `peer_generation` BIGINT UNSIGNED NOT NULL,
+    `peer_version` BIGINT UNSIGNED NOT NULL,
+    `mysql_applied` TINYINT(1) NOT NULL DEFAULT 0,
+    `peer_repair_required` TINYINT(1) NOT NULL DEFAULT 0,
+    `peer_repaired` TINYINT(1) NOT NULL DEFAULT 0,
+    `pg_audit_synced` TINYINT(1) NOT NULL DEFAULT 0,
+    `handoff_state` VARCHAR(32) NOT NULL,
+    `operator_id` VARCHAR(128) NULL,
+    `repair_payload` LONGBLOB NULL,
+    `created_at` DATETIME NOT NULL,
+    `updated_at` DATETIME NOT NULL,
+    PRIMARY KEY (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`),
+    KEY `idx_handoff_resolution` (`pipeline_id`, `resolution_id`),
+    KEY `idx_handoff_pending` (`pipeline_id`, `source_node_id`, `source_generation`, `handoff_state`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+        ),
+    ])
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExpectedColumn {
+    name: &'static str,
+    data_type: &'static str,
+    must_be_unsigned: bool,
+    nullable: bool,
+}
+
+struct ExpectedTableSpec {
+    name: &'static str,
+    primary_key: &'static [&'static str],
+    columns: &'static [ExpectedColumn],
+}
+
+const fn col(
+    name: &'static str,
+    data_type: &'static str,
+    must_be_unsigned: bool,
+    nullable: bool,
+) -> ExpectedColumn {
+    ExpectedColumn {
+        name,
+        data_type,
+        must_be_unsigned,
+        nullable,
+    }
+}
+
+const EXPECTED_TABLES: &[ExpectedTableSpec] = &[
+    ExpectedTableSpec {
+        name: APPLIED_EVENTS_TABLE,
+        primary_key: &[
+            "pipeline_id",
+            "source_node_id",
+            "source_generation",
+            "event_id",
+        ],
+        columns: &[
+            col("pipeline_id", "varchar", false, false),
+            col("source_node_id", "varchar", false, false),
+            col("source_generation", "bigint", true, false),
+            col("event_id", "bigint", true, false),
+            col("table_name", "varchar", false, false),
+            col("ack_ready", "tinyint", false, false),
+            col("resolution_id", "binary", false, true),
+            col("applied_at", "datetime", false, false),
+        ],
+    },
+    ExpectedTableSpec {
+        name: TARGET_PIPELINE_STATE_TABLE,
+        primary_key: &["pipeline_id", "source_node_id"],
+        columns: &[
+            col("pipeline_id", "varchar", false, false),
+            col("source_node_id", "varchar", false, false),
+            col("target_node_id", "varchar", false, false),
+            col("source_generation", "bigint", true, false),
+            col("event_id_high_watermark", "bigint", true, false),
+            col("lease_epoch", "bigint", true, false),
+            col("holder_id", "varchar", false, false),
+            col("fence_seq", "bigint", true, false),
+            col("updated_at", "datetime", false, false),
+        ],
+    },
+    ExpectedTableSpec {
+        name: DEAD_LETTER_TABLE,
+        primary_key: &[
+            "pipeline_id",
+            "source_node_id",
+            "source_generation",
+            "event_id",
+        ],
+        columns: &[
+            col("pipeline_id", "varchar", false, false),
+            col("source_node_id", "varchar", false, false),
+            col("source_generation", "bigint", true, false),
+            col("event_id", "bigint", true, false),
+            col("origin_node_id", "varchar", false, true),
+            col("table_name", "varchar", false, false),
+            col("op_type", "char", false, false),
+            col("old_pk_payload", "mediumblob", false, true),
+            col("new_pk_payload", "mediumblob", false, true),
+            col("old_row_payload", "longblob", false, true),
+            col("new_row_payload", "longblob", false, true),
+            col("error_class", "varchar", false, false),
+            col("error_message", "text", false, false),
+            col("attempts", "int", true, false),
+            col("failed_at", "datetime", false, false),
+        ],
+    },
+    ExpectedTableSpec {
+        name: BOOTSTRAP_STATE_TABLE,
+        primary_key: &["pipeline_id", "source_node_id"],
+        columns: &[
+            col("pipeline_id", "varchar", false, false),
+            col("source_node_id", "varchar", false, false),
+            col("target_node_id", "varchar", false, false),
+            col("source_generation", "bigint", true, false),
+            col("strategy", "varchar", false, false),
+            col("phase", "varchar", false, false),
+            col("schema_fingerprint", "binary", false, true),
+            col("last_table_name", "varchar", false, true),
+            col("last_pk_cursor", "varbinary", false, true),
+            col("rows_processed", "bigint", true, false),
+            col("last_error", "text", false, true),
+            col("updated_at", "datetime", false, false),
+        ],
+    },
+    ExpectedTableSpec {
+        name: TARGET_ROW_VERSIONS_TABLE,
+        primary_key: &["pipeline_id", "table_name", "key_digest"],
+        columns: &[
+            col("pipeline_id", "varchar", false, false),
+            col("table_name", "varchar", false, false),
+            col("key_digest", "binary", false, false),
+            col("key_payload", "varbinary", false, false),
+            col("local_generation", "bigint", true, false),
+            col("local_version", "bigint", true, false),
+            col("peer_generation", "bigint", true, false),
+            col("peer_version", "bigint", true, false),
+            col("is_tombstone", "tinyint", false, false),
+            col("mapping_fingerprint", "binary", false, false),
+            col("row_digest", "binary", false, false),
+            col("row_payload", "longblob", false, true),
+            col("last_origin_node_id", "varchar", false, false),
+            col("last_event_timestamp_ms", "bigint", false, false),
+            col("updated_at", "datetime", false, false),
+        ],
+    },
+    ExpectedTableSpec {
+        name: CONFLICT_HANDOFF_TABLE,
+        primary_key: &[
+            "pipeline_id",
+            "source_node_id",
+            "source_generation",
+            "event_id",
+        ],
+        columns: &[
+            col("pipeline_id", "varchar", false, false),
+            col("source_node_id", "varchar", false, false),
+            col("source_generation", "bigint", true, false),
+            col("event_id", "bigint", true, false),
+            col("resolution_id", "binary", false, false),
+            col("table_name", "varchar", false, false),
+            col("redacted_key_id", "binary", false, false),
+            col("policy_version", "bigint", true, false),
+            col("detect_type", "varchar", false, false),
+            col("resolve_type", "varchar", false, false),
+            col("preferred_node", "varchar", false, false),
+            col("conflict_type", "varchar", false, false),
+            col("resolution_outcome", "varchar", false, false),
+            col("winner_node_id", "varchar", false, true),
+            col("local_generation", "bigint", true, false),
+            col("local_version", "bigint", true, false),
+            col("peer_generation", "bigint", true, false),
+            col("peer_version", "bigint", true, false),
+            col("mysql_applied", "tinyint", false, false),
+            col("peer_repair_required", "tinyint", false, false),
+            col("peer_repaired", "tinyint", false, false),
+            col("pg_audit_synced", "tinyint", false, false),
+            col("handoff_state", "varchar", false, false),
+            col("operator_id", "varchar", false, true),
+            col("repair_payload", "longblob", false, true),
+            col("created_at", "datetime", false, false),
+            col("updated_at", "datetime", false, false),
+        ],
+    },
+];
+
+/// Manages installation, fail-closed verification, and state row helpers for MySQL 5.5 target
+/// system tables.
+#[derive(Debug, Clone)]
+pub struct MySql55TargetSchemaManager {
+    connector: MySql55Connector,
+    managed_schema: String,
+}
+
+impl MySql55TargetSchemaManager {
+    pub fn new(connector: MySql55Connector, managed_schema: impl Into<String>) -> SyncResult<Self> {
+        let managed_schema = managed_schema.into();
+        MySql55Dialect.quote_identifier(&managed_schema)?;
+        Ok(Self {
+            connector,
+            managed_schema,
+        })
+    }
+
+    pub fn managed_schema(&self) -> &str {
+        &self.managed_schema
+    }
+
+    pub fn connector(&self) -> &MySql55Connector {
+        &self.connector
+    }
+
+    /// Idempotently creates all target system tables and then runs fail-closed structural
+    /// verification against `INFORMATION_SCHEMA`. Any pre-existing table with drifted columns,
+    /// wrong storage engine (non-InnoDB), JSON column, or mismatched primary key fails closed.
+    pub async fn ensure_system_tables(&self) -> SyncResult<()> {
+        let statements = create_target_system_tables_sql(&self.managed_schema)?;
+        let deadline = self.connector.query_timeout();
+        let mut conn = self.connector.get_conn().await?;
+        for ddl in statements {
+            run(
+                deadline,
+                "install MySQL target system table",
+                conn.query_drop(ddl),
+            )
+            .await?;
+        }
+        verify_target_system_tables_on_conn(&mut conn, deadline, &self.managed_schema).await
+    }
+
+    /// Verifies that all 6 target system tables exist in `managed_schema` as InnoDB base tables
+    /// with exact primary keys and compatible required column types (fail-closed).
+    pub async fn verify_system_tables(&self) -> SyncResult<()> {
+        let deadline = self.connector.query_timeout();
+        let mut conn = self.connector.get_conn().await?;
+        verify_target_system_tables_on_conn(&mut conn, deadline, &self.managed_schema).await
+    }
+
+    /// Idempotently inserts the initial direction state row into `sync_pipeline_state` if absent,
+    /// without overwriting an existing active fence row.
+    pub async fn ensure_pipeline_state_row(
+        &self,
+        scope: &EventScope,
+        target_node_id: &str,
+        initial_lease_epoch: u64,
+        holder_id: &str,
+    ) -> SyncResult<MySqlPipelineStateRow> {
+        if scope.pipeline_id.trim().is_empty()
+            || scope.source_node_id.trim().is_empty()
+            || target_node_id.trim().is_empty()
+            || scope.source_node_id == target_node_id
+            || scope.source_generation == 0
+        {
+            return Err(SyncError::ConfigurationError(
+                "invalid scope or target_node_id for MySQL sync_pipeline_state".into(),
+            ));
+        }
+        let deadline = self.connector.query_timeout();
+        let mut conn = self.connector.get_conn().await?;
+        verify_innodb_table_on_conn(
+            &mut conn,
+            deadline,
+            &self.managed_schema,
+            TARGET_PIPELINE_STATE_TABLE,
+        )
+        .await?;
+        let state_table =
+            MySql55Dialect.qualified_name(&self.managed_schema, TARGET_PIPELINE_STATE_TABLE)?;
+        run(
+            deadline,
+            "start transaction to seed MySQL sync_pipeline_state",
+            conn.query_drop("START TRANSACTION"),
+        )
+        .await?;
+        let result = async {
+            let existing = read_pipeline_state_on_conn(
+                &mut conn,
+                deadline,
+                &self.managed_schema,
+                &scope.pipeline_id,
+                &scope.source_node_id,
+                true,
+            )
+            .await?;
+            if let Some(row) = existing {
+                if row.target_node_id != target_node_id {
+                    return Err(SyncError::SchemaMismatch(format!(
+                        "existing sync_pipeline_state target_node_id {:?} conflicts with {:?}",
+                        row.target_node_id, target_node_id
+                    )));
+                }
+                return Ok(row);
+            }
+            let sql = format!(
+                "INSERT INTO {state_table} \
+                 (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                  `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`) \
+                 VALUES (?, ?, ?, ?, 0, ?, ?, 1, UTC_TIMESTAMP())"
+            );
+            run(
+                deadline,
+                "insert initial MySQL sync_pipeline_state row",
+                conn.exec_drop(
+                    sql,
+                    (
+                        scope.pipeline_id.as_str(),
+                        scope.source_node_id.as_str(),
+                        target_node_id,
+                        scope.source_generation,
+                        initial_lease_epoch,
+                        holder_id,
+                    ),
+                ),
+            )
+            .await?;
+            read_pipeline_state_on_conn(
+                &mut conn,
+                deadline,
+                &self.managed_schema,
+                &scope.pipeline_id,
+                &scope.source_node_id,
+                false,
+            )
+            .await?
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(
+                    "sync_pipeline_state row missing immediately after insert".into(),
+                )
+            })
+        }
+        .await;
+        match result {
+            Ok(row) => {
+                run(
+                    deadline,
+                    "commit MySQL sync_pipeline_state seed",
+                    conn.query_drop("COMMIT"),
+                )
+                .await?;
+                Ok(row)
+            }
+            Err(err) => {
+                let _ = run(
+                    deadline,
+                    "rollback MySQL sync_pipeline_state seed",
+                    conn.query_drop("ROLLBACK"),
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Reads the persisted `sync_pipeline_state` row for `(pipeline_id, source_node_id)`.
+    pub async fn read_pipeline_state(
+        &self,
+        pipeline_id: &str,
+        source_node_id: &str,
+    ) -> SyncResult<Option<MySqlPipelineStateRow>> {
+        let deadline = self.connector.query_timeout();
+        let mut conn = self.connector.get_conn().await?;
+        read_pipeline_state_on_conn(
+            &mut conn,
+            deadline,
+            &self.managed_schema,
+            pipeline_id,
+            source_node_id,
+            false,
+        )
+        .await
+    }
+
+    /// Persists or updates one direction row in `sync_bootstrap_state`.
+    pub async fn upsert_bootstrap_state(&self, row: &MySqlBootstrapStateRow) -> SyncResult<()> {
+        if row.pipeline_id.trim().is_empty()
+            || row.source_node_id.trim().is_empty()
+            || row.target_node_id.trim().is_empty()
+            || row.source_generation == 0
+            || row.strategy.trim().is_empty()
+            || row.phase.trim().is_empty()
+        {
+            return Err(SyncError::ConfigurationError(
+                "invalid MySQL sync_bootstrap_state row".into(),
+            ));
+        }
+        let deadline = self.connector.query_timeout();
+        let mut conn = self.connector.get_conn().await?;
+        let table = MySql55Dialect.qualified_name(&self.managed_schema, BOOTSTRAP_STATE_TABLE)?;
+        let fp_val: Value = match &row.schema_fingerprint {
+            Some(fp) => Value::Bytes(fp.to_vec()),
+            None => Value::NULL,
+        };
+        let last_table_val: Value = match &row.last_table_name {
+            Some(t) => Value::Bytes(t.as_bytes().to_vec()),
+            None => Value::NULL,
+        };
+        let cursor_val: Value = match &row.last_pk_cursor {
+            Some(c) => Value::Bytes(c.clone()),
+            None => Value::NULL,
+        };
+        let err_val: Value = match &row.last_error {
+            Some(e) => Value::Bytes(e.as_bytes().to_vec()),
+            None => Value::NULL,
+        };
+        run(
+            deadline,
+            "start transaction to upsert MySQL sync_bootstrap_state",
+            conn.query_drop("START TRANSACTION"),
+        )
+        .await?;
+        let res = async {
+            let exists: Option<u8> = run(
+                deadline,
+                "lock MySQL sync_bootstrap_state row",
+                conn.exec_first(
+                    format!(
+                        "SELECT 1 FROM {table} \
+                         WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ? \
+                         FOR UPDATE"
+                    ),
+                    (row.pipeline_id.as_str(), row.source_node_id.as_str()),
+                ),
+            )
+            .await?;
+            if exists.is_some() {
+                run(
+                    deadline,
+                    "update MySQL sync_bootstrap_state row",
+                    conn.exec_drop(
+                        format!(
+                            "UPDATE {table} \
+                             SET `target_node_id` = ?, `source_generation` = ?, `strategy` = ?, \
+                                 `phase` = ?, `schema_fingerprint` = ?, `last_table_name` = ?, \
+                                 `last_pk_cursor` = ?, `rows_processed` = ?, `last_error` = ?, \
+                                 `updated_at` = UTC_TIMESTAMP() \
+                             WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
+                        ),
+                        Params::Positional(vec![
+                            Value::from(row.target_node_id.as_str()),
+                            Value::UInt(row.source_generation),
+                            Value::from(row.strategy.as_str()),
+                            Value::from(row.phase.as_str()),
+                            fp_val,
+                            last_table_val,
+                            cursor_val,
+                            Value::UInt(row.rows_processed),
+                            err_val,
+                            Value::from(row.pipeline_id.as_str()),
+                            Value::from(row.source_node_id.as_str()),
+                        ]),
+                    ),
+                )
+                .await
+            } else {
+                run(
+                    deadline,
+                    "insert MySQL sync_bootstrap_state row",
+                    conn.exec_drop(
+                        format!(
+                            "INSERT INTO {table} \
+                             (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                              `strategy`, `phase`, `schema_fingerprint`, `last_table_name`, \
+                              `last_pk_cursor`, `rows_processed`, `last_error`, `updated_at`) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP())"
+                        ),
+                        Params::Positional(vec![
+                            Value::from(row.pipeline_id.as_str()),
+                            Value::from(row.source_node_id.as_str()),
+                            Value::from(row.target_node_id.as_str()),
+                            Value::UInt(row.source_generation),
+                            Value::from(row.strategy.as_str()),
+                            Value::from(row.phase.as_str()),
+                            fp_val,
+                            last_table_val,
+                            cursor_val,
+                            Value::UInt(row.rows_processed),
+                            err_val,
+                        ]),
+                    ),
+                )
+                .await
+            }
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                run(
+                    deadline,
+                    "commit MySQL sync_bootstrap_state upsert",
+                    conn.query_drop("COMMIT"),
+                )
+                .await
+            }
+            Err(err) => {
+                let _ = run(
+                    deadline,
+                    "rollback MySQL sync_bootstrap_state upsert",
+                    conn.query_drop("ROLLBACK"),
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+}
+
+pub(crate) async fn verify_innodb_table_on_conn(
+    conn: &mut Conn,
+    deadline: Duration,
+    schema: &str,
+    table_name: &str,
+) -> SyncResult<()> {
+    let row: Option<(Option<String>, String)> = run(
+        deadline,
+        "verify MySQL target system table engine",
+        conn.exec_first(
+            "SELECT ENGINE, TABLE_TYPE FROM information_schema.TABLES \
+             WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?",
+            (schema, table_name),
+        ),
+    )
+    .await?;
+    match row {
+        Some((Some(engine), table_type))
+            if engine.eq_ignore_ascii_case("InnoDB")
+                && table_type.eq_ignore_ascii_case("BASE TABLE") =>
+        {
+            Ok(())
+        }
+        Some((engine, table_type)) => Err(SyncError::SchemaMismatch(format!(
+            "MySQL target system table `{schema}`.`{table_name}` must be an InnoDB BASE TABLE, got engine={engine:?}, type={table_type:?}"
+        ))),
+        None => Err(SyncError::SchemaMismatch(format!(
+            "missing MySQL target system table `{schema}`.`{table_name}`"
+        ))),
+    }
+}
+
+/// Fail-closed structural verification of all 6 MySQL target system tables on an active connection.
+pub(crate) async fn verify_target_system_tables_on_conn(
+    conn: &mut Conn,
+    deadline: Duration,
+    schema: &str,
+) -> SyncResult<()> {
+    MySql55Dialect.quote_identifier(schema)?;
+
+    for spec in EXPECTED_TABLES {
+        verify_innodb_table_on_conn(conn, deadline, schema, spec.name).await?;
+
+        // Read all columns of this table from INFORMATION_SCHEMA.COLUMNS.
+        let col_rows: Vec<(String, String, String, String)> = run(
+            deadline,
+            "inspect MySQL target system table columns",
+            conn.exec(
+                "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE \
+                 FROM information_schema.COLUMNS \
+                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
+                 ORDER BY ORDINAL_POSITION",
+                (schema, spec.name),
+            ),
+        )
+        .await?;
+
+        let mut actual_cols = BTreeMap::new();
+        for (name, data_type, column_type, is_nullable) in col_rows {
+            if data_type.eq_ignore_ascii_case("json") {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "MySQL target system table `{schema}`.`{}` contains forbidden JSON column `{name}`",
+                    spec.name
+                )));
+            }
+            actual_cols.insert(name, (data_type, column_type, is_nullable));
+        }
+
+        for expected in spec.columns {
+            let Some((data_type, column_type, is_nullable)) = actual_cols.get(expected.name) else {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "MySQL target system table `{schema}`.`{}` is missing required column `{}`",
+                    spec.name, expected.name
+                )));
+            };
+            if !data_type.eq_ignore_ascii_case(expected.data_type) {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "MySQL target system table `{schema}`.`{}` column `{}` has data_type {:?}, expected {:?}",
+                    spec.name, expected.name, data_type, expected.data_type
+                )));
+            }
+            let lower_col_type = column_type.to_ascii_lowercase();
+            if expected.must_be_unsigned && !lower_col_type.contains("unsigned") {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "MySQL target system table `{schema}`.`{}` column `{}` must be UNSIGNED, got {:?}",
+                    spec.name, expected.name, column_type
+                )));
+            }
+            let actual_nullable = is_nullable.eq_ignore_ascii_case("YES");
+            if actual_nullable != expected.nullable {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "MySQL target system table `{schema}`.`{}` column `{}` nullability is {}, expected {}",
+                    spec.name, expected.name, actual_nullable, expected.nullable
+                )));
+            }
+        }
+
+        // Verify PRIMARY KEY columns and exact order.
+        let pk_rows: Vec<(u32, String)> = run(
+            deadline,
+            "inspect MySQL target system table primary key",
+            conn.exec(
+                "SELECT SEQ_IN_INDEX, COLUMN_NAME \
+                 FROM information_schema.STATISTICS \
+                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
+                   AND INDEX_NAME = 'PRIMARY' \
+                 ORDER BY SEQ_IN_INDEX",
+                (schema, spec.name),
+            ),
+        )
+        .await?;
+        let actual_pk: Vec<&str> = pk_rows.iter().map(|(_, c)| c.as_str()).collect();
+        if actual_pk != spec.primary_key {
+            return Err(SyncError::SchemaMismatch(format!(
+                "MySQL target system table `{schema}`.`{}` has PRIMARY KEY {:?}, expected {:?}",
+                spec.name, actual_pk, spec.primary_key
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn read_pipeline_state_on_conn(
+    conn: &mut Conn,
+    deadline: Duration,
+    schema: &str,
+    pipeline_id: &str,
+    source_node_id: &str,
+    for_update: bool,
+) -> SyncResult<Option<MySqlPipelineStateRow>> {
+    let table = MySql55Dialect.qualified_name(schema, TARGET_PIPELINE_STATE_TABLE)?;
+    let lock_clause = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT `pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq` \
+         FROM {table} \
+         WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?{lock_clause}"
+    );
+    let row: Option<Row> = run(
+        deadline,
+        "read MySQL sync_pipeline_state row",
+        conn.exec_first(sql, (pipeline_id, source_node_id)),
+    )
+    .await?;
+    let Some(mut row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(MySqlPipelineStateRow {
+        pipeline_id: take_string(&mut row, 0, "pipeline_id")?,
+        source_node_id: take_string(&mut row, 1, "source_node_id")?,
+        target_node_id: take_string(&mut row, 2, "target_node_id")?,
+        source_generation: take_u64(&mut row, 3, "source_generation")?,
+        event_id_high_watermark: take_u64(&mut row, 4, "event_id_high_watermark")?,
+        lease_epoch: take_u64(&mut row, 5, "lease_epoch")?,
+        holder_id: take_string(&mut row, 6, "holder_id")?,
+        fence_seq: take_u64(&mut row, 7, "fence_seq")?,
+    }))
+}
+
+pub(crate) fn take_string(row: &mut Row, idx: usize, field: &str) -> SyncResult<String> {
+    row.take_opt::<String, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid string column `{field}`: {err}"))
+        })
+}
+
+pub(crate) fn take_opt_string(
+    row: &mut Row,
+    idx: usize,
+    field: &str,
+) -> SyncResult<Option<String>> {
+    row.take_opt::<Option<String>, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid nullable string `{field}`: {err}"))
+        })
+}
+
+pub(crate) fn take_u64(row: &mut Row, idx: usize, field: &str) -> SyncResult<u64> {
+    row.take_opt::<u64, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid u64 column `{field}`: {err}"))
+        })
+}
+
+pub(crate) fn take_i64(row: &mut Row, idx: usize, field: &str) -> SyncResult<i64> {
+    row.take_opt::<i64, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid i64 column `{field}`: {err}"))
+        })
+}
+
+pub(crate) fn take_bool_tinyint(row: &mut Row, idx: usize, field: &str) -> SyncResult<bool> {
+    let v: u8 = row
+        .take_opt::<u8, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid boolean tinyint `{field}`: {err}"))
+        })?;
+    match v {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(SyncError::DataConversionError(format!(
+            "boolean column `{field}` must be 0 or 1, got {other}"
+        ))),
+    }
+}
+
+pub(crate) fn take_bytes32(row: &mut Row, idx: usize, field: &str) -> SyncResult<[u8; 32]> {
+    let bytes: Vec<u8> = row
+        .take_opt::<Vec<u8>, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid binary(32) column `{field}`: {err}"))
+        })?;
+    bytes.try_into().map_err(|bad: Vec<u8>| {
+        SyncError::DataConversionError(format!(
+            "column `{field}` expected 32 bytes, got {}",
+            bad.len()
+        ))
+    })
+}
+
+pub(crate) fn take_opt_bytes(
+    row: &mut Row,
+    idx: usize,
+    field: &str,
+) -> SyncResult<Option<Vec<u8>>> {
+    row.take_opt::<Option<Vec<u8>>, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid nullable bytes `{field}`: {err}"))
+        })
+}
+
+pub(crate) fn take_bytes(row: &mut Row, idx: usize, field: &str) -> SyncResult<Vec<u8>> {
+    row.take_opt::<Vec<u8>, _>(idx)
+        .ok_or_else(|| SyncError::SchemaMismatch(format!("missing column `{field}`")))?
+        .map_err(|err| {
+            SyncError::DataConversionError(format!("invalid bytes column `{field}`: {err}"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_system_tables_ddl_is_innodb_without_json_or_56_syntax() {
+        let ddls = create_target_system_tables_sql("bifrost`tgt").unwrap();
+        assert_eq!(ddls.len(), ALL_MYSQL_TARGET_TABLES.len());
+        for (sql, name) in ddls.iter().zip(ALL_MYSQL_TARGET_TABLES) {
+            assert!(
+                sql.starts_with(&format!(
+                    "CREATE TABLE IF NOT EXISTS `bifrost``tgt`.`{name}`"
+                )),
+                "unexpected DDL prefix for {name}: {sql}"
+            );
+            assert!(sql.contains("ENGINE=InnoDB"), "missing InnoDB on {name}");
+            assert!(
+                !sql.to_ascii_uppercase().contains("JSON"),
+                "forbidden JSON keyword on {name}"
+            );
+            assert!(
+                !sql.to_ascii_uppercase().contains("CURRENT_TIMESTAMP"),
+                "forbidden MySQL 5.6 CURRENT_TIMESTAMP default on {name}"
+            );
+        }
+        assert!(ddls[0].contains("`ack_ready` TINYINT(1) NOT NULL DEFAULT 0"));
+        assert!(ddls[0].contains(
+            "PRIMARY KEY (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`)"
+        ));
+        assert!(ddls[1].contains("`event_id_high_watermark` BIGINT UNSIGNED NOT NULL DEFAULT 0"));
+        assert!(ddls[1].contains("`lease_epoch` BIGINT UNSIGNED NOT NULL DEFAULT 0"));
+        assert!(ddls[1].contains("`holder_id` VARCHAR(128) NOT NULL DEFAULT ''"));
+        assert!(ddls[1].contains("`target_node_id` VARCHAR(128) NOT NULL"));
+        assert!(ddls[1].contains("`fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1"));
+    }
+
+    #[test]
+    fn rejects_invalid_schema_identifier() {
+        assert!(create_target_system_tables_sql("").is_err());
+        assert!(create_target_system_tables_sql("a;DROP TABLE x").is_err());
+    }
+}

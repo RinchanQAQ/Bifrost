@@ -1014,6 +1014,32 @@ impl CommittedEvents {
         Ok(committed)
     }
 
+    /// Crate-private constructor used only by a target applier after committing an InnoDB/PG
+    /// fenced transaction and verifying that every listed event has `ack_ready = 1`.
+    pub(crate) fn from_verified_ack_ready(
+        context: ApplyContext,
+        event_ids: Vec<u64>,
+        stats: ApplyStats,
+        guarded: Option<crate::core::conflict::GuardedTxnIdentity>,
+    ) -> SyncResult<Self> {
+        if context.scope.pipeline_id.trim().is_empty()
+            || context.scope.source_node_id.trim().is_empty()
+            || context.scope.source_generation == 0
+            || context.lease_epoch.0 == 0
+        {
+            return Err(SyncError::LeaseLost(
+                "ack-ready committed events require an active scoped apply context".into(),
+            ));
+        }
+        validate_event_ids(event_ids.iter().copied())?;
+        Ok(Self {
+            context,
+            event_ids,
+            stats,
+            guarded,
+        })
+    }
+
     fn for_batch(context: &ApplyContext, batch: &ApplyBatch, stats: ApplyStats) -> Self {
         Self {
             context: context.clone(),
