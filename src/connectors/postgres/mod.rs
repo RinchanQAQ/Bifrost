@@ -1,11 +1,16 @@
 //! PostgreSQL 18.7 connector foundation (`SPEC.md` Section 8, `PLAN.md` Milestone 3.1–3.2).
 
+pub mod acker;
 pub mod applier;
 pub mod cleanup;
 pub mod dialect;
+pub mod lease;
 pub mod metadata;
+pub mod outbox;
 pub mod pool;
+pub mod reader;
 pub mod schema;
+pub mod trigger;
 
 use async_trait::async_trait;
 
