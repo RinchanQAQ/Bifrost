@@ -3049,7 +3049,22 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     ..capture_b.clone()
                 };
                 let low_targets = [(&table_a, &low_a), (&table_b, &low_b)];
+                db.admin
+                    .query_drop(format!(
+                        "CREATE TABLE {}.`col_grant_spoof` (`x), TRIGGER ON *.* TO '{low}'@'%'` INT, `y` INT) ENGINE=InnoDB",
+                        db.quoted
+                    ))
+                    .await?;
                 for (grant, expected) in [
+                    // Column-level SELECT on a column whose unquoted name in SHOW GRANTS looks like
+                    // `GRANT SELECT (y, x), TRIGGER ON *.* TO '<low>'@'%') ON ...` must be rejected.
+                    (
+                        format!(
+                            "GRANT SELECT (`x), TRIGGER ON *.* TO '{low}'@'%'`, `y`) ON {}.`col_grant_spoof` TO '{low}'@'%'",
+                            db.quoted
+                        ),
+                        "TRIGGER ON *.*",
+                    ),
                     // Table-level TRIGGER only: items_b's registered triggers would be hidden.
                     (format!("GRANT TRIGGER ON {}.items TO '{low}'@'%'", db.quoted), "TRIGGER ON *.*"),
                     // Schema-wide TRIGGER without global TRIGGER cannot prove server-wide visibility.
@@ -3068,6 +3083,9 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                         "an installer with incomplete trigger visibility must fail closed ({expected}), got {hidden:?}"
                     );
                 }
+                db.admin
+                    .query_drop(format!("DROP TABLE {}.`col_grant_spoof`", db.quoted))
+                    .await?;
                 Ok(())
             }
             .await;

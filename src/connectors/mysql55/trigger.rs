@@ -3146,9 +3146,12 @@ fn registration_belongs_to_pipeline(scope: &EventScope, registered: &[u8]) -> bo
 /// MySQL shows a trigger in `INFORMATION_SCHEMA.TRIGGERS` only to accounts with TRIGGER on its
 /// table. `SHOW GRANTS` only outputs grants for `CURRENT_USER()`'s exact `Host`, omitting
 /// higher-ranked `(Host, Db, User)` entries in `mysql.db` that match the actual connection
-/// host/IP, and client-side case folding cannot replicate MySQL `files_charset_info`. Therefore,
-/// only a provable global `TRIGGER ON *.*` grant proves server-wide trigger visibility; anything
-/// less fails closed.
+/// host/IP, and client-side case folding cannot replicate MySQL `files_charset_info`. Moreover,
+/// MySQL 5.5.62 formats column-level grants without quoting column names, so a column named
+/// e.g. `x), TRIGGER ON *.* TO 'u'@'%'` can imitate a global grant if parsed loosely.
+/// Therefore, only the strictly parsed first `SHOW GRANTS` line (`ON *.*` for the exact
+/// `CURRENT_USER()`, with full-line clause validation) proves server-wide trigger visibility;
+/// anything else fails closed.
 async fn require_complete_trigger_visibility(conn: &mut Conn) -> TriggerResult<()> {
     let lower_case_table_names: Option<u64> = conn
         .query_first("SELECT @@lower_case_table_names")
@@ -3157,31 +3160,40 @@ async fn require_complete_trigger_visibility(conn: &mut Conn) -> TriggerResult<(
     let lower_case_table_names = lower_case_table_names.ok_or_else(|| {
         SyncError::SchemaMismatch("MySQL did not report lower_case_table_names".into())
     })?;
+    let current_user: Option<String> = conn
+        .query_first("SELECT CURRENT_USER()")
+        .await
+        .map_err(|e| database("read CURRENT_USER for trigger visibility", e))?;
+    let current_user = current_user.ok_or_else(|| {
+        SyncError::AuthenticationError("MySQL did not report CURRENT_USER()".into())
+    })?;
     let grants: Vec<String> = conn
         .query("SHOW GRANTS")
         .await
         .map_err(|e| database("read installer grants for trigger visibility", e))?;
-    check_trigger_visibility(&grants, lower_case_table_names).map_err(Into::into)
+    check_trigger_visibility(&grants, &current_user, lower_case_table_names).map_err(Into::into)
 }
 
-fn check_trigger_visibility(grants: &[String], lower_case_table_names: u64) -> SyncResult<()> {
+fn check_trigger_visibility(
+    grants: &[String],
+    current_user: &str,
+    lower_case_table_names: u64,
+) -> SyncResult<()> {
     if !matches!(lower_case_table_names, 0..=2) {
         return Err(SyncError::SchemaMismatch(format!(
             "unsupported lower_case_table_names={lower_case_table_names}; cannot evaluate trigger visibility"
         )));
     }
-    let mut parsed = Vec::with_capacity(grants.len());
-    for line in grants {
-        if let Some(grant) = parse_grant(line)? {
-            parsed.push(grant);
-        }
-    }
-    // Global privileges come only from a grant structurally parsed as ON *.* — a database
-    // pattern, even `%` or `*`, is never global, and database-level grants cannot prove
-    // server-wide visibility from SHOW GRANTS alone.
-    let has_global_trigger = parsed
+    let expected_account = format_expected_grant_account(current_user)?;
+    let first_grant = grants.first().ok_or_else(|| {
+        SyncError::AuthenticationError(
+            "SHOW GRANTS returned no rows; refusing to assume trigger visibility".into(),
+        )
+    })?;
+    let privileges = parse_global_grant_line(first_grant, &expected_account)?;
+    let has_global_trigger = privileges
         .iter()
-        .any(|grant| grant.database.is_none() && grant.grants("TRIGGER"));
+        .any(|name| matches!(*name, "TRIGGER" | "ALL PRIVILEGES" | "ALL"));
     if !has_global_trigger {
         return Err(SyncError::AuthenticationError(
             "the capture installer must see every trigger on the server: grant TRIGGER ON *.* (database-level grants cannot prove server-wide visibility)".into(),
@@ -3190,56 +3202,183 @@ fn check_trigger_visibility(grants: &[String], lower_case_table_names: u64) -> S
     Ok(())
 }
 
-/// One `SHOW GRANTS` line that applies to every table of a scope: `ON *.*` (database `None`)
-/// or `ON \`pattern\`.*`. Table- and column-level grants never prove schema-wide visibility.
-struct ParsedGrant {
-    privileges: Vec<String>,
-    database: Option<String>,
-}
-
-impl ParsedGrant {
-    fn grants(&self, privilege: &str) -> bool {
-        self.privileges
-            .iter()
-            .any(|name| name == privilege || name == "ALL PRIVILEGES" || name == "ALL")
+fn format_expected_grant_account(current_user: &str) -> SyncResult<String> {
+    let invalid = || {
+        SyncError::AuthenticationError(format!(
+            "cannot verify exact account {current_user:?} for trigger visibility"
+        ))
+    };
+    let (user, host) = current_user.split_once('@').ok_or_else(invalid)?;
+    if user.is_empty()
+        || host.is_empty()
+        || host.contains('@')
+        || user
+            .chars()
+            .any(|c| matches!(c, '\'' | '\\' | '\0' | '\r' | '\n'))
+        || host
+            .chars()
+            .any(|c| matches!(c, '\'' | '\\' | '\0' | '\r' | '\n'))
+    {
+        return Err(invalid());
     }
+    Ok(format!("'{user}'@'{host}'"))
 }
 
-/// Parses one `SHOW GRANTS` line. Grants that cannot affect schema-wide visibility (table,
-/// column, routine, and PROXY grants) yield `None`; a line that cannot be understood fails
-/// closed instead of being dropped.
-fn parse_grant(line: &str) -> SyncResult<Option<ParsedGrant>> {
-    use super::metadata::{grant_identifier, split_grant_unquoted};
+const MYSQL55_GLOBAL_PRIVILEGES: &[&str] = &[
+    "ALL PRIVILEGES",
+    "ALL",
+    "USAGE",
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "RELOAD",
+    "SHUTDOWN",
+    "PROCESS",
+    "FILE",
+    "REFERENCES",
+    "INDEX",
+    "ALTER",
+    "SHOW DATABASES",
+    "SUPER",
+    "CREATE TEMPORARY TABLES",
+    "LOCK TABLES",
+    "EXECUTE",
+    "REPLICATION SLAVE",
+    "REPLICATION CLIENT",
+    "CREATE VIEW",
+    "SHOW VIEW",
+    "CREATE ROUTINE",
+    "ALTER ROUTINE",
+    "CREATE USER",
+    "EVENT",
+    "TRIGGER",
+    "CREATE TABLESPACE",
+];
+
+/// Strictly parses MySQL 5.5.62's global `SHOW GRANTS` line (`grants[0]`):
+/// `GRANT <global priv list> ON *.* TO '<user>'@'<host>' [IDENTIFIED ...] [REQUIRE ...] [WITH ...]`
+/// matching the full line for `expected_account` with zero unconsumed trailing tokens.
+fn parse_global_grant_line<'a>(line: &'a str, expected_account: &str) -> SyncResult<Vec<&'a str>> {
     let unreadable = || {
         SyncError::AuthenticationError(
-            "cannot interpret a SHOW GRANTS line; refusing to assume trigger visibility".into(),
+            "cannot interpret global SHOW GRANTS record; refusing to assume trigger visibility"
+                .into(),
         )
     };
-    let grant = line.strip_prefix("GRANT ").ok_or_else(unreadable)?;
-    let (privileges, target) = split_grant_unquoted(grant, " ON ").ok_or_else(unreadable)?;
-    if privileges.trim() == "PROXY" {
-        return Ok(None);
+    let body = line.strip_prefix("GRANT ").ok_or_else(unreadable)?;
+    let (priv_list, after_to) = body.split_once(" ON *.* TO ").ok_or_else(unreadable)?;
+    if priv_list.is_empty() {
+        return Err(unreadable());
     }
-    let (scope, _) = split_grant_unquoted(target, " TO ").ok_or_else(unreadable)?;
-    if scope.starts_with("PROCEDURE ") || scope.starts_with("FUNCTION ") {
-        return Ok(None);
+    let mut privileges = Vec::new();
+    for token in priv_list.split(", ") {
+        if !MYSQL55_GLOBAL_PRIVILEGES.contains(&token) {
+            return Err(unreadable());
+        }
+        privileges.push(token);
     }
-    let (database, object) = split_grant_unquoted(scope, ".").ok_or_else(unreadable)?;
-    if object != "*" {
-        return Ok(None);
+
+    let mut tail = after_to
+        .strip_prefix(expected_account)
+        .ok_or_else(unreadable)?;
+    if let Some(after_id) = tail.strip_prefix(" IDENTIFIED BY PASSWORD ") {
+        tail = after_id
+            .strip_prefix("<secret>")
+            .or_else(|| take_mysql_single_quoted(after_id))
+            .ok_or_else(unreadable)?;
+    } else if let Some(after_with) = tail.strip_prefix(" IDENTIFIED WITH ") {
+        let after_plugin = take_mysql_single_quoted(after_with).ok_or_else(unreadable)?;
+        tail = if let Some(after_as) = after_plugin.strip_prefix(" AS ") {
+            after_as
+                .strip_prefix("<secret>")
+                .or_else(|| take_mysql_single_quoted(after_as))
+                .ok_or_else(unreadable)?
+        } else {
+            after_plugin
+        };
     }
-    let database = if database == "*" {
-        None
-    } else {
-        Some(grant_identifier(database).ok_or_else(unreadable)?)
-    };
-    Ok(Some(ParsedGrant {
-        privileges: privileges
-            .split(", ")
-            .map(|name| name.trim().to_owned())
-            .collect(),
-        database,
-    }))
+    if let Some(after_req) = tail.strip_prefix(" REQUIRE ") {
+        if let Some(rest) = after_req
+            .strip_prefix("SSL")
+            .or_else(|| after_req.strip_prefix("X509"))
+            .or_else(|| after_req.strip_prefix("NONE"))
+        {
+            tail = rest;
+        } else {
+            let mut cur = after_req;
+            let mut matched_any = false;
+            for kw in ["ISSUER ", "SUBJECT ", "CIPHER "] {
+                if matched_any {
+                    if let Some(after_sp) = cur.strip_prefix(' ')
+                        && let Some(after_kw) = after_sp.strip_prefix(kw)
+                    {
+                        cur = take_mysql_single_quoted(after_kw).ok_or_else(unreadable)?;
+                    }
+                } else if let Some(after_kw) = cur.strip_prefix(kw) {
+                    cur = take_mysql_single_quoted(after_kw).ok_or_else(unreadable)?;
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                return Err(unreadable());
+            }
+            tail = cur;
+        }
+    }
+    if let Some(mut with_tail) = tail.strip_prefix(" WITH ") {
+        loop {
+            let next = if let Some(rest) = with_tail.strip_prefix("GRANT OPTION") {
+                rest
+            } else if let Some(rest) = strip_with_u32_limit(with_tail, "MAX_QUERIES_PER_HOUR ")
+                .or_else(|| strip_with_u32_limit(with_tail, "MAX_UPDATES_PER_HOUR "))
+                .or_else(|| strip_with_u32_limit(with_tail, "MAX_CONNECTIONS_PER_HOUR "))
+                .or_else(|| strip_with_u32_limit(with_tail, "MAX_USER_CONNECTIONS "))
+            {
+                rest
+            } else {
+                return Err(unreadable());
+            };
+            if next.is_empty() {
+                tail = next;
+                break;
+            }
+            with_tail = next.strip_prefix(' ').ok_or_else(unreadable)?;
+        }
+    }
+    if !tail.is_empty() {
+        return Err(unreadable());
+    }
+    Ok(privileges)
+}
+
+fn take_mysql_single_quoted(input: &str) -> Option<&str> {
+    let rest = input.strip_prefix('\'')?;
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next()?;
+            }
+            '\'' => return Some(&rest[idx + 1..]),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_with_u32_limit<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = input.strip_prefix(prefix)?;
+    let digit_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digit_end == 0 {
+        return None;
+    }
+    rest[..digit_end].parse::<u32>().ok()?;
+    Some(&rest[digit_end..])
 }
 
 /// Whether a trigger body writes `outbox_schema`.`sync_outbox`. Uses the comment- and
@@ -4449,100 +4588,127 @@ mod tests {
         for mode in [0, 1, 2] {
             check_trigger_visibility(
                 &grants(&["GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'"]),
+                "root@%",
                 mode,
             )
             .unwrap();
-            check_trigger_visibility(&grants(&["GRANT ALL ON *.* TO 'root'@'%'"]), mode).unwrap();
-            check_trigger_visibility(&grants(&["GRANT TRIGGER ON *.* TO 'i'@'%'"]), mode).unwrap();
+            check_trigger_visibility(
+                &grants(&["GRANT ALL ON *.* TO 'root'@'%' IDENTIFIED BY PASSWORD '*ABC' WITH GRANT OPTION"]),
+                "root@%",
+                mode,
+            )
+            .unwrap();
+            check_trigger_visibility(&grants(&["GRANT TRIGGER ON *.* TO 'i'@'%'"]), "i@%", mode)
+                .unwrap();
             check_trigger_visibility(
                 &grants(&[
-                    "GRANT USAGE ON *.* TO 'i'@'%'",
-                    "GRANT SELECT, TRIGGER ON *.* TO 'i'@'%'",
+                    "GRANT SELECT, TRIGGER ON *.* TO 'i'@'%' IDENTIFIED BY PASSWORD '*ABC' REQUIRE ISSUER '/CN=ca' SUBJECT '/CN=c' CIPHER 'AES256-SHA' WITH GRANT OPTION MAX_QUERIES_PER_HOUR 10 MAX_UPDATES_PER_HOUR 20 MAX_CONNECTIONS_PER_HOUR 30 MAX_USER_CONNECTIONS 40",
                     "GRANT PROXY ON ''@'' TO 'i'@'%' WITH GRANT OPTION",
                     "GRANT EXECUTE ON PROCEDURE `app`.`p` TO 'i'@'%'",
-                    "GRANT EXECUTE ON FUNCTION `app`.`f` TO 'i'@'%'",
-                    "GRANT SELECT ON `app`.`items` TO 'i'@'%'",
+                    "GRANT SELECT (y, x), TRIGGER ON *.* TO 'i'@'%') ON `app`.`t` TO 'i'@'%'",
                     "GRANT SELECT ON app.* TO 'i'@'%'",
                 ]),
+                "i@%",
+                mode,
+            )
+            .unwrap();
+            check_trigger_visibility(
+                &grants(&["GRANT TRIGGER ON *.* TO 'i'@'%' IDENTIFIED BY PASSWORD '' REQUIRE SSL"]),
+                "i@%",
+                mode,
+            )
+            .unwrap();
+            check_trigger_visibility(
+                &grants(&["GRANT TRIGGER ON *.* TO 'i'@'%' REQUIRE X509"]),
+                "i@%",
+                mode,
+            )
+            .unwrap();
+            check_trigger_visibility(
+                &grants(&["GRANT TRIGGER ON *.* TO 'i'@'%' IDENTIFIED BY PASSWORD <secret>"]),
+                "i@%",
                 mode,
             )
             .unwrap();
         }
         // Unsupported lower_case_table_names MUST fail closed even when global TRIGGER is present.
         for mode in [3, u64::MAX] {
-            for global_grant in [
-                "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'",
-                "GRANT TRIGGER ON *.* TO 'i'@'%'",
+            for (global_grant, account) in [
+                ("GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'", "root@%"),
+                ("GRANT TRIGGER ON *.* TO 'i'@'%'", "i@%"),
             ] {
                 assert!(matches!(
-                    check_trigger_visibility(&grants(&[global_grant]), mode),
+                    check_trigger_visibility(&grants(&[global_grant]), account, mode),
                     Err(SyncError::SchemaMismatch(_))
                 ));
             }
         }
-        // Database-level grants (even with SHOW DATABASES ON *.* or wildcard/quoted `*`) and
-        // table-level grants never prove server-wide visibility.
-        for lines in [
-            &[
-                "GRANT USAGE ON *.* TO 'i'@'%'",
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
-                "GRANT ALL PRIVILEGES ON `other`.* TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                "GRANT ALL PRIVILEGES ON `%`.* TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                "GRANT TRIGGER ON `_%`.* TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                "GRANT TRIGGER ON `*`.* TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                "GRANT TRIGGER ON `#bifrost%`.* TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                "GRANT TRIGGER ON app.* TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                r"GRANT TRIGGER ON db\_%.* TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
-                "GRANT TRIGGER ON `app`.`t` TO 'i'@'%'",
-            ][..],
-            &[
-                "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
-                "GRANT TRIGGER ON `other`.* TO 'i'@'%'",
-            ][..],
+        // Column-level grants containing `TRIGGER ON *.*` text (either behind USAGE or on line 0),
+        // wrong accounts, trailing tokens, database-level grants, and malformed lines MUST fail closed.
+        for (lines, account) in [
+            (
+                &[
+                    "GRANT USAGE ON *.* TO 'probe'@'%' IDENTIFIED BY PASSWORD <secret>",
+                    "GRANT SELECT (y, x), TRIGGER ON *.* TO 'probe'@'%') ON `_probe`.`t` TO 'probe'@'%'",
+                ][..],
+                "probe@%",
+            ),
+            (
+                &[
+                    "GRANT SELECT (y, x), TRIGGER ON *.* TO 'probe'@'%') ON `_probe`.`t` TO 'probe'@'%'",
+                ],
+                "probe@%",
+            ),
+            (
+                &["GRANT SELECT (x, TRIGGER) ON *.* TO 'probe'@'%'"],
+                "probe@%",
+            ),
+            (
+                &["GRANT TRIGGER ON *.* TO 'probe'@'%') ON `_probe`.`t` TO 'probe'@'%'"],
+                "probe@%",
+            ),
+            (&["GRANT TRIGGER ON *.* TO 'other'@'%'"], "i@%"),
+            (&["GRANT TRIGGER ON *.* TO 'i'@'%' EXTRA"], "i@%"),
+            (
+                &["GRANT TRIGGER ON *.* TO 'i'@'%' WITH MAX_QUERIES_PER_HOUR abc"],
+                "i@%",
+            ),
+            (&["GRANT TRIGGER ON *.* TO 'i'@'%' REQUIRE"], "i@%"),
+            (
+                &["GRANT TRIGGER ON *.* TO 'i'@'%' IDENTIFIED BY PASSWORD '*ABC' extra"],
+                "i@%",
+            ),
+            (&["GRANT BOGUS ON *.* TO 'i'@'%'"], "i@%"),
+            (&[], "i@%"),
+            (&["GRANT TRIGGER ON *.* TO 'i'@'%'"], ""),
+            (&["GRANT TRIGGER ON *.* TO ''@'%'"], "@%"),
+            (&["GRANT TRIGGER ON *.* TO 'a'b'@'%'"], "a'b@%"),
+            (&["GRANT TRIGGER ON *.* TO 'a@b'@'%'"], "a@b@%"),
+            (
+                &[
+                    "GRANT USAGE ON *.* TO 'i'@'%'",
+                    "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
+                    "GRANT TRIGGER ON `app`.* TO 'i'@'%'",
+                    "GRANT ALL PRIVILEGES ON `other`.* TO 'i'@'%'",
+                ],
+                "i@%",
+            ),
+            (&["GRANT ALL PRIVILEGES ON `%`.* TO 'i'@'%'"], "i@%"),
+            (&["GRANT TRIGGER ON `_%`.* TO 'i'@'%'"], "i@%"),
+            (&["GRANT TRIGGER ON `*`.* TO 'i'@'%'"], "i@%"),
+            (&["GRANT TRIGGER ON app.* TO 'i'@'%'"], "i@%"),
+            (&[r"GRANT TRIGGER ON db\_%.* TO 'i'@'%'"], "i@%"),
+            (&["GRANT TRIGGER ON `app`.`t` TO 'i'@'%'"], "i@%"),
+            (&["GRANT TRIGGER ON app x.* TO 'i'@'%'"], "i@%"),
+            (&["REVOKE TRIGGER ON *.* FROM 'i'@'%'"], "i@%"),
         ] {
             assert!(
                 matches!(
-                    check_trigger_visibility(&grants(lines), 0),
+                    check_trigger_visibility(&grants(lines), account, 0),
                     Err(SyncError::AuthenticationError(_))
                 ),
-                "database/table grants must be rejected: {lines:?}"
+                "non-global/ambiguous grants must be rejected for {account:?}: {lines:?}"
             );
-        }
-        // Unreadable SHOW GRANTS lines fail closed, even alongside a global TRIGGER grant.
-        for unreadable in [
-            "GRANT TRIGGER ON app x.* TO 'i'@'%'",
-            "GRANT TRIGGER TO 'i'@'%'",
-            "REVOKE TRIGGER ON *.* FROM 'i'@'%'",
-        ] {
-            assert!(matches!(
-                check_trigger_visibility(
-                    &grants(&["GRANT TRIGGER ON *.* TO 'i'@'%'", unreadable]),
-                    0
-                ),
-                Err(SyncError::AuthenticationError(_))
-            ));
         }
     }
 

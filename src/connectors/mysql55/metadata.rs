@@ -951,17 +951,6 @@ fn grants_privilege(grant: &str, schema: &str, table: &str, privilege: &str) -> 
             .any(|name| name == privilege || name == "ALL PRIVILEGES" || name == "ALL")
 }
 
-pub(crate) fn split_grant_unquoted<'a>(
-    input: &'a str,
-    separator: &str,
-) -> Option<(&'a str, &'a str)> {
-    split_unquoted(input, separator)
-}
-
-pub(crate) fn grant_identifier(input: &str) -> Option<String> {
-    identifier(input)
-}
-
 fn split_unquoted<'a>(input: &'a str, separator: &str) -> Option<(&'a str, &'a str)> {
     let mut quoted = false;
     for (index, character) in input.char_indices() {
