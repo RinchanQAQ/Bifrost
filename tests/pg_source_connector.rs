@@ -558,7 +558,7 @@ async fn trigger_emits_exact_golden_v1_and_composite_key() -> Result<()> {
         db.batch_execute(
             "CREATE TABLE public.golden (
                 i bigint, u numeric(20,0), d numeric(28,8), t text, b bytea,
-                da date, dt timestamp, ts timestamptz, nt text, nb bytea,
+                da date, dt timestamp(0), ts timestamptz(0), nt text, nb bytea,
                 PRIMARY KEY (u,i)
              )",
         ).await?;
@@ -1056,7 +1056,8 @@ async fn capture_rejects_out_of_range_mysql_numeric_and_temporal_values() -> Res
         }
         db.batch_execute("CREATE TABLE public.ranges (
             id bigint PRIMARY KEY, d numeric(28,8), u numeric(20,0),
-            da date, dt timestamp, ts timestamptz
+            da date, dt timestamp CHECK (dt = date_trunc('second', dt)),
+            ts timestamptz CHECK (ts = date_trunc('second', ts, 'UTC'))
         )").await?;
         let table = mapping("ranges", &[
             ("id", RowTypeTag::I64), ("d", RowTypeTag::Decimal), ("u", RowTypeTag::U64),
@@ -1103,6 +1104,201 @@ async fn capture_rejects_out_of_range_mysql_numeric_and_temporal_values() -> Res
         db.batch_execute("ALTER TABLE public.ranges ALTER COLUMN d TYPE numeric(29,8)").await?;
         ensure!(manager.verify(&table).await.is_err());
         ensure!(reader.poll_pending(&mut lease, 8).await.is_err());
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn capture_preflight_requires_enforced_whole_seconds() -> Result<()> {
+    let f = Fixture::new().await?;
+    let outcome = async {
+        let db = f.source.connect_dedicated().await?;
+        let manager = f.triggers()?;
+        for (name, definition, wire_type) in [
+            ("bare_time", "value timestamp", RowTypeTag::DateTime),
+            ("bare_zoned", "value timestamptz", RowTypeTag::Timestamp),
+            (
+                "weak_time",
+                "value timestamp, CHECK (value = date_trunc('second', value) OR true)",
+                RowTypeTag::DateTime,
+            ),
+            (
+                "wrong_column",
+                "value timestamp, other timestamp, CHECK (other = date_trunc('second', other))",
+                RowTypeTag::DateTime,
+            ),
+            ("high_precision", "value timestamp(3)", RowTypeTag::DateTime),
+        ] {
+            db.batch_execute(&format!(
+                "CREATE TABLE public.{name} (id bigint PRIMARY KEY, {definition})"
+            ))
+            .await?;
+            let table = mapping(
+                name,
+                &[("id", RowTypeTag::I64), ("value", wire_type)],
+                &["id"],
+                64,
+            );
+            ensure!(matches!(manager.install(&table).await,
+                Err(SyncError::SchemaMismatch(message)) if message.contains("whole-second")));
+        }
+        db.batch_execute(
+            "INSERT INTO public.bare_zoned VALUES (1, to_timestamp(100.25));
+            ALTER TABLE public.bare_zoned ADD CONSTRAINT seconds
+            CHECK (value = value::timestamptz(0)) NOT VALID",
+        )
+        .await?;
+        let table = mapping(
+            "bare_zoned",
+            &[("id", RowTypeTag::I64), ("value", RowTypeTag::Timestamp)],
+            &["id"],
+            64,
+        );
+        ensure!(matches!(manager.install(&table).await,
+            Err(SyncError::SchemaMismatch(message)) if message.contains("whole-second")));
+        db.batch_execute(
+            "ALTER TABLE public.bare_zoned DROP CONSTRAINT seconds;
+            ALTER TABLE public.bare_zoned ADD CONSTRAINT seconds
+                CHECK (value = value::timestamptz(0)) NOT ENFORCED",
+        )
+        .await?;
+        ensure!(matches!(manager.install(&table).await,
+            Err(SyncError::SchemaMismatch(message)) if message.contains("whole-second")));
+        db.batch_execute(
+            "ALTER TABLE public.bare_zoned DROP CONSTRAINT seconds;
+            UPDATE public.bare_zoned SET value = to_timestamp(100) WHERE id = 1;
+            ALTER TABLE public.bare_zoned ADD CONSTRAINT seconds
+                CHECK (value = value::timestamptz(0))",
+        )
+        .await?;
+        manager.install(&table).await?;
+        manager.verify(&table).await?;
+        db.batch_execute("ALTER TABLE public.bare_zoned DROP CONSTRAINT seconds")
+            .await?;
+        ensure!(matches!(manager.verify(&table).await,
+            Err(SyncError::SchemaMismatch(message)) if message.contains("whole-second")));
+        Ok(())
+    }
+    .await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn capture_install_and_verify_refuse_invalid_historical_rows() -> Result<()> {
+    let f = Fixture::new().await?;
+    let outcome = async {
+        let db = f.source.connect_dedicated().await?;
+        db.batch_execute("CREATE TABLE public.history (
+            id bigint PRIMARY KEY, d numeric(28,8), u numeric(20,0),
+            da date, dt timestamp(0), ts timestamptz(0), f double precision
+        );
+        INSERT INTO public.history VALUES
+            (1, 1.23450000, 18446744073709551615, '1000-01-01', '9999-12-31 23:59:59', to_timestamp(2147483647), 1),
+            (2, NULL, NULL, NULL, NULL, NULL, NULL)").await?;
+        let table = mapping("history", &[
+            ("id", RowTypeTag::I64), ("d", RowTypeTag::Decimal), ("u", RowTypeTag::U64),
+            ("da", RowTypeTag::Date), ("dt", RowTypeTag::DateTime),
+            ("ts", RowTypeTag::Timestamp), ("f", RowTypeTag::F64),
+        ], &["id"], 64);
+        let manager = f.triggers()?;
+        for (column, bad, good) in [
+            ("d", "'NaN'", "1.23450000"),
+            ("u", "18446744073709551616", "18446744073709551615"),
+            ("da", "'0001-01-01 BC'", "'1000-01-01'"),
+            ("dt", "'infinity'", "'9999-12-31 23:59:59'"),
+            ("ts", "to_timestamp(2147483648)", "to_timestamp(2147483647)"),
+            ("f", "'NaN'", "1"),
+            ("f", "'-Infinity'", "1"),
+        ] {
+            db.batch_execute(&format!("UPDATE public.history SET {column} = {bad} WHERE id = 1")).await?;
+            ensure!(matches!(manager.install(&table).await,
+                Err(SyncError::DataConversionError(message))
+                    if message.contains("existing PostgreSQL row") && message.contains(&format!("{column:?}"))));
+            ensure!(manager.inspect(&table).await? == PgTriggerStatus::Absent);
+            db.batch_execute(&format!("UPDATE public.history SET {column} = {good} WHERE id = 1")).await?;
+        }
+        manager.install(&table).await?;
+        manager.verify(&table).await?;
+        db.batch_execute("UPDATE public.history SET d = 7.50000000 WHERE id = 1").await?;
+        db.batch_execute("ALTER TABLE public.history DISABLE TRIGGER bifrost_capture_v1;
+            UPDATE public.history SET f = 'Infinity' WHERE id = 1;
+            ALTER TABLE public.history ENABLE ALWAYS TRIGGER bifrost_capture_v1").await?;
+        ensure!(matches!(manager.verify(&table).await,
+            Err(SyncError::DataConversionError(message)) if message.contains("column \"f\"")));
+        ensure!(matches!(manager.install(&table).await,
+            Err(SyncError::DataConversionError(message)) if message.contains("column \"f\"")));
+        let captured: i64 = db.query_one(&format!("SELECT count(*) FROM {}.sync_outbox", f.schema), &[]).await?.get(0);
+        ensure!(captured == 1);
+        Ok(())
+    }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn acker_retry_counts_once_when_mysql_fence_release_fails_after_pg_commit() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let table = f.simple_table("item").await?;
+        f.triggers()?.install(&table).await?;
+        let target = f.mysql().await?;
+        let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
+        let mut blocker = f.source.connect_dedicated().await?;
+        let observer = f.source.connect_dedicated().await?;
+        observer.batch_execute("INSERT INTO public.item (id) VALUES (1)").await?;
+        let event = EventIdentity { source_generation: 7, event_id: 1 };
+        let error = SyncError::ConflictPending("fixture retry".into());
+        let delay = std::time::Duration::from_secs(60);
+        let mut acker = PgAcker::new(&mut lease);
+        let expected = acker.pending_attempts(event).await?;
+        ensure!(expected == 0);
+        let pg_blocker = blocker.transaction().await?;
+        pg_blocker.query_one(&format!("SELECT id FROM {}.sync_outbox WHERE id = 1 FOR UPDATE", f.schema), &[]).await?;
+
+        let root = f.local.mysql_root_pool();
+        let mut admin = root.get_conn().await?;
+        let fault = async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let waiting: bool = observer.query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                           AND state = 'active' AND wait_event_type = 'Lock'
+                           AND query LIKE 'SELECT status, attempts FROM %')",
+                        &[],
+                    ).await?.get(0);
+                    if waiting {
+                        let session: Option<u64> = admin.exec_first(
+                            "SELECT p.ID FROM information_schema.PROCESSLIST p
+                             JOIN information_schema.INNODB_TRX t ON t.trx_mysql_thread_id = p.ID
+                             WHERE BINARY p.USER = BINARY ? AND BINARY p.DB = BINARY ?",
+                            (&f.mysql_role, &f.database),
+                        ).await?;
+                        if let Some(session) = session {
+                            admin.query_drop(format!("KILL CONNECTION {session}")).await?;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await??;
+            pg_blocker.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (scheduled, injected) = tokio::join!(acker.schedule_retry(event, expected, delay, &error), fault);
+        drop(admin);
+        root.disconnect().await?;
+        injected?;
+        scheduled?;
+        ensure!(matches!(lease.heartbeat().await,
+            Err(SyncError::LeaseLost(message)) if message.contains("invalidated")));
+
+        let mut replacement = PgLease::acquire(&f.source, &target, f.scope()).await?;
+        let mut recovered = PgAcker::new(&mut replacement);
+        ensure!(recovered.pending_attempts(event).await? == 1);
+        ensure!(matches!(recovered.schedule_retry(event, expected, delay, &error).await,
+            Err(SyncError::ConflictPending(message)) if message.contains("already changed")));
+        ensure!(recovered.pending_attempts(event).await? == 1);
         Ok(())
     }.await;
     f.finish(outcome).await

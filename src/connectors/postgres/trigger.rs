@@ -101,7 +101,7 @@ impl PgTriggerManager {
     }
 
     pub async fn verify(&self, table: &PgCaptureTable) -> SyncResult<PgVerifiedCapture> {
-        self.verified_capture(table, self.inspect(table).await?)
+        self.verified_capture(table, self.lifecycle(table, Lifecycle::Verify).await?)
     }
 
     pub async fn uninstall(&self, table: &PgCaptureTable) -> SyncResult<()> {
@@ -150,6 +150,15 @@ impl PgTriggerManager {
         )
         .await?;
         let state = spec.inspect(&tx, timeout).await?;
+        if matches!(
+            (&action, &state),
+            (
+                Lifecycle::Install,
+                PgTriggerStatus::Absent | PgTriggerStatus::Installed
+            ) | (Lifecycle::Verify, PgTriggerStatus::Installed)
+        ) {
+            spec.verify_existing_rows(&tx, timeout).await?;
+        }
         let result = match (action, state) {
             (Lifecycle::Install, PgTriggerStatus::Absent) => {
                 spec.install(&tx, timeout).await?;
@@ -184,6 +193,7 @@ fn require_installed(status: PgTriggerStatus) -> SyncResult<()> {
 enum Lifecycle {
     Inspect,
     Install,
+    Verify,
     Uninstall,
 }
 
@@ -207,6 +217,54 @@ struct CaptureSpec<'a> {
 }
 
 impl<'a> CaptureSpec<'a> {
+    async fn verify_existing_rows(
+        &self,
+        tx: &Transaction<'_>,
+        timeout: Duration,
+    ) -> SyncResult<()> {
+        let mut cases = String::new();
+        for (index, column) in self.table.columns.iter().enumerate() {
+            let value = quote_pg_identifier(&column.name)?;
+            if let Some(invalid) = column.invalid_value(&value) {
+                writeln!(cases, "WHEN {invalid} THEN {index}")
+                    .expect("writing to a String cannot fail");
+            }
+        }
+        if cases.is_empty() {
+            return Ok(());
+        }
+        // The maintenance lock prevents concurrent writes and schema changes. Fail
+        // closed if the installation login cannot see the complete table under RLS.
+        run_pg(
+            timeout,
+            "require unfiltered visibility for PostgreSQL capture preflight",
+            tx.batch_execute(
+                "SET LOCAL row_security = off; SET LOCAL standard_conforming_strings = on",
+            ),
+        )
+        .await?;
+        let sql = format!(
+            "SELECT invalid_column FROM (
+                SELECT CASE {cases} END AS invalid_column FROM ONLY {}
+             ) AS checked WHERE invalid_column IS NOT NULL LIMIT 1",
+            self.relation
+        );
+        let invalid = run_pg(
+            timeout,
+            "scan existing PostgreSQL rows for values outside the MySQL 5.5 capture range",
+            tx.query_opt(&sql, &[]),
+        )
+        .await?;
+        if let Some(row) = invalid {
+            let column = &self.table.columns[row.get::<_, i32>(0) as usize];
+            return Err(SyncError::DataConversionError(format!(
+                "existing PostgreSQL row on {} has a value outside the MySQL 5.5 capture range in column {:?}",
+                self.relation, column.name,
+            )));
+        }
+        Ok(())
+    }
+
     async fn load(
         tx: &Transaction<'_>,
         timeout: Duration,
@@ -740,7 +798,7 @@ async fn inspect_capture_relation(
                  information_schema._pg_numeric_precision(a.atttypid, a.atttypmod)::int,
                  CASE WHEN t.typname = 'numeric' AND a.atttypmod >= 4 THEN
                     (((a.atttypmod - 4) & 2047) # 1024) - 1024
-                 END
+                 END, a.atttypmod, a.attnum, quote_ident(a.attname)
              FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
              JOIN pg_namespace n ON n.oid = t.typnamespace
              LEFT JOIN pg_collation col ON col.oid = a.attcollation
@@ -750,14 +808,26 @@ async fn inspect_capture_relation(
     )
     .await?;
     for column in &table.columns {
-        if !rows.iter().any(|row| {
+        let Some(row) = rows.iter().find(|row| {
             row.get::<_, &str>(0) == column.name
                 && row.get::<_, &str>(2) == "pg_catalog"
                 && column.accepts_pg_type(row.get(1), row.get(4), row.get(5))
-        }) {
+        }) else {
             return Err(SyncError::SchemaMismatch(format!(
                 "live PostgreSQL column {} does not match its capture wire type",
                 column.name
+            )));
+        };
+        if matches!(
+            column.wire_type,
+            RowTypeTag::DateTime | RowTypeTag::Timestamp
+        ) && row.get::<_, i32>(6) != 0
+            && !has_whole_second_check(tx, timeout, oid, row.get(7), row.get(8), column.wire_type)
+                .await?
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "PostgreSQL capture column {}.{}.{} requires declared whole-second precision or an enforced and validated whole-second CHECK",
+                table.schema, table.table, column.name,
             )));
         }
     }
@@ -767,6 +837,48 @@ async fn inspect_capture_relation(
         .collect::<Vec<_>>()
         .join("\n");
     Ok((oid, shape))
+}
+
+async fn has_whole_second_check(
+    tx: &Transaction<'_>,
+    timeout: Duration,
+    relation_oid: u32,
+    attnum: i16,
+    column: &str,
+    wire_type: RowTypeTag,
+) -> SyncResult<bool> {
+    let (cast, utc_trunc) = match wire_type {
+        RowTypeTag::DateTime => (format!("{column}::timestamp(0) without time zone"), None),
+        RowTypeTag::Timestamp => (
+            format!("{column}::timestamp(0) with time zone"),
+            Some(format!("date_trunc('second'::text, {column}, 'UTC'::text)")),
+        ),
+        _ => return Ok(false),
+    };
+    // Match complete, canonical catalog expressions under the pinned pg_catalog
+    // search_path. Checking fragments would allow weaker predicates and wrong columns.
+    let trunc = format!("date_trunc('second'::text, {column})");
+    let predicates = [Some(cast), Some(trunc), utc_trunc]
+        .into_iter()
+        .flatten()
+        .flat_map(|expr| [format!("{column} = {expr}"), format!("{expr} = {column}")])
+        .flat_map(|expr| [format!("{column} IS NULL OR {expr}"), expr])
+        .collect::<Vec<_>>();
+    let verified = run_pg(
+        timeout,
+        "verify PostgreSQL whole-second CHECK constraint",
+        tx.query_one(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = $1 AND contype = 'c' AND convalidated AND conenforced
+                  AND conkey = ARRAY[$2]::smallint[]
+                  AND pg_get_expr(conbin, conrelid, true) COLLATE \"C\" = ANY($3)
+             )",
+            &[&relation_oid, &attnum, &predicates],
+        ),
+    )
+    .await?;
+    Ok(verified.get(0))
 }
 
 fn encode_row(table: &PgCaptureTable, record: &str, variable: &str) -> SyncResult<String> {
