@@ -55,7 +55,8 @@ pub struct LegacyPipelineStateMigration {
     pub pipeline_id: String,
     pub source_node_id: String,
     pub target_node_id: String,
-    pub inbound_source_generation: Option<u64>,
+    /// Verified active source generation from the inbound PostgreSQL endpoint.
+    pub inbound_source_generation: u64,
 }
 
 /// Result of [`MySql55TargetSchemaManager::migrate_legacy_pipeline_state`].
@@ -514,7 +515,9 @@ impl MySql55TargetSchemaManager {
     /// Explicitly migrates an existing M2.5 4-column `sync_pipeline_state` table (`PRIMARY KEY
     /// (pipeline_id)`) to the canonical 9-column N-3 schema (`PRIMARY KEY (pipeline_id,
     /// source_node_id)`). Never silently alters drifted schemas and fails closed before any DDL
-    /// if any validation or unmapped-row check fails.
+    /// if any validation or unmapped-row check fails. Quiesce all writers to the fence tables
+    /// during the maintenance window. The old column was the local MySQL generation. Supply the
+    /// independently verified inbound PostgreSQL generation for every legacy row.
     pub async fn migrate_legacy_pipeline_state(
         &self,
         migrations: &[LegacyPipelineStateMigration],
@@ -531,7 +534,7 @@ impl MySql55TargetSchemaManager {
                 &spec.target_node_id,
                 SyncError::ConfigurationError,
             )?;
-            if spec.inbound_source_generation == Some(0) {
+            if spec.inbound_source_generation == 0 {
                 return Err(SyncError::ConfigurationError(format!(
                     "inbound_source_generation for pipeline {:?} must be non-zero",
                     spec.pipeline_id
@@ -635,12 +638,10 @@ impl MySql55TargetSchemaManager {
                     row.pipeline_id
                 )));
             };
-            let effective_gen = spec
-                .inbound_source_generation
-                .unwrap_or(row.source_generation);
-            if effective_gen == 0 || row.fence_seq == 0 {
+            let effective_gen = spec.inbound_source_generation;
+            if row.fence_seq == 0 {
                 return Err(SyncError::SchemaMismatch(format!(
-                    "legacy sync_pipeline_state row for pipeline {:?} has invalid effective source_generation={effective_gen} or fence_seq={}",
+                    "legacy sync_pipeline_state row for pipeline {:?} has invalid fence_seq={}",
                     row.pipeline_id, row.fence_seq
                 )));
             }
@@ -664,7 +665,11 @@ impl MySql55TargetSchemaManager {
         run(
             deadline,
             "create staging N-3 sync_pipeline_state table",
-            conn.query_drop(pipeline_state_table_ddl(&new_q)),
+            conn.query_drop(pipeline_state_table_ddl(&new_q).replacen(
+                "CREATE TABLE IF NOT EXISTS",
+                "CREATE TABLE",
+                1,
+            )),
         )
         .await?;
 
@@ -788,7 +793,7 @@ impl MySql55TargetSchemaManager {
         }
 
         let migrated_rows =
-            read_all_canonical_pipeline_rows_on_conn(&mut conn, deadline, &state_q).await?;
+            read_all_canonical_pipeline_rows_on_conn(&mut conn, deadline, &state_q, false).await?;
         if migrated_rows != expected_rows {
             return Err(SyncError::SchemaMismatch(format!(
                 "migrated sync_pipeline_state rows mismatch expected snapshot (expected {} rows, got {})",
@@ -807,6 +812,149 @@ impl MySql55TargetSchemaManager {
         Ok(LegacyPipelineStateMigrationReport::Migrated {
             rows_migrated: expected_rows.len(),
         })
+    }
+
+    /// Rolls N-3 back to the M2.5 fence layout in a stopped maintenance window.
+    ///
+    /// Supply the currently verified local MySQL generation for each pipeline. The canonical
+    /// table stores the inbound PG generation, so it cannot provide the legacy value. The
+    /// current lease epoch and fence sequence are retained. The original N-3 table remains
+    /// available as sync_pipeline_state__n3_rollback for inspection and recovery.
+    pub async fn rollback_legacy_pipeline_state(
+        &self,
+        mysql_local_generations: &BTreeMap<String, u64>,
+    ) -> SyncResult<usize> {
+        for (pipeline, generation) in mysql_local_generations {
+            validate_node_id(pipeline, "pipeline_id", SyncError::ConfigurationError)?;
+            if *generation == 0 {
+                return Err(SyncError::ConfigurationError(
+                    "rollback requires a non-zero verified local MySQL generation".into(),
+                ));
+            }
+        }
+
+        let deadline = self.connector.query_timeout();
+        let mut conn = self.connector.get_conn().await?;
+        let dialect = MySql55Dialect;
+        let schema = &self.managed_schema;
+        let state = dialect.qualified_name(schema, TARGET_PIPELINE_STATE_TABLE)?;
+        let staging_name = "sync_pipeline_state__m25_new";
+        let archive_name = "sync_pipeline_state__n3_rollback";
+        for name in [
+            staging_name,
+            archive_name,
+            LEGACY_PIPELINE_STATE_NEW_TABLE,
+            LEGACY_PIPELINE_STATE_BACKUP_TABLE,
+        ] {
+            if lookup_table_with_lctn(&mut conn, deadline, schema, name)
+                .await?
+                .is_some()
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "resolve pending fence migration table {name:?} before rollback"
+                )));
+            }
+        }
+        let staging = dialect.qualified_name(schema, staging_name)?;
+        let archive = dialect.qualified_name(schema, archive_name)?;
+        let (columns, pk) = inspect_innodb_table_structure_on_conn(
+            &mut conn,
+            deadline,
+            schema,
+            TARGET_PIPELINE_STATE_TABLE,
+        )
+        .await?;
+        let canonical = EXPECTED_TABLES
+            .iter()
+            .find(|s| s.name == TARGET_PIPELINE_STATE_TABLE)
+            .expect("TARGET_PIPELINE_STATE_TABLE in EXPECTED_TABLES");
+        if !is_exact_canonical_pipeline_state(&columns, &pk, canonical) {
+            return Err(SyncError::SchemaMismatch(
+                "rollback requires the canonical N-3 fence table".into(),
+            ));
+        }
+
+        let current =
+            read_all_canonical_pipeline_rows_on_conn(&mut conn, deadline, &state, false).await?;
+        if current.len() != mysql_local_generations.len()
+            || current
+                .windows(2)
+                .any(|rows| rows[0].pipeline_id == rows[1].pipeline_id)
+            || current.iter().any(|row| {
+                row.fence_seq == 0 || !mysql_local_generations.contains_key(&row.pipeline_id)
+            })
+        {
+            return Err(SyncError::SchemaMismatch(
+                "rollback requires exactly one N-3 fence and one verified local generation per pipeline".into(),
+            ));
+        }
+
+        run(
+            deadline,
+            "create legacy rollback staging table",
+            conn.query_drop(format!(
+                "CREATE TABLE {staging} (
+                pipeline_id VARCHAR(128) NOT NULL,
+                source_generation BIGINT UNSIGNED NOT NULL,
+                lease_epoch BIGINT UNSIGNED NOT NULL,
+                fence_seq BIGINT UNSIGNED NOT NULL DEFAULT 1,
+                PRIMARY KEY (pipeline_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+            )),
+        )
+        .await?;
+        run(
+            deadline,
+            "begin legacy rollback copy",
+            conn.query_drop("START TRANSACTION"),
+        )
+        .await?;
+        let copied = async {
+            let locked = read_all_canonical_pipeline_rows_on_conn(&mut conn, deadline, &state, true).await?;
+            if current != locked {
+                return Err(SyncError::SchemaMismatch("N-3 fences changed during rollback".into()));
+            }
+            let sql = format!(
+                "INSERT INTO {staging} (pipeline_id, source_generation, lease_epoch, fence_seq) VALUES (?, ?, ?, ?)"
+            );
+            for row in &locked {
+                run(deadline, "copy latest fence into legacy rollback staging table", conn.exec_drop(
+                    &sql,
+                    (&row.pipeline_id, mysql_local_generations[&row.pipeline_id], row.lease_epoch, row.fence_seq),
+                )).await?;
+            }
+            Ok(())
+        }.await;
+        if let Err(err) = copied {
+            let _ = run(
+                deadline,
+                "rollback legacy fence copy",
+                conn.query_drop("ROLLBACK"),
+            )
+            .await;
+            let _ = run(
+                deadline,
+                "remove failed legacy rollback staging table",
+                conn.query_drop(format!("DROP TABLE {staging}")),
+            )
+            .await;
+            return Err(err);
+        }
+        run(
+            deadline,
+            "commit legacy rollback copy",
+            conn.query_drop("COMMIT"),
+        )
+        .await?;
+        run(
+            deadline,
+            "atomically restore legacy fence table",
+            conn.query_drop(format!(
+                "RENAME TABLE {state} TO {archive}, {staging} TO {state}"
+            )),
+        )
+        .await?;
+        Ok(current.len())
     }
 
     /// Idempotently inserts the initial direction state row into `sync_pipeline_state` if absent,
@@ -1580,14 +1728,16 @@ async fn read_all_canonical_pipeline_rows_on_conn(
     conn: &mut Conn,
     deadline: Duration,
     qualified_table: &str,
+    for_update: bool,
 ) -> SyncResult<Vec<MySqlPipelineStateRow>> {
+    let lock = if for_update { " FOR UPDATE" } else { "" };
     let rows: Vec<Row> = run(
         deadline,
         "read migrated MySQL sync_pipeline_state rows",
         conn.query(format!(
             "SELECT `pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
                     `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq` \
-             FROM {qualified_table} ORDER BY `pipeline_id`, `source_node_id`"
+             FROM {qualified_table} ORDER BY `pipeline_id`, `source_node_id`{lock}"
         )),
     )
     .await?;

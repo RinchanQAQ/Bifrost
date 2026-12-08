@@ -2301,27 +2301,23 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
             "pg",
         )
         .await?;
-        let wrong_pg_node = PgEndpointIdentity::inspect_live(
-            &pg_client,
-            std::time::Duration::from_secs(5),
-            &pg_schema,
-            "other_pg",
-        )
-        .await?;
+        let bound_applier = applier_restarted.clone().with_pg_conflict_source(
+            expected_pg, BTreeMap::from([("accounts".into(), pg_schema.clone())]),
+        )?;
         let proof = PgCommittedConflictProof::inspect_committed_pg(
             &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
         ).await?;
         ensure!(matches!(
-            applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &wrong_pg_node, std::slice::from_ref(&proof)).await,
+            applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, std::slice::from_ref(&proof)).await,
             Err(SyncError::LeaseLost(_))
         ));
         ensure!(matches!(
-            applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 5, &expected_pg, std::slice::from_ref(&proof)).await,
+            bound_applier.complete_handoff_and_mark_ack_ready(&apply_ctx, 5, std::slice::from_ref(&proof)).await,
             Err(SyncError::ConflictPending(_))
         ));
         ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?.is_empty());
-        let final_receipt = applier_restarted
-            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg, &[proof])
+        let final_receipt = bound_applier
+            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof])
             .await?;
         ensure!(final_receipt.ack_ready_event_ids() == [700]);
         ensure!(applier_restarted.event_watermark("pipe-m4").await?.unwrap().event_id_high_watermark == 700);
@@ -2534,7 +2530,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
                 &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
             ).await;
             if both_keys {
-                let receipt = applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg, &[proof?]).await?;
+                let receipt = bound_applier.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof?]).await?;
                 ensure!(receipt.ack_ready_event_ids() == [703]);
                 ensure!(applier_restarted.event_watermark("pipe-m4").await?.unwrap().event_id_high_watermark == 700);
             } else {
@@ -3687,6 +3683,10 @@ async fn p1_4_rejects_proof_from_different_pg_schema_or_database() -> Result<()>
         )
         .await?;
 
+        let applier = applier.with_pg_conflict_source(
+            expected_pg_a, BTreeMap::from([("accounts".into(), pg_schema_a.clone())]),
+        )?;
+
         // Counterexample 1: proof from a second PG schema in the SAME database.
         {
             let pg_tx = pg_a.transaction().await?;
@@ -3713,7 +3713,7 @@ async fn p1_4_rejects_proof_from_different_pg_schema_or_database() -> Result<()>
         .await?;
         ensure!(matches!(
             applier
-                .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg_a, &[proof_b])
+                .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof_b])
                 .await,
             Err(SyncError::ConflictPending(_))
         ));
@@ -3744,12 +3744,32 @@ async fn p1_4_rejects_proof_from_different_pg_schema_or_database() -> Result<()>
         .await?;
         ensure!(matches!(
             applier
-                .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg_a, &[proof_c])
+                .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof_c])
                 .await,
             Err(SyncError::ConflictPending(_))
         ));
 
-        // Verify MySQL rolled back completely on both mismatches: ack_ready=0, handoff_state unchanged, HWM=699.
+        // The managed schema and endpoint are correct, but the audit transaction repaired
+        // the business table in the other schema. The configured business mapping must win.
+        {
+            let pg_tx = pg_a.transaction().await?;
+            pg_tx.execute(
+                &format!(r#"UPDATE "{pg_schema_b}".accounts SET col_b = 'mysql_b' WHERE id = 1"#),
+                &[],
+            ).await?;
+            persist_pg_audit(&pg_tx, &pg_schema_a, handoff).await?;
+            pg_tx.commit().await?;
+        }
+        let wrong_table_proof = PgCommittedConflictProof::inspect_committed_pg(
+            &mut pg_a, &pg_schema_a, handoff, &spec, &audit_key,
+            Some(&PgRepairRowExpectation { pg_business_schema: pg_schema_b.clone(), key: pk_i64(1) }),
+        ).await?;
+        ensure!(matches!(
+            applier.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[wrong_table_proof]).await,
+            Err(SyncError::ConflictPending(_))
+        ));
+
+        // Verify MySQL rolled back completely on all mismatches: ack_ready=0, handoff_state unchanged, HWM=699.
         let mut check_conn = admin.get_conn().await?;
         ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?.is_empty());
         let state_row: Option<(String, u8)> = check_conn
@@ -3787,7 +3807,7 @@ async fn p1_4_rejects_proof_from_different_pg_schema_or_database() -> Result<()>
         )
         .await?;
         let receipt = applier
-            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &expected_pg_a, &[proof_a])
+            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof_a])
             .await?;
         ensure!(receipt.ack_ready_event_ids() == [700]);
         ensure!(applier.event_watermark("pipe-p14").await?.unwrap().event_id_high_watermark == 700);
@@ -3872,25 +3892,25 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
                 pipeline_id: "pipe-leg-a".into(),
                 source_node_id: " pg".into(),
                 target_node_id: "mysql".into(),
-                inbound_source_generation: None,
+                inbound_source_generation: 6,
             },
             LegacyPipelineStateMigration {
                 pipeline_id: "pipe-leg-a".into(),
                 source_node_id: "pg".into(),
                 target_node_id: "mysql\0".into(),
-                inbound_source_generation: None,
+                inbound_source_generation: 6,
             },
             LegacyPipelineStateMigration {
                 pipeline_id: "pipe-leg-a".into(),
                 source_node_id: "pg".into(),
                 target_node_id: "pg".into(),
-                inbound_source_generation: None,
+                inbound_source_generation: 6,
             },
             LegacyPipelineStateMigration {
                 pipeline_id: "pipe-leg-a".into(),
                 source_node_id: "pg".into(),
                 target_node_id: "mysql".into(),
-                inbound_source_generation: Some(0),
+                inbound_source_generation: 0,
             },
         ] {
             ensure!(matches!(
@@ -3902,7 +3922,7 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
             pipeline_id: "pipe-leg-a".into(),
             source_node_id: "pg".into(),
             target_node_id: "mysql".into(),
-            inbound_source_generation: None,
+            inbound_source_generation: 6,
         };
         ensure!(matches!(
             mgr.migrate_legacy_pipeline_state(&[dup_a.clone(), dup_a.clone()]).await,
@@ -3915,24 +3935,12 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
             Err(SyncError::SchemaMismatch(_))
         ));
 
-        //    (c) effective source_generation == 0 ('pipe-leg-b' has row.source_generation=0 and None override)
-        let bad_gen_b = LegacyPipelineStateMigration {
-            pipeline_id: "pipe-leg-b".into(),
-            source_node_id: "pg".into(),
-            target_node_id: "mysql".into(),
-            inbound_source_generation: None,
-        };
-        ensure!(matches!(
-            mgr.migrate_legacy_pipeline_state(&[dup_a.clone(), bad_gen_b]).await,
-            Err(SyncError::SchemaMismatch(_))
-        ));
-
-        //    (d) pre-existing staging/backup table fails closed without modifying anything.
+        //    (c) pre-existing staging/backup table fails closed without modifying anything.
         let valid_b = LegacyPipelineStateMigration {
             pipeline_id: "pipe-leg-b".into(),
             source_node_id: "pg_b".into(),
             target_node_id: "mysql".into(),
-            inbound_source_generation: Some(9),
+            inbound_source_generation: 9,
         };
         db.exec_ddl("CREATE TABLE `sync_pipeline_state__n3_new` (id INT PRIMARY KEY) ENGINE=InnoDB")
             .await?;
@@ -3976,7 +3984,7 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
             .context("migrated pipe-leg-a")?;
         ensure!(
             row_a.target_node_id == "mysql"
-                && row_a.source_generation == 4
+                && row_a.source_generation == 6
                 && row_a.lease_epoch == 7
                 && row_a.fence_seq == 12
                 && row_a.event_id_high_watermark == 0
@@ -4005,7 +4013,7 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
                 pipeline_id: "pipe-leg-a".into(),
                 source_node_id: "pg".into(),
                 target_node_id: "other_mysql".into(),
-                inbound_source_generation: None,
+                inbound_source_generation: 6,
             }])
             .await,
             Err(SyncError::SchemaMismatch(_))
@@ -4031,7 +4039,7 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
         let scope = EventScope {
             pipeline_id: "pipe-leg-a".into(),
             source_node_id: "pg".into(),
-            source_generation: 4,
+            source_generation: 6,
         };
         let next_epoch = applier.advance_lease_epoch(&scope, "holder-migrated").await?;
         ensure!(next_epoch == LeaseEpoch(8));
@@ -4041,7 +4049,7 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
         };
         let ev = OutboxEvent {
             event_id: 55,
-            source_generation: 4,
+            source_generation: 6,
             origin_node_id: None,
             table_name: "items".into(),
             op_type: OpType::Insert,
@@ -4085,6 +4093,26 @@ async fn p1_1_legacy_4col_pipeline_state_migration_and_counterexamples() -> Resu
                 .event_id_high_watermark
                 == 55
         );
+
+        let latest_a = mgr.read_pipeline_state("pipe-leg-a", "pg").await?.unwrap();
+        ensure!(latest_a.lease_epoch == 8);
+        ensure!(matches!(
+            mgr.rollback_legacy_pipeline_state(&BTreeMap::from([("pipe-leg-a".into(), 5)])).await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        let local_generations = BTreeMap::from([("pipe-leg-a".into(), 5), ("pipe-leg-b".into(), 7)]);
+        ensure!(mgr.rollback_legacy_pipeline_state(&local_generations).await? == 2);
+        let legacy: Vec<(String, u64, u64, u64)> = conn.query(
+            "SELECT pipeline_id, source_generation, lease_epoch, fence_seq FROM sync_pipeline_state ORDER BY pipeline_id",
+        ).await?;
+        ensure!(legacy == vec![
+            ("pipe-leg-a".into(), 5, latest_a.lease_epoch, latest_a.fence_seq),
+            ("pipe-leg-b".into(), 7, 2, 5),
+        ]);
+        let archived: Option<(u64, u64)> = conn.query_first(
+            "SELECT source_generation, event_id_high_watermark FROM sync_pipeline_state__n3_rollback WHERE pipeline_id = 'pipe-leg-a'",
+        ).await?;
+        ensure!(archived == Some((6, 55)));
 
         drop(conn);
         connector.close().await?;

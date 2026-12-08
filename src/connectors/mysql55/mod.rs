@@ -239,17 +239,24 @@ impl MySql55Connector {
             binding.require_read_pool(self.instance_id)?;
             binding.require_pipeline(&context.scope.pipeline_id)?;
         }
-        if config
+        let capture_peer = config
             .installed_captures()
-            .any(|installed| installed.scope().pipeline_id != context.scope.pipeline_id)
-        {
+            .next()
+            .map(|capture| capture.capture().peer_node_id.clone());
+        if config.installed_captures().any(|capture| {
+            capture.scope() != &context.scope
+                || Some(&capture.capture().peer_node_id) != capture_peer.as_ref()
+        }) {
             return Err(SyncError::ConfigurationError(
-                "installed capture belongs to another pipeline than the source reader".into(),
+                "installed captures must match the source reader scope and share a peer".into(),
             ));
         }
         let mut acker = AckerConfig::new(context)?
             .with_schema(&config.schema_name)
             .with_lock_name(lease.lock_name());
+        if let Some(peer) = capture_peer {
+            acker = acker.with_expected_peer_node_id(peer);
+        }
         acker.outbox_table.clone_from(&config.outbox_table);
         acker.meta_table.clone_from(&config.outbox_meta_table);
         acker.validate()?;

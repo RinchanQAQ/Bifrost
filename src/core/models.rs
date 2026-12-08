@@ -1155,12 +1155,20 @@ impl TargetCleanupBinding {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MySqlCleanupEndpoints {
+    pub(crate) source: TargetCleanupBinding,
+    pub(crate) target: TargetCleanupBinding,
+    pub(crate) bidirectional: bool,
+}
+
 /// Exact cleanup candidates with existing source ACK records under the active lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AckedEvents {
     context: ApplyContext,
     retention_days: u32,
     event_ids: Vec<u64>,
+    mysql_cleanup_endpoints: Option<MySqlCleanupEndpoints>,
 }
 
 impl AckedEvents {
@@ -1184,6 +1192,36 @@ impl AckedEvents {
             context,
             retention_days,
             event_ids,
+            mysql_cleanup_endpoints: None,
+        })
+    }
+
+    pub(crate) fn bind_mysql_cleanup(
+        mut self,
+        source: TargetCleanupBinding,
+        target: TargetCleanupBinding,
+        bidirectional: bool,
+    ) -> SyncResult<Self> {
+        if source.target_node_id() != self.context.scope.source_node_id
+            || source.target_node_id() == target.target_node_id()
+        {
+            return Err(SyncError::LeaseLost(
+                "invalid MySQL cleanup direction".into(),
+            ));
+        }
+        self.mysql_cleanup_endpoints = Some(MySqlCleanupEndpoints {
+            source,
+            target,
+            bidirectional,
+        });
+        Ok(self)
+    }
+
+    pub(crate) fn mysql_cleanup_endpoints(&self) -> SyncResult<&MySqlCleanupEndpoints> {
+        self.mysql_cleanup_endpoints.as_ref().ok_or_else(|| {
+            SyncError::LeaseLost(
+                "MySQL ACK candidates lack live source and configured target bindings".into(),
+            )
         })
     }
 

@@ -1634,7 +1634,9 @@ async fn validate_reader_output(
     ));
     let acker = MySql55Acker::from_conn(
         target.get_conn().await?,
-        AckerConfig::new(context.apply_context().clone())?.with_schema(pipeline_schema),
+        AckerConfig::new(context.apply_context().clone())?
+            .with_schema(pipeline_schema)
+            .with_expected_peer_node_id(context.target_node_id()),
     )?;
     let unguarded_ack = acker.ack_events(&one_way).await;
     ensure!(
@@ -2167,43 +2169,13 @@ async fn verify_outbox_state_machine(
                 .await?;
         let mut purge_mysql_conn = connector.get_conn().await?;
 
-        // Real PG cleanup on the primary schema produces a genuine sealed CleanedEvents.
-        let cleaned_ok = pg_applier_ok
-            .purge_applied_with_mysql_source(
-                &context,
-                &mut purge_mysql_conn,
-                mysql_cfg,
-                &mysql_ep,
-                None,
-                &selected,
-            )
-            .await?;
-
-        // Counterexample 1: unbound MySql55SourceReader / MySql55Acker MUST fail closed with 0 rows deleted!
-        let unbound_err = source.purge_acked(&cleaned_ok).await;
-        ensure!(
-            matches!(unbound_err, Err(SyncError::LeaseLost(_))),
-            "unbound purge_acked must fail closed, got {unbound_err:?}"
-        );
-        let remaining_before: Option<u64> = writer
-            .exec_first(
-                "SELECT COUNT(*) FROM sync_outbox WHERE id = ?",
-                (events[0].event_id,),
-            )
-            .await?;
-        ensure!(remaining_before == Some(1));
-
-        // Counterexample 2: CleanedEvents from a DIFFERENT PG schema MUST fail closed on a bound acker with 0 rows deleted!
-        let cleaned_wrong = pg_applier_wrong
-            .purge_applied_with_mysql_source(
-                &context,
-                &mut purge_mysql_conn,
-                mysql_cfg,
-                &mysql_ep,
-                None,
-                &selected,
-            )
-            .await?;
+        // An unbound candidate cannot authorize even the configured PG target.
+        ensure!(matches!(
+            pg_applier_ok.purge_applied_with_mysql_source(
+                &context, &mut purge_mysql_conn, mysql_cfg, &mysql_ep, None, &selected,
+            ).await,
+            Err(SyncError::LeaseLost(_))
+        ));
 
         drop(writer);
         source.release().await?;
@@ -2218,44 +2190,32 @@ async fn verify_outbox_state_machine(
             )
             .await?
             .with_target_cleanup_binding(pg_ep_ok.cleanup_binding()?);
-
-        let wrong_schema_err = bound_source.purge_acked(&cleaned_wrong).await;
-        ensure!(
-            matches!(wrong_schema_err, Err(SyncError::LeaseLost(_))),
-            "wrong-PG-schema CleanedEvents must fail closed, got {wrong_schema_err:?}"
-        );
-
-        let mut writer2 = connector.get_conn().await?;
-        let still_present: Option<u64> = writer2
-            .exec_first(
-                "SELECT COUNT(*) FROM sync_outbox WHERE id = ?",
-                (events[0].event_id,),
-            )
-            .await?;
-        ensure!(still_present == Some(1));
-
-        // Re-seed events[0] in pg_schema_ok (consumed during unbound test) and execute real end-to-end cleanup!
-        {
-            let applied_q = quote_qualified_pg_table(&pg_schema_ok, PG_APPLIED_EVENTS_TABLE)?;
-            let c = pg_ok.pool().get_client_with_reconnect().await?;
-            c.execute(
-                &format!(
-                    "INSERT INTO {applied_q} \
-                     (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \
-                      \"table_name\", \"write_committed\", \"ack_ready\") \
-                     VALUES ($1, $2, $3::text::numeric, $4::text::numeric, 'items', TRUE, 1)"
-                ),
-                &[
-                    &scope.pipeline_id,
-                    &scope.source_node_id,
-                    &scope.source_generation.to_string(),
-                    &events[0].event_id.to_string(),
-                ],
-            )
-            .await?;
-        }
         let selected_2 = bound_source.list_purge_candidates(&context, 7, 100).await?;
         ensure!(selected_2.event_ids() == [events[0].event_id]);
+
+        ensure!(matches!(
+            pg_applier_wrong.purge_applied_with_mysql_source(
+                &context, &mut purge_mysql_conn, mysql_cfg, &mysql_ep, None, &selected_2,
+            ).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        for (pg, schema) in [(&pg_ok, &pg_schema_ok), (&pg_wrong, &pg_schema_wrong)] {
+            let applied = quote_qualified_pg_table(schema, PG_APPLIED_EVENTS_TABLE)?;
+            let c = pg.pool().get_client_with_reconnect().await?;
+            let count: i64 = c.query_one(
+                &format!("SELECT COUNT(*) FROM {applied} WHERE event_id = $1::text::numeric"),
+                &[&events[0].event_id.to_string()],
+            ).await?.get(0);
+            ensure!(count == 1, "PG dedup state must survive a rejected cleanup");
+        }
+
+        let mut writer2 = connector.get_conn().await?;
+        let still_present: Option<u64> = writer2.exec_first(
+            "SELECT COUNT(*) FROM sync_outbox WHERE id = ?",
+            (events[0].event_id,),
+        ).await?;
+        ensure!(still_present == Some(1));
+
         let cleaned_2 = pg_applier_ok
             .purge_applied_with_mysql_source(
                 &context,
@@ -4860,6 +4820,9 @@ async fn p1_2_acker_origin_identity_audit_real_db_counterexamples() -> Result<()
             (12, None),
             (13, Some("foreign_node")),
             (14, Some("mysql_src")),
+            (15, Some("mysql_src")),
+            (16, Some("mysql_src")),
+            (17, Some("mysql_src")),
         ] {
             db.admin
                 .exec_drop(
@@ -5008,6 +4971,7 @@ async fn p1_2_acker_origin_identity_audit_real_db_counterexamples() -> Result<()
 
         let acker_cfg = AckerConfig::new(apply_ctx.clone())?
             .with_schema(&db.schema)
+            .with_expected_peer_node_id("pg_tgt")
             .with_target_cleanup_binding(pg_endpoint.cleanup_binding()?);
         let acker = MySql55Acker::from_conn(connector.get_conn().await?, acker_cfg)?;
 
@@ -5049,6 +5013,24 @@ async fn p1_2_acker_origin_identity_audit_real_db_counterexamples() -> Result<()
             .query_first("SELECT high_water_mark FROM sync_outbox_meta WHERE id = 1")
             .await?;
         ensure!(hwm_before == Some(10));
+
+        db.admin.query_drop("UPDATE sync_outbox SET peer_node_id = 'other_pg' WHERE id = 15").await?;
+        db.admin.query_drop("UPDATE sync_outbox SET capture_generation = 6 WHERE id = 16").await?;
+        db.admin.query_drop("UPDATE sync_outbox SET status = 3 WHERE id = 17").await?;
+        for id in [15_u64, 16, 17, 18] {
+            let committed = build_real_guarded_committed(id).await?;
+            let rejected = acker.ack_events(&committed).await;
+            ensure!(matches!(rejected, Err(SyncError::InvalidEventOrigin(_))) && id <= 16
+                || matches!(rejected, Err(SyncError::LeaseLost(_))) && id >= 17);
+        }
+        let states: Vec<(u64, u8)> = db.admin.query(
+            "SELECT id, status FROM sync_outbox WHERE id BETWEEN 15 AND 18 ORDER BY id"
+        ).await?;
+        ensure!(states == [(15, 0), (16, 0), (17, 3)]);
+        let unchanged_hwm: Option<u64> = db.admin.query_first(
+            "SELECT high_water_mark FROM sync_outbox_meta WHERE id = 1"
+        ).await?;
+        ensure!(unchanged_hwm == Some(10));
 
         // Valid origin row 14 succeeds and advances HWM to 14.
         let valid_committed = build_real_guarded_committed(14).await?;

@@ -27,6 +27,7 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn as MySqlConn, Params as MySqlParams, Row as MySqlRow, Value as MySqlValue};
 use tokio::sync::Mutex;
 
+use crate::connectors::postgres::MySqlEndpointIdentity;
 use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::models::{
     AckedEvents, ApplyContext, CleanedEvents, CommittedEvents, EventIdentity, EventScope,
@@ -199,8 +200,22 @@ impl From<SqlParam> for MySqlValue {
 pub struct OutboxRowIdentityAudit {
     pub has_origin_column: bool,
     pub matched_rows: u64,
+    pub ackable_rows: usize,
+    pub pending_rows: u64,
+    pub mismatched_route_rows: u64,
     pub invalid_origin_rows: u64,
     pub mismatched_origin_rows: u64,
+}
+
+impl OutboxRowIdentityAudit {
+    fn record_status(&mut self, status: u8) {
+        if status == OutboxStatus::Pending.as_u8() {
+            self.pending_rows += 1;
+            self.ackable_rows += 1;
+        } else if status == OutboxStatus::Acked.as_u8() {
+            self.ackable_rows += 1;
+        }
+    }
 }
 
 /// Low-level MySQL session abstraction used by [`MySql55Acker`].
@@ -236,6 +251,17 @@ pub trait OutboxSession: Send {
     /// Queries an optional `BIGINT UNSIGNED` scalar (e.g. `SELECT MAX(id) FROM sync_outbox`).
     async fn query_opt_u64(&mut self, sql: &str, params: Vec<SqlParam>) -> SyncResult<Option<u64>>;
 
+    /// Reads the live connection and managed schema bound to cleanup candidates.
+    async fn inspect_cleanup_source(
+        &mut self,
+        _schema: Option<&str>,
+        _source_node_id: &str,
+    ) -> SyncResult<TargetCleanupBinding> {
+        Err(SyncError::LeaseLost(
+            "session cannot prove MySQL cleanup identity".into(),
+        ))
+    }
+
     /// Inspects whether `origin_node_id` exists on `outbox_table` and, when present and `ids` is
     /// non-empty, locks matching rows (`FOR UPDATE`) and classifies each row's `origin_node_id`
     /// against `expected_source_node_id` using strict SPEC §4.2 #3 validation.
@@ -245,7 +271,8 @@ pub trait OutboxSession: Send {
         outbox_table: &str,
         qualified_outbox_table: &str,
         ids: &[u64],
-        expected_source_node_id: &str,
+        scope: &EventScope,
+        expected_peer: Option<&str>,
     ) -> SyncResult<OutboxRowIdentityAudit>;
 }
 
@@ -365,13 +392,38 @@ impl OutboxSession for MySqlConn {
         Ok(value)
     }
 
+    async fn inspect_cleanup_source(
+        &mut self,
+        schema: Option<&str>,
+        source_node_id: &str,
+    ) -> SyncResult<TargetCleanupBinding> {
+        let (database, server_id): (Option<String>, u64) = self
+            .query_first("SELECT DATABASE(), CAST(@@GLOBAL.server_id AS UNSIGNED)")
+            .await
+            .map_err(|e| map_mysql_error("inspect MySQL cleanup source", e))?
+            .ok_or_else(|| SyncError::LeaseLost("missing MySQL cleanup source identity".into()))?;
+        let database = database.ok_or_else(|| {
+            SyncError::LeaseLost("MySQL cleanup source has no default database".into())
+        })?;
+        MySqlEndpointIdentity::from_live_tx(
+            server_id,
+            self.opts().ip_or_hostname().to_owned(),
+            self.opts().tcp_port(),
+            database.clone(),
+            schema.unwrap_or(&database).to_owned(),
+            source_node_id.to_owned(),
+        )?
+        .cleanup_binding()
+    }
+
     async fn audit_outbox_identities(
         &mut self,
         schema: Option<&str>,
         outbox_table: &str,
         qualified_outbox_table: &str,
         ids: &[u64],
-        expected_source_node_id: &str,
+        scope: &EventScope,
+        expected_peer: Option<&str>,
     ) -> SyncResult<OutboxRowIdentityAudit> {
         // Resolve the Outbox exactly as the server does: identifier case rules come from
         // lower_case_table_names; anything else, or an unresolvable table, fails closed.
@@ -389,19 +441,32 @@ impl OutboxSession for MySqlConn {
                 "cannot resolve the Outbox schema to audit outbox identities".into(),
             ));
         };
-        let candidates: Vec<(String, String)> = self
+        // Hold a metadata lock before inspecting the transactional engine and route columns.
+        self.query_drop(format!("SELECT id FROM {qualified_outbox_table} LIMIT 0"))
+            .await
+            .map_err(|e| map_mysql_error("lock outbox metadata", e))?;
+        let candidates: Vec<(String, String, Option<String>, String)> = self
             .exec(
-                "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES \
+                "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES \
                  WHERE LOWER(TABLE_SCHEMA) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)",
                 (&schema, outbox_table),
             )
             .await
             .map_err(|e| map_mysql_error("resolve Outbox table", e))?;
         let mut resolved = Vec::new();
-        for (stored_schema, stored_table) in candidates {
+        for (stored_schema, stored_table, engine, table_type) in candidates {
             if mysql_identifier_eq(&stored_schema, &schema, lower_case_table_names)?
                 && mysql_identifier_eq(&stored_table, outbox_table, lower_case_table_names)?
             {
+                if !engine
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("InnoDB"))
+                    || table_type != "BASE TABLE"
+                {
+                    return Err(SyncError::SchemaMismatch(
+                        "MySQL outbox audit requires an InnoDB base table".into(),
+                    ));
+                }
                 resolved.push((stored_schema, stored_table));
             }
         }
@@ -425,14 +490,24 @@ impl OutboxSession for MySqlConn {
             has_origin_column,
             ..Default::default()
         };
-        if !has_origin_column || ids.is_empty() {
+        if has_origin_column != expected_peer.is_some() {
+            return Err(SyncError::SchemaMismatch(
+                "MySQL outbox route columns disagree with the configured source capture".into(),
+            ));
+        }
+        if ids.is_empty() {
             return Ok(audit);
         }
+        let route_columns = if has_origin_column {
+            ", origin_node_id, peer_node_id, capture_generation"
+        } else {
+            ""
+        };
         let placeholders = build_placeholders(ids.len());
         let rows: Vec<MySqlRow> = self
             .exec(
                 format!(
-                    "SELECT `id`, `origin_node_id` FROM {qualified_outbox_table} \
+                    "SELECT `status`{route_columns} FROM {qualified_outbox_table} \
                      WHERE `id` IN ({placeholders}) FOR UPDATE"
                 ),
                 MySqlParams::Positional(ids.iter().copied().map(MySqlValue::from).collect()),
@@ -440,11 +515,24 @@ impl OutboxSession for MySqlConn {
             .await
             .map_err(|e| map_mysql_error("audit outbox row identities", e))?;
         for mut row in rows {
-            let _id: u64 = row.take(0).ok_or_else(|| {
-                SyncError::DataConversionError(
-                    "expected BIGINT UNSIGNED id column in outbox audit".into(),
-                )
-            })?;
+            let status = row
+                .take_opt::<u8, _>(0)
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    SyncError::DataConversionError(
+                        "invalid status column in MySQL outbox audit".into(),
+                    )
+                })?;
+            audit.record_status(status);
+            let Some(expected_peer) = expected_peer else {
+                continue;
+            };
+            let peer = row.take_opt::<String, _>(2).and_then(Result::ok);
+            let generation = row.take_opt::<u64, _>(3).and_then(Result::ok);
+            if peer.as_deref() != Some(expected_peer) || generation != Some(scope.source_generation)
+            {
+                audit.mismatched_route_rows += 1;
+            }
             let origin_opt: Option<String> = match row.take_opt::<Option<String>, _>(1) {
                 Some(Ok(v)) => v,
                 Some(Err(_)) => {
@@ -459,7 +547,7 @@ impl OutboxSession for MySqlConn {
             };
             match origin_opt {
                 Some(origin) if is_valid_node_id(&origin) => {
-                    if origin == expected_source_node_id {
+                    if origin == scope.source_node_id {
                         audit.matched_rows += 1;
                     } else {
                         audit.mismatched_origin_rows += 1;
@@ -511,6 +599,7 @@ pub struct AckerConfig {
     pub max_in_batch_size: usize,
     /// Verified live target endpoint binding required by GAP-04 `purge_acked`.
     pub target_cleanup_binding: Option<TargetCleanupBinding>,
+    expected_peer_node_id: Option<String>,
 }
 
 impl AckerConfig {
@@ -525,6 +614,7 @@ impl AckerConfig {
             max_error_bytes: DEFAULT_MAX_ERROR_BYTES,
             max_in_batch_size: DEFAULT_MAX_IN_BATCH_SIZE,
             target_cleanup_binding: None,
+            expected_peer_node_id: None,
         };
         config.validate()?;
         Ok(config)
@@ -554,6 +644,12 @@ impl AckerConfig {
         self
     }
 
+    /// Sets the peer configured for this bidirectional capture.
+    pub fn with_expected_peer_node_id(mut self, peer_node_id: impl Into<String>) -> Self {
+        self.expected_peer_node_id = Some(peer_node_id.into());
+        self
+    }
+
     /// Binds this acker to a verified live target endpoint for GAP-04 `purge_acked`.
     pub fn with_target_cleanup_binding(mut self, binding: TargetCleanupBinding) -> Self {
         self.target_cleanup_binding = Some(binding);
@@ -580,6 +676,20 @@ impl AckerConfig {
         }
         if let Some(schema) = self.schema_name.as_deref() {
             validate_mysql_identifier(schema)?;
+        }
+        if let Some(peer) = self.expected_peer_node_id.as_deref() {
+            super::validate_link_node_ids(
+                &self.active_context.scope.source_node_id,
+                peer,
+                SyncError::ConfigurationError,
+            )?;
+            if let Some(target) = &self.target_cleanup_binding
+                && target.target_node_id() != peer
+            {
+                return Err(SyncError::ConfigurationError(
+                    "cleanup target must match the configured MySQL capture peer".into(),
+                ));
+            }
         }
         validate_mysql_identifier(&self.outbox_table)?;
         validate_mysql_identifier(&self.meta_table)?;
@@ -683,6 +793,7 @@ impl<S: OutboxSession> MySql55Acker<S> {
 
             // Persist node identity verification on every row before any mutation (P1-2).
             let mut has_origin_column = false;
+            let mut expected_updates = 0;
             for chunk in ids.chunks(self.config.max_in_batch_size) {
                 let audit = session
                     .audit_outbox_identities(
@@ -690,18 +801,18 @@ impl<S: OutboxSession> MySql55Acker<S> {
                         &self.config.outbox_table,
                         &self.outbox_table_sql,
                         chunk,
-                        &context.scope.source_node_id,
+                        &context.scope,
+                        self.config.expected_peer_node_id.as_deref(),
                     )
                     .await?;
                 if audit.has_origin_column {
                     has_origin_column = true;
-                    if audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0 {
-                        return Err(SyncError::InvalidEventOrigin(format!(
-                            "refusing to ACK outbox rows with {} invalid and {} mismatched origin_node_id(s) (expected {:?})",
-                            audit.invalid_origin_rows,
-                            audit.mismatched_origin_rows,
-                            context.scope.source_node_id
-                        )));
+                    if audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0
+                        || audit.mismatched_route_rows > 0
+                    {
+                        return Err(SyncError::InvalidEventOrigin(
+                            "refusing to ACK outbox rows outside the active route or generation".into()
+                        ));
                     }
                     // A bidirectional event may be ACKed only with the receipt of the committed guarded
                     // target transaction that wrote it (decided from the stored rows, not the caller).
@@ -712,6 +823,12 @@ impl<S: OutboxSession> MySql55Acker<S> {
                         )));
                     }
                 }
+                if audit.ackable_rows != chunk.len() {
+                    return Err(SyncError::LeaseLost(
+                        "MySQL ACK requires every requested event to exist and be pending or already ACKed".into(),
+                    ));
+                }
+                expected_updates += audit.pending_rows;
             }
 
             let mut newly_acked = 0u64;
@@ -732,6 +849,12 @@ impl<S: OutboxSession> MySql55Acker<S> {
                     params.push(SqlParam::Str(context.scope.source_node_id.clone()));
                 }
                 newly_acked = newly_acked.saturating_add(session.exec_dml(&sql, params).await?);
+            }
+
+            if newly_acked != expected_updates {
+                return Err(SyncError::LeaseLost(
+                    "locked MySQL ACK set changed before update".into(),
+                ));
             }
 
             let new_high_water_mark = meta.high_water_mark.max(batch_max_id);
@@ -796,11 +919,14 @@ impl<S: OutboxSession> MySql55Acker<S> {
                     &self.config.outbox_table,
                     &self.outbox_table_sql,
                     &[event.event_id],
-                    &context.scope.source_node_id,
+                    &context.scope,
+                    self.config.expected_peer_node_id.as_deref(),
                 )
                 .await?;
             if audit.has_origin_column
-                && (audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0)
+                && (audit.invalid_origin_rows > 0
+                    || audit.mismatched_origin_rows > 0
+                    || audit.mismatched_route_rows > 0)
             {
                 return Err(SyncError::InvalidEventOrigin(format!(
                     "refusing retry for event {} with invalid/mismatched origin_node_id (expected {:?})",
@@ -894,8 +1020,21 @@ impl<S: OutboxSession> MySql55Acker<S> {
             let meta = self.lock_and_verify_meta(&mut *session, context).await?;
             let max_id = self.verify_sentinel_continuity(&mut *session, meta).await?;
 
+            let endpoints = if let Some(target) = &self.config.target_cleanup_binding {
+                Some((
+                    self.inspect_cleanup_source(&mut *session, context).await?,
+                    target.clone(),
+                ))
+            } else {
+                None
+            };
             if limit == 0 || max_id.is_none() {
-                return AckedEvents::new(context.clone(), retention_days, Vec::new());
+                let acked = AckedEvents::new(context.clone(), retention_days, Vec::new())?;
+                return bind_cleanup_endpoints(
+                    acked,
+                    endpoints,
+                    self.config.expected_peer_node_id.is_some(),
+                );
             }
 
             let audit = session
@@ -904,7 +1043,8 @@ impl<S: OutboxSession> MySql55Acker<S> {
                     &self.config.outbox_table,
                     &self.outbox_table_sql,
                     &[],
-                    &context.scope.source_node_id,
+                    &context.scope,
+                    self.config.expected_peer_node_id.as_deref(),
                 )
                 .await?;
             let limit_u64 = u64::try_from(limit).map_err(|_| {
@@ -916,6 +1056,10 @@ impl<S: OutboxSession> MySql55Acker<S> {
                     vec![
                         SqlParam::U32(retention_days),
                         SqlParam::Str(context.scope.source_node_id.clone()),
+                        SqlParam::Str(self.config.expected_peer_node_id.clone().ok_or_else(
+                            || SyncError::LeaseLost("missing MySQL cleanup peer".into()),
+                        )?),
+                        SqlParam::U64(context.scope.source_generation),
                         SqlParam::U64(limit_u64),
                     ],
                 )
@@ -926,7 +1070,11 @@ impl<S: OutboxSession> MySql55Acker<S> {
                 )
             };
             let ids = session.query_u64_column(&sql, params).await?;
-            AckedEvents::new(context.clone(), retention_days, ids)
+            bind_cleanup_endpoints(
+                AckedEvents::new(context.clone(), retention_days, ids)?,
+                endpoints,
+                self.config.expected_peer_node_id.is_some(),
+            )
         }
         .await;
 
@@ -953,7 +1101,10 @@ impl<S: OutboxSession> MySql55Acker<S> {
 
         self.validate_apply_context(context)?;
         let active = &self.config.active_context;
-        if !binding.matches_cleaned(cleaned)
+        let endpoints = acked.mysql_cleanup_endpoints()?;
+        if &endpoints.target != binding
+            || endpoints.bidirectional != self.config.expected_peer_node_id.is_some()
+            || !binding.matches_cleaned(cleaned)
             || cleaned.target_lease_epoch() != active.lease_epoch.0
             || cleaned.target_node_id() == active.scope.source_node_id
         {
@@ -974,6 +1125,9 @@ impl<S: OutboxSession> MySql55Acker<S> {
 
         let tx_result = async {
             let meta = self.lock_and_verify_meta(&mut *session, context).await?;
+            if self.inspect_cleanup_source(&mut *session, context).await? != endpoints.source {
+                return Err(SyncError::LeaseLost("MySQL cleanup receipt belongs to a different source".into()));
+            }
             let max_id = self.verify_sentinel_continuity(&mut *session, meta).await?;
 
             if ids.is_empty() || max_id.is_none() {
@@ -988,12 +1142,15 @@ impl<S: OutboxSession> MySql55Acker<S> {
                         &self.config.outbox_table,
                         &self.outbox_table_sql,
                         chunk,
-                        &context.scope.source_node_id,
+                        &context.scope,
+                        self.config.expected_peer_node_id.as_deref(),
                     )
                     .await?;
                 if audit.has_origin_column {
                     has_origin_column = true;
-                    if audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0 {
+                    if audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0
+                        || audit.mismatched_route_rows > 0
+                    {
                         return Err(SyncError::InvalidEventOrigin(format!(
                             "refusing to purge outbox rows with {} invalid and {} mismatched origin_node_id(s) (expected {:?})",
                             audit.invalid_origin_rows,
@@ -1032,6 +1189,27 @@ impl<S: OutboxSession> MySql55Acker<S> {
         finish_tx(&mut *session, tx_result).await
     }
 
+    async fn inspect_cleanup_source(
+        &self,
+        session: &mut S,
+        context: &ApplyContext,
+    ) -> SyncResult<TargetCleanupBinding> {
+        if self.config.outbox_table != DEFAULT_OUTBOX_TABLE
+            || self.config.meta_table != DEFAULT_OUTBOX_META_TABLE
+        {
+            return Err(SyncError::LeaseLost(
+                "coordinated cleanup requires the canonical MySQL outbox and metadata tables"
+                    .into(),
+            ));
+        }
+        session
+            .inspect_cleanup_source(
+                self.config.schema_name.as_deref(),
+                &context.scope.source_node_id,
+            )
+            .await
+    }
+
     async fn transition_pending_status(
         &self,
         context: &ApplyContext,
@@ -1061,11 +1239,14 @@ impl<S: OutboxSession> MySql55Acker<S> {
                     &self.config.outbox_table,
                     &self.outbox_table_sql,
                     &[event.event_id],
-                    &context.scope.source_node_id,
+                    &context.scope,
+                    self.config.expected_peer_node_id.as_deref(),
                 )
                 .await?;
             if audit.has_origin_column
-                && (audit.invalid_origin_rows > 0 || audit.mismatched_origin_rows > 0)
+                && (audit.invalid_origin_rows > 0
+                    || audit.mismatched_origin_rows > 0
+                    || audit.mismatched_route_rows > 0)
             {
                 return Err(SyncError::InvalidEventOrigin(format!(
                     "refusing status transition to {} for event {} with invalid/mismatched origin_node_id (expected {:?})",
@@ -1315,6 +1496,17 @@ fn validate_optional_unique_ids(ids: &[u64]) -> SyncResult<()> {
     Ok(())
 }
 
+fn bind_cleanup_endpoints(
+    acked: AckedEvents,
+    endpoints: Option<(TargetCleanupBinding, TargetCleanupBinding)>,
+    bidirectional: bool,
+) -> SyncResult<AckedEvents> {
+    match endpoints {
+        Some((source, target)) => acked.bind_mysql_cleanup(source, target, bidirectional),
+        None => Ok(acked),
+    }
+}
+
 fn validate_retention_days(retention_days: u32) -> SyncResult<()> {
     if retention_days > MAX_RETENTION_DAYS {
         return Err(SyncError::ConfigurationError(format!(
@@ -1490,6 +1682,7 @@ pub fn build_list_purge_candidates_with_origin_sql(qualified_outbox_table: &str)
            AND `o`.`acked_at` IS NOT NULL \
            AND `o`.`acked_at` <= DATE_SUB(NOW(), INTERVAL ? DAY) \
            AND BINARY `o`.`origin_node_id` = BINARY ? \
+           AND BINARY `o`.`peer_node_id` = BINARY ? AND `o`.`capture_generation` = ? \
          ORDER BY `o`.`acked_at` ASC, `o`.`id` ASC \
          LIMIT ?"
     )
@@ -2216,6 +2409,8 @@ mod tests {
                     let [
                         SqlParam::U32(retention_days),
                         SqlParam::Str(origin),
+                        SqlParam::Str(_peer),
+                        SqlParam::U64(_generation),
                         SqlParam::U64(limit),
                     ] = params.as_slice()
                     else {
@@ -2286,13 +2481,22 @@ mod tests {
             Ok(self.active_state().outbox.keys().next_back().copied())
         }
 
+        async fn inspect_cleanup_source(
+            &mut self,
+            _schema: Option<&str>,
+            source_node_id: &str,
+        ) -> SyncResult<TargetCleanupBinding> {
+            Ok(test_binding(source_node_id, [0x93; 32]))
+        }
+
         async fn audit_outbox_identities(
             &mut self,
             _schema: Option<&str>,
             _outbox_table: &str,
             qualified_outbox_table: &str,
             ids: &[u64],
-            expected_source_node_id: &str,
+            scope: &EventScope,
+            _expected_peer: Option<&str>,
         ) -> SyncResult<OutboxRowIdentityAudit> {
             self.recorded.push(RecordedQuery {
                 sql: format!("AUDIT identities FROM {qualified_outbox_table}"),
@@ -2302,15 +2506,16 @@ mod tests {
                 has_origin_column: self.has_origin_column,
                 ..Default::default()
             };
-            if !self.has_origin_column || ids.is_empty() {
-                return Ok(audit);
-            }
             let state = self.active_state();
             for id in ids {
                 if let Some(row) = state.outbox.get(id) {
+                    audit.record_status(row.status.as_u8());
+                    if !self.has_origin_column {
+                        continue;
+                    }
                     match row.origin_node_id.as_deref() {
                         Some(origin) if is_valid_node_id(origin) => {
-                            if origin == expected_source_node_id {
+                            if origin == scope.source_node_id {
                                 audit.matched_rows += 1;
                             } else {
                                 audit.mismatched_origin_rows += 1;
@@ -2384,8 +2589,18 @@ mod tests {
         lease_epoch: u64,
         fence_seq: u64,
     ) -> CleanedEvents {
+        let acked = acked
+            .clone()
+            .bind_mysql_cleanup(
+                test_binding(&acked.context().scope.source_node_id, [0x93; 32]),
+                test_binding(target_node_id, fp),
+                acked
+                    .mysql_cleanup_endpoints()
+                    .is_ok_and(|binding| binding.bidirectional),
+            )
+            .unwrap();
         CleanedEvents::from_committed_target_cleanup(
-            acked,
+            &acked,
             CommittedTargetCleanupProof {
                 target_node_id: target_node_id.into(),
                 target_endpoint_fingerprint: fp,
@@ -2584,6 +2799,7 @@ mod tests {
         let session = Arc::new(Mutex::new(fake));
         let config = AckerConfig::new(ctx.clone())
             .unwrap()
+            .with_expected_peer_node_id("pg_target")
             .with_lock_name("bifrost:v1:mysql-to-pg");
         let acker = MySql55Acker::with_session(Arc::clone(&session), config).unwrap();
 
@@ -2656,6 +2872,7 @@ mod tests {
         let fp = [0xC1; 32];
         let config = AckerConfig::new(ctx.clone())
             .unwrap()
+            .with_expected_peer_node_id("pg_target")
             .with_target_cleanup_binding(test_binding("pg_target", fp));
         let acker = MySql55Acker::with_session(Arc::clone(&session), config).unwrap();
 
@@ -2694,7 +2911,15 @@ mod tests {
 
         // purge_acked rejects foreign/empty origin_node_id with InvalidEventOrigin and 0 rows deleted.
         for bad_acked_id in [13, 14] {
-            let acked = AckedEvents::new(ctx.clone(), 7, vec![bad_acked_id, 15]).unwrap();
+            let selected_endpoints = candidates.mysql_cleanup_endpoints().unwrap();
+            let acked = AckedEvents::new(ctx.clone(), 7, vec![bad_acked_id, 15])
+                .unwrap()
+                .bind_mysql_cleanup(
+                    selected_endpoints.source.clone(),
+                    selected_endpoints.target.clone(),
+                    true,
+                )
+                .unwrap();
             let cleaned = build_cleaned_events(&acked, "pg_target", fp, ctx.lease_epoch.0, 1);
             assert!(matches!(
                 acker.purge_acked(&cleaned).await,

@@ -1988,6 +1988,18 @@ impl PgTargetApplier {
                 "MySQL source cleanup proof does not bind this direction's source endpoint".into(),
             ));
         }
+        let endpoints = acked.mysql_cleanup_endpoints()?;
+        let mysql_host = mysql_conn.opts().ip_or_hostname().to_owned();
+        let mysql_port = mysql_conn.opts().tcp_port();
+        if endpoints.source != expected_source.cleanup_binding()?
+            || endpoints.target.target_node_id() != self.target_node_id
+            || mysql_host != mysql_config.host
+            || mysql_port != mysql_config.port
+        {
+            return Err(SyncError::LeaseLost(
+                "cleanup endpoints do not match the MySQL ACK candidates".into(),
+            ));
+        }
         let ids = acked.event_ids().to_vec();
         let retention = acked.retention_days();
         let deadline = self.pool.query_timeout();
@@ -2056,7 +2068,7 @@ impl PgTargetApplier {
                 expected_source.managed_schema().to_owned(),
                 context.scope.source_node_id.clone(),
             )?;
-            if &live != expected_source {
+            if &live != expected_source || live.cleanup_binding()? != endpoints.source {
                 return Err(SyncError::LeaseLost(format!(
                     "live MySQL source {live:?} differs from expected {expected_source:?}"
                 )));
@@ -2141,16 +2153,21 @@ impl PgTargetApplier {
                 .map_err(my_timeout("inspect MySQL outbox origin column"))?
                 .map_err(my_err("inspect MySQL outbox origin column"))?;
                 let has_origin = has_origin_col.unwrap_or(0) > 0;
+                if has_origin != endpoints.bidirectional {
+                    return Err(SyncError::SchemaMismatch(
+                        "live MySQL cleanup source capture layout changed since candidate selection".into(),
+                    ));
+                }
 
                 let placeholders = vec!["?"; ids.len()].join(", ");
                 if has_origin {
                     let id_params: Vec<mysql_async::Value> =
                         ids.iter().map(|id| mysql_async::Value::UInt(*id)).collect();
-                    let origin_rows: Vec<(u64, Option<String>)> = tokio::time::timeout(
+                    let origin_rows: Vec<(u64, Option<String>, Option<String>, u64)> = tokio::time::timeout(
                         deadline,
                         mtx.exec(
                             format!(
-                                "SELECT `id`, `origin_node_id` FROM {outbox_q}
+                                "SELECT `id`, `origin_node_id`, `peer_node_id`, `capture_generation` FROM {outbox_q}
                                  WHERE `id` IN ({placeholders})
                                  ORDER BY `id` LOCK IN SHARE MODE"
                             ),
@@ -2160,14 +2177,13 @@ impl PgTargetApplier {
                     .await
                     .map_err(my_timeout("audit MySQL outbox origin_node_id"))?
                     .map_err(my_err("audit MySQL outbox origin_node_id"))?;
-                    for (id, origin_opt) in origin_rows {
-                        let valid = origin_opt
-                            .as_deref()
-                            .is_some_and(|o| !o.is_empty() && o == context.scope.source_node_id);
-                        if !valid {
+                    for (id, origin, peer, generation) in origin_rows {
+                        if origin.as_deref() != Some(context.scope.source_node_id.as_str())
+                            || peer.as_deref() != Some(self.target_node_id.as_str())
+                            || generation != context.scope.source_generation
+                        {
                             return Err(SyncError::InvalidEventOrigin(format!(
-                                "MySQL sync_outbox row {id} has empty or mismatched origin_node_id {origin_opt:?} (expected {:?})",
-                                context.scope.source_node_id
+                                "MySQL outbox row {id} does not match the cleanup route or generation"
                             )));
                         }
                     }
@@ -2230,6 +2246,11 @@ impl PgTargetApplier {
                     &self.holder_id,
                 )
                 .await?;
+                if pg_endpoint.cleanup_binding()? != endpoints.target {
+                    return Err(SyncError::LeaseLost(
+                        "live PostgreSQL cleanup target differs from the MySQL ACK candidates".into(),
+                    ));
+                }
                 let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
                 let deleted = if want.is_empty() {
                     0

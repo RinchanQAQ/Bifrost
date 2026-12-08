@@ -16,6 +16,7 @@ use bifrost::connectors::mysql55::apply_guard::{
 };
 use bifrost::connectors::mysql55::dialect::MySql55Dialect;
 use bifrost::connectors::mysql55::target_schema::create_target_system_tables_sql;
+use bifrost::connectors::postgres::PgEndpointIdentity;
 use bifrost::connectors::postgres::acker::PgAcker;
 use bifrost::connectors::postgres::lease::PgLease;
 use bifrost::connectors::postgres::outbox::PgSourceScope;
@@ -4883,6 +4884,7 @@ async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
 
     let token = unique_token()?;
     let db = format!("bifrost_m3_r2m1_{token}");
+    let wrong_db = format!("{db}_other");
     let local = PocDbConfig::from_env();
     let root = local.mysql_root_pool();
     let outcome: Result<()> = async {
@@ -4900,8 +4902,8 @@ async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
         for (id, status, acked_days) in [(1, 1, Some(10)), (2, 0, None), (3, 1, Some(1)), (4, 1, Some(10)), (5, 1, Some(10)), (6, 1, Some(10))] {
             let acked = acked_days.map_or("NULL".to_owned(), |d| format!("DATE_SUB(NOW(), INTERVAL {d} DAY)"));
             mc.query_drop(format!(
-                "INSERT INTO `{db}`.`sync_outbox` (`id`, `table_name`, `op_type`, `origin_node_id`, `peer_node_id`, `status`, `created_at`, `next_attempt_at`, `acked_at`)
-                 VALUES ({id}, 'parents', 'U', '{R2_MYSQL}', '{R2_PG}', {status}, NOW(), NOW(), {acked})"
+                "INSERT INTO `{db}`.`sync_outbox` (`id`, `table_name`, `op_type`, `origin_node_id`, `peer_node_id`, `capture_generation`, `status`, `created_at`, `next_attempt_at`, `acked_at`)
+                 VALUES ({id}, 'parents', 'U', '{R2_MYSQL}', '{R2_PG}', {R2_MYSQL_GEN}, {status}, NOW(), NOW(), {acked})"
             ))
             .await?;
         }
@@ -4909,19 +4911,48 @@ async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
         let mut cfg = r2_mysql_probe_config();
         cfg.database = db.clone();
         let expected = MySqlEndpointIdentity::inspect_live(&cfg, &db, R2_MYSQL).await?;
+        let target_binding = PgEndpointIdentity::inspect_live(
+            &*env.client().await?, env.fixture.pool.query_timeout(),
+            &env.fixture.schema, R2_PG,
+        ).await?.cleanup_binding()?;
+
+        let mut wrong_conn = root.get_conn().await?;
+        wrong_conn.query_drop(format!("CREATE DATABASE `{wrong_db}`")).await?;
+        for table in ["sync_outbox", "sync_outbox_meta"] {
+            wrong_conn.query_drop(format!(
+                "CREATE TABLE `{wrong_db}`.`{table}` LIKE `{db}`.`{table}`"
+            )).await?;
+            wrong_conn.query_drop(format!(
+                "INSERT INTO `{wrong_db}`.`{table}` SELECT * FROM `{db}`.`{table}`"
+            )).await?;
+        }
+        wrong_conn.query_drop(format!("USE `{wrong_db}`")).await?;
+        let mut wrong_cfg = cfg.clone();
+        wrong_cfg.database.clone_from(&wrong_db);
+        let wrong_identity = MySqlEndpointIdentity::inspect_live(&wrong_cfg, &wrong_db, R2_MYSQL).await?;
 
         // Obtain genuine `AckedEvents` from `MySql55Acker::list_purge_candidates` on real MySQL 5.5.62.
         let mut acker_conn = root.get_conn().await?;
         acker_conn.query_drop(format!("USE `{db}`")).await?;
         let acker = MySql55Acker::from_conn(
             acker_conn,
-            AckerConfig::new(ctx.clone())?.with_schema(&db),
+            AckerConfig::new(ctx.clone())?
+                .with_schema(&db)
+                .with_expected_peer_node_id(R2_PG)
+                .with_target_cleanup_binding(target_binding.clone()),
         )?;
 
         // 1. With rows 1, 4, 5 past retention, event 4 is held (ack_ready = 0) on PG -> PG rolls back,
         //    no CleanedEvents is issued, and zero PG or MySQL rows are deleted!
         let acked_1_4_5 = acker.list_purge_candidates(&ctx, 7, 100).await?;
         ensure!(acked_1_4_5.event_ids() == [1, 4, 5]);
+        ensure!(matches!(
+            env.applier.purge_applied_with_mysql_source(
+                &ctx, &mut wrong_conn, &wrong_cfg, &wrong_identity, None, &acked_1_4_5,
+            ).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(env.ledger().await?.len() == 5);
         let held_res = env
             .applier
             .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &acked_1_4_5)
@@ -5034,11 +5065,28 @@ async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
         ensure!(cleaned.target_fence_seq() > 0);
         ensure!(cleaned.deleted_rows() == 2);
         ensure!(env.ledger().await?.iter().map(|(id, _)| *id).collect::<Vec<_>>() == vec![2, 3, 4]);
+
+        let wrong_acker = MySql55Acker::from_conn(
+            wrong_conn,
+            AckerConfig::new(ctx.clone())?
+                .with_schema(&wrong_db)
+                .with_expected_peer_node_id(R2_PG)
+                .with_target_cleanup_binding(target_binding),
+        )?;
+        ensure!(matches!(wrong_acker.purge_acked(&cleaned).await, Err(SyncError::LeaseLost(_))));
+        let wrong_count: Option<u64> = mc.query_first(format!(
+            "SELECT COUNT(*) FROM `{wrong_db}`.sync_outbox"
+        )).await?;
+        ensure!(wrong_count == Some(6));
+        ensure!(acker.purge_acked(&cleaned).await? == 2);
+        ensure!(acker.purge_acked(&cleaned).await? == 0);
         Ok(())
     }
     .await;
     {
         let mut mc = root.get_conn().await?;
+        mc.query_drop(format!("DROP DATABASE IF EXISTS `{wrong_db}`"))
+            .await?;
         mc.query_drop(format!("DROP DATABASE IF EXISTS `{db}`"))
             .await?;
     }

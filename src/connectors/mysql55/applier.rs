@@ -35,7 +35,7 @@ use crate::core::conflict::{
     RowVersion, TargetFence,
 };
 use crate::core::errors::{ConstraintKind, SyncError, SyncResult, TransactionKind};
-use crate::core::metadata::{ReferentialAction, TableSchema};
+use crate::core::metadata::{MappingFingerprint, ReferentialAction, TableSchema};
 use crate::core::models::{
     AckedEvents, ApplyBatch, ApplyContext, ApplyStats, BidirectionalApplyBatch,
     BidirectionalApplyContext, ChangeRow, CleanedEvents, CommittedEvents, EventChangeMapping,
@@ -302,6 +302,8 @@ pub struct PgCommittedConflictProof {
     peer_repaired_verified: bool,
     operator_id: Option<String>,
     pg_endpoint: PgEndpointIdentity,
+    pg_business_schema: Option<String>,
+    mapping_fingerprint: MappingFingerprint,
     target_node: String,
     repair_payload: Option<Vec<u8>>,
 }
@@ -534,13 +536,17 @@ impl PgCommittedConflictProof {
             )));
         }
 
+        if spec.source_table != handoff.table_name {
+            return Err(SyncError::ConflictPending(
+                "PG proof mapping does not address the durable MySQL handoff".into(),
+            ));
+        }
         if handoff.peer_repair_required {
             let exp = repair_expectation.expect("checked above");
-            if spec.source_table != handoff.table_name
-                || audit_key
-                    .redact(&handoff.table_name, &exp.key.encode()?)
-                    .as_bytes()
-                    != &handoff.redacted_key_id
+            if audit_key
+                .redact(&handoff.table_name, &exp.key.encode()?)
+                .as_bytes()
+                != &handoff.redacted_key_id
             {
                 return Err(SyncError::ConflictPending(
                     "PG repair key differs from the durable handoff".into(),
@@ -601,6 +607,10 @@ impl PgCommittedConflictProof {
             peer_repaired_verified: !handoff.peer_repair_required || pg_peer_repaired,
             operator_id,
             pg_endpoint,
+            pg_business_schema: repair_expectation
+                .filter(|_| handoff.peer_repair_required)
+                .map(|exp| exp.pg_business_schema.clone()),
+            mapping_fingerprint: spec.mapping.fingerprint(),
             target_node,
             repair_payload: handoff.repair_payload.clone(),
         })
@@ -734,6 +744,12 @@ pub struct BidirectionalApplyOptions {
     pub max_allowed_packet_override: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+struct PgConflictSource {
+    endpoint: PgEndpointIdentity,
+    business_schemas: BTreeMap<String, String>,
+}
+
 /// MySQL 5.5 target applier for both bidirectional (`PG -> MySQL`) and one-way paths.
 #[derive(Debug, Clone)]
 pub struct MySql55TargetApplier {
@@ -742,6 +758,7 @@ pub struct MySql55TargetApplier {
     target_node_id: String,
     holder_id: String,
     expected_writer_username: Option<String>,
+    pg_conflict_source: Option<PgConflictSource>,
     tables: BTreeMap<String, MySqlTargetTableSpec>,
     topo_order: Vec<String>,
     topo_rank: BTreeMap<String, usize>,
@@ -790,10 +807,44 @@ impl MySql55TargetApplier {
             target_node_id,
             holder_id,
             expected_writer_username: None,
+            pg_conflict_source: None,
             tables,
             topo_order,
             topo_rank,
         })
+    }
+
+    /// Pins the PostgreSQL source identity and per-table business schemas at pipeline setup.
+    /// Derive the identity from the configured source connector, independently of any proof.
+    pub fn with_pg_conflict_source(
+        mut self,
+        endpoint: PgEndpointIdentity,
+        business_schemas: BTreeMap<String, String>,
+    ) -> SyncResult<Self> {
+        validate_link_node_ids(
+            endpoint.node_id(),
+            &self.target_node_id,
+            SyncError::ConfigurationError,
+        )?;
+        if self.pg_conflict_source.is_some() || business_schemas.is_empty() {
+            return Err(SyncError::ConfigurationError(
+                "the MySQL applier requires one immutable PG conflict source with table mappings"
+                    .into(),
+            ));
+        }
+        for (table, schema) in &business_schemas {
+            if !self.tables.contains_key(table) {
+                return Err(SyncError::ConfigurationError(format!(
+                    "PG conflict source maps unknown table {table:?}"
+                )));
+            }
+            validate_pg_ident(schema)?;
+        }
+        self.pg_conflict_source = Some(PgConflictSource {
+            endpoint,
+            business_schemas,
+        });
+        Ok(self)
     }
 
     /// Explicitly binds the dedicated MySQL replication writer username (review B1).
@@ -1686,7 +1737,6 @@ impl MySql55TargetApplier {
         &self,
         context: &ApplyContext,
         target_generation: u64,
-        expected_pg: &PgEndpointIdentity,
         pg_proofs: &[PgCommittedConflictProof],
     ) -> SyncResult<MySqlAckReadyReceipt> {
         validate_node_id(
@@ -1699,10 +1749,15 @@ impl MySql55TargetApplier {
             &self.target_node_id,
             SyncError::LeaseLost,
         )?;
-        if expected_pg.node_id() != context.scope.source_node_id {
+        let pg_source = self.pg_conflict_source.as_ref().ok_or_else(|| {
+            SyncError::LeaseLost(
+                "configure the PG conflict source before completing MySQL handoffs".into(),
+            )
+        })?;
+        if pg_source.endpoint.node_id() != context.scope.source_node_id {
             return Err(SyncError::LeaseLost(format!(
-                "expected PG endpoint node_id {:?} does not match active source_node_id {:?}",
-                expected_pg.node_id(),
+                "configured PG endpoint node_id {:?} does not match active source_node_id {:?}",
+                pg_source.endpoint.node_id(),
                 context.scope.source_node_id
             )));
         }
@@ -1808,9 +1863,18 @@ impl MySql55TargetApplier {
                         "event {event_id} has not completed MySQL-side application"
                     )));
                 }
+                let mapping = self.tables.get(&handoff.table_name).ok_or_else(|| {
+                    SyncError::SchemaMismatch("durable handoff table is missing from the applier mappings".into())
+                })?;
+                let business_schema = pg_source.business_schemas.get(&handoff.table_name).ok_or_else(|| {
+                    SyncError::SchemaMismatch("durable handoff table is missing from the PG source mappings".into())
+                })?;
                 if handoff.local_generation != target_generation
                     || proof.target_node != self.target_node_id
-                    || proof.pg_endpoint != *expected_pg
+                    || proof.pg_endpoint != pg_source.endpoint
+                    || proof.mapping_fingerprint != mapping.mapping.fingerprint()
+                    || (handoff.peer_repair_required
+                        && proof.pg_business_schema.as_deref() != Some(business_schema.as_str()))
                     || handoff.repair_payload != proof.repair_payload
                     || handoff.resolution_id != proof.resolution_id
                     || handoff.table_name != proof.table_name
