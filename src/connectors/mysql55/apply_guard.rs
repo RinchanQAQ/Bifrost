@@ -28,10 +28,10 @@ use super::{
     reader::row_key_predicate,
 };
 
-const SELECT_CONTEXT: &str = "SELECT @bifrost_applying, @bifrost_origin_node, @bifrost_apply_table, \
+pub(crate) const SELECT_CONTEXT: &str = "SELECT @bifrost_applying, @bifrost_origin_node, @bifrost_apply_table, \
     @bifrost_apply_op, @bifrost_apply_old_pk, @bifrost_apply_new_pk, @bifrost_peer_baseline, @bifrost_peer_row_payload";
-const SET_CONTEXT: &str = "SET @bifrost_applying = ?, @bifrost_origin_node = ?, @bifrost_apply_table = ?, \
-    @bifrost_apply_op = ?, @bifrost_apply_old_pk = ?, @bifrost_apply_new_pk = ?, @bifrost_peer_baseline = ?, @bifrost_peer_row_payload = ?";
+pub(crate) const SET_CONTEXT: &str = "SET @bifrost_applying = ?, @bifrost_origin_node = ?, @bifrost_apply_table = ?, \
+    @bifrost_apply_op = ?, @bifrost_apply_old_pk = CAST(? AS BINARY), @bifrost_apply_new_pk = CAST(? AS BINARY), @bifrost_peer_baseline = CAST(? AS BINARY), @bifrost_peer_row_payload = CAST(? AS BINARY)";
 
 /// Confirmed peer image and exact keys of the business statement that incorporates it.
 pub struct ApplyStatement<'a> {
@@ -87,7 +87,7 @@ pub async fn execute_guarded_statement_with_fault(
 
 /// Sets, uses, restores, and verifies the loop guard on `conn`. The outer error means the guard
 /// state is uncertain and the connection must be discarded; the inner result is the DML outcome.
-async fn guarded_statement_on(
+pub(crate) async fn guarded_statement_on(
     conn: &mut Conn,
     statement: &ApplyStatement<'_>,
     sql: &str,
@@ -136,20 +136,31 @@ async fn guarded_statement_on(
             "MySQL could not verify the restored statement guard".into(),
         ));
     }
-    Ok(write
-        .map(|()| counted)
-        .map_err(|error| mysql_error("execute guarded MySQL write", error)))
+    Ok(write.map(|()| counted).map_err(|error| match &error {
+        mysql_async::Error::Server(server) if server.code == 1644 => {
+            match server.message.as_str() {
+                "Missing or invalid Bifrost writer origin"
+                | "Bifrost writer scope mismatch"
+                | "Invalid Bifrost applying flag for scoped write"
+                | "Missing or invalid Bifrost peer baseline" => {
+                    SyncError::LoopGuardViolation(server.message.clone())
+                }
+                _ => mysql_error("execute guarded MySQL write", error),
+            }
+        }
+        _ => mysql_error("execute guarded MySQL write", error),
+    }))
 }
 
 /// Row counts reported by MySQL for one DML statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DmlCount {
-    affected: u64,
+pub(crate) struct DmlCount {
+    pub(crate) affected: u64,
     /// `Rows matched` from the UPDATE info string (counts unchanged rows too).
-    matched: Option<u64>,
+    pub(crate) matched: Option<u64>,
 }
 
-fn rows_matched(info: &str) -> Option<u64> {
+pub(crate) fn rows_matched(info: &str) -> Option<u64> {
     let rest = info.split("Rows matched:").nth(1)?.trim_start();
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
@@ -364,6 +375,98 @@ async fn lock_and_read_pipeline_fence(
     })
 }
 
+/// Derives a deterministic [`MappingFingerprint`] bound to `source_table`, `target`, and the exact
+/// ordered list of mapped target columns (including column names, positions, wire type tags,
+/// nullability, and primary-key membership). Swapping even two identically typed columns produces
+/// a different fingerprint (review M3).
+pub fn compute_ordered_mapping_fingerprint(
+    source_table: &str,
+    target: &TableSchema,
+    ordered_columns: &[String],
+) -> SyncResult<MappingFingerprint> {
+    MySql55Dialect.quote_identifier(source_table)?;
+    if ordered_columns.is_empty() {
+        return Err(SyncError::ConfigurationError(format!(
+            "ordered_columns cannot be empty for source table `{source_table}`"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let pk_set: BTreeSet<&str> = target.primary_key.iter().map(String::as_str).collect();
+    let mut hasher = Sha256::new();
+    hasher.update(b"bifrost/mysql-target-mapping/v1");
+    hasher.update((source_table.len() as u32).to_be_bytes());
+    hasher.update(source_table.as_bytes());
+    hasher.update((target.table_name.len() as u32).to_be_bytes());
+    hasher.update(target.table_name.as_bytes());
+    hasher.update((ordered_columns.len() as u32).to_be_bytes());
+    for (ordinal, name) in ordered_columns.iter().enumerate() {
+        if !seen.insert(name.as_str()) {
+            return Err(SyncError::ConfigurationError(format!(
+                "duplicate column {name:?} in ordered mapping for `{source_table}`"
+            )));
+        }
+        let col = target
+            .columns
+            .iter()
+            .find(|c| &c.name == name)
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(format!(
+                    "mapped column {name:?} does not exist on target `{}`.`{}`",
+                    target.schema_name, target.table_name
+                ))
+            })?;
+        let tag = target_column_wire_tag(col)?;
+        hasher.update((ordinal as u32).to_be_bytes());
+        hasher.update((col.name.len() as u32).to_be_bytes());
+        hasher.update(col.name.as_bytes());
+        hasher.update([
+            tag as u8,
+            u8::from(col.nullable),
+            u8::from(pk_set.contains(name.as_str())),
+        ]);
+    }
+    for pk in &target.primary_key {
+        if !seen.contains(pk.as_str()) {
+            return Err(SyncError::ConfigurationError(format!(
+                "primary key column {pk:?} is missing from ordered mapping of `{source_table}`"
+            )));
+        }
+    }
+    Ok(MappingFingerprint(hasher.finalize().into()))
+}
+
+pub(crate) fn target_column_wire_tag(
+    col: &crate::core::metadata::ColumnSchema,
+) -> SyncResult<crate::core::row_payload::RowTypeTag> {
+    use crate::core::row_payload::RowTypeTag;
+    Ok(match col.data_type.to_ascii_lowercase().as_str() {
+        "tinyint(1)" => RowTypeTag::Bool,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+            if col.unsigned {
+                RowTypeTag::U64
+            } else {
+                RowTypeTag::I64
+            }
+        }
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
+        | "time" | "year" => RowTypeTag::Text,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit" => {
+            RowTypeTag::Bytes
+        }
+        "date" => RowTypeTag::Date,
+        "datetime" => RowTypeTag::DateTime,
+        "timestamp" => RowTypeTag::Timestamp,
+        "decimal" | "numeric" => RowTypeTag::Decimal,
+        "float" | "double" => RowTypeTag::F64,
+        other => {
+            return Err(SyncError::UnsupportedOperation(format!(
+                "unsupported MySQL target column type {other:?} on `{}`",
+                col.name
+            )));
+        }
+    })
+}
+
 /// Verified mapping from one source table to an InnoDB target table, read from the live target
 /// database. The guarded transaction derives every target table, primary key, and mapping
 /// fingerprint from these mappings and the event; callers never pass them per call.
@@ -405,6 +508,43 @@ impl GuardedTargetMapping {
             target,
             fingerprint,
         })
+    }
+
+    /// Inspects `target_schema.target_table` on the live target and derives both the verified
+    /// [`GuardedTargetMapping`] and its ordered-column [`MappingFingerprint`] from the same
+    /// verified column order so column order and fingerprint cannot diverge (review M3).
+    pub async fn inspect_ordered(
+        inspector: &MySql55MetadataInspector,
+        source_table: &str,
+        target_schema: &str,
+        target_table: &str,
+        ordered_columns: Vec<String>,
+    ) -> SyncResult<(Self, Vec<String>)> {
+        MySql55Dialect.quote_identifier(source_table)?;
+        let target = inspector
+            .preflight_table(target_schema, target_table)
+            .await?;
+        if !target
+            .storage_engine
+            .as_deref()
+            .is_some_and(|engine| engine.eq_ignore_ascii_case("InnoDB"))
+            || target.primary_key.is_empty()
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "guarded target `{target_schema}`.`{target_table}` must be an InnoDB table with a primary key"
+            )));
+        }
+        let fingerprint =
+            compute_ordered_mapping_fingerprint(source_table, &target, &ordered_columns)?;
+        Ok((
+            Self {
+                source_table: source_table.to_owned(),
+                qualified_target: format!("{}.{}", target.schema_name, target.table_name),
+                target,
+                fingerprint,
+            },
+            ordered_columns,
+        ))
     }
 
     pub fn source_table(&self) -> &str {
@@ -532,13 +672,711 @@ impl EventWrites {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowExpectation {
+pub(crate) enum RowExpectation {
     Affected,
     Matched,
 }
 
+/// Owned non-key column bindings ready to be borrowed by [`GuardedWrite::Insert`] or
+/// [`GuardedWrite::Update`]. Built exclusively from verified schemas and typed row/change payloads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardedColumnBindings {
+    entries: Vec<(String, Value)>,
+}
+
+impl GuardedColumnBindings {
+    pub fn new(entries: Vec<(String, Value)>) -> Self {
+        Self { entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn as_borrowed(&self) -> Vec<(&str, Value)> {
+        self.entries
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect()
+    }
+
+    pub fn entries(&self) -> &[(String, Value)] {
+        &self.entries
+    }
+}
+
+/// Verified external-column byte buffers keyed by zero-based column ordinal in a `RowPayload`.
+/// Before binding to MySQL, every buffer is re-checked against both `byte_len` and `sha256` from
+/// the `RowColumnValue::ExternalDigest` entry as well as the active `max_allowed_packet` budget.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedExternalColumns {
+    by_ordinal: BTreeMap<u16, Vec<u8>>,
+}
+
+impl ResolvedExternalColumns {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, column_ordinal: u16, bytes: Vec<u8>) {
+        self.by_ordinal.insert(column_ordinal, bytes);
+    }
+
+    pub fn get(&self, column_ordinal: u16) -> Option<&[u8]> {
+        self.by_ordinal.get(&column_ordinal).map(Vec::as_slice)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_ordinal.is_empty()
+    }
+}
+
+/// Packet headroom reserved for MySQL protocol framing, statement SQL text, and primary-key params.
+const TARGET_PACKET_FRAMING_OVERHEAD_BYTES: u64 = 16 * 1024;
+
+/// Builds complete parameterized non-key business column bindings from a verified [`RowPayload`],
+/// covering all MySQL 5.5 supported column types, `NULL`, binary (including `0x00` and non-UTF-8),
+/// and verified external-digest large columns (M2.5 carry-over item a).
+pub fn build_non_key_columns_from_row_payload(
+    target: &TableSchema,
+    mapped_columns: &[String],
+    payload: &crate::core::row_payload::RowPayload,
+    external_values: &ResolvedExternalColumns,
+    max_allowed_packet: Option<u64>,
+) -> SyncResult<GuardedColumnBindings> {
+    if mapped_columns.len() != payload.columns().len() {
+        return Err(SyncError::SchemaMismatch(format!(
+            "row payload has {} columns, expected {} mapped columns for `{}`.`{}`",
+            payload.columns().len(),
+            mapped_columns.len(),
+            target.schema_name,
+            target.table_name
+        )));
+    }
+    let pk_set: BTreeSet<&str> = target.primary_key.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::with_capacity(mapped_columns.len());
+    let mut total_param_bytes: u64 = 0;
+
+    for (idx, (col_name, row_col)) in mapped_columns.iter().zip(payload.columns()).enumerate() {
+        if !seen.insert(col_name.as_str()) {
+            return Err(SyncError::SchemaMismatch(format!(
+                "duplicate mapped column {col_name:?} for `{}`.`{}`",
+                target.schema_name, target.table_name
+            )));
+        }
+        let col_schema = target
+            .columns
+            .iter()
+            .find(|c| &c.name == col_name)
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(format!(
+                    "mapped column {col_name:?} does not exist on target `{}`.`{}`",
+                    target.schema_name, target.table_name
+                ))
+            })?;
+        if pk_set.contains(col_name.as_str()) {
+            continue;
+        }
+        let ordinal = u16::try_from(idx).map_err(|_| {
+            SyncError::PayloadLimitExceeded("column ordinal exceeds u16::MAX".into())
+        })?;
+        let (mysql_val, approx_bytes) =
+            row_column_to_mysql_value(col_schema, row_col, ordinal, external_values)?;
+        total_param_bytes = total_param_bytes.saturating_add(approx_bytes);
+        if let Some(limit) = max_allowed_packet
+            && total_param_bytes.saturating_add(TARGET_PACKET_FRAMING_OVERHEAD_BYTES) > limit
+        {
+            return Err(SyncError::PayloadLimitExceeded(format!(
+                "parameterized target write ({total_param_bytes} bytes + overhead) exceeds MySQL max_allowed_packet ({limit} bytes)"
+            )));
+        }
+        entries.push((col_name.clone(), mysql_val));
+    }
+
+    Ok(GuardedColumnBindings::new(entries))
+}
+
+/// Builds complete parameterized non-key business column bindings from a [`ChangeRow`]'s typed
+/// [`SyncValue`] map (`IndexMap<String, SyncValue>`), validating column existence, nullability,
+/// numeric/temporal ranges, and packet size budget.
+pub fn build_non_key_columns_from_sync_values(
+    target: &TableSchema,
+    values: &indexmap::IndexMap<String, crate::core::models::SyncValue>,
+    max_allowed_packet: Option<u64>,
+) -> SyncResult<GuardedColumnBindings> {
+    let pk_set: BTreeSet<&str> = target.primary_key.iter().map(String::as_str).collect();
+    let mut entries = Vec::with_capacity(values.len());
+    let mut total_param_bytes: u64 = 0;
+
+    for (col_name, sync_val) in values {
+        let col_schema = target
+            .columns
+            .iter()
+            .find(|c| &c.name == col_name)
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(format!(
+                    "change column {col_name:?} does not exist on target `{}`.`{}`",
+                    target.schema_name, target.table_name
+                ))
+            })?;
+        if pk_set.contains(col_name.as_str()) {
+            continue;
+        }
+        let (mysql_val, approx_bytes) = sync_value_to_mysql_value(col_schema, sync_val)?;
+        total_param_bytes = total_param_bytes.saturating_add(approx_bytes);
+        if let Some(limit) = max_allowed_packet
+            && total_param_bytes.saturating_add(TARGET_PACKET_FRAMING_OVERHEAD_BYTES) > limit
+        {
+            return Err(SyncError::PayloadLimitExceeded(format!(
+                "parameterized target write ({total_param_bytes} bytes + overhead) exceeds MySQL max_allowed_packet ({limit} bytes)"
+            )));
+        }
+        entries.push((col_name.clone(), mysql_val));
+    }
+
+    Ok(GuardedColumnBindings::new(entries))
+}
+
+fn row_column_to_mysql_value(
+    col: &crate::core::metadata::ColumnSchema,
+    row_col: &crate::core::row_payload::RowColumn,
+    ordinal: u16,
+    external_values: &ResolvedExternalColumns,
+) -> SyncResult<(Value, u64)> {
+    use crate::core::row_payload::{RowColumnValue, RowTypeTag};
+
+    let raw_bytes: &[u8] = match &row_col.value {
+        RowColumnValue::Null => {
+            if !col.nullable {
+                return Err(SyncError::DataConversionError(format!(
+                    "NULL value supplied for NOT NULL target column `{}`",
+                    col.name
+                )));
+            }
+            return Ok((Value::NULL, 1));
+        }
+        RowColumnValue::Inline(bytes) => bytes.as_slice(),
+        RowColumnValue::ExternalDigest { byte_len, sha256 } => {
+            let Some(resolved) = external_values.get(ordinal) else {
+                return Err(SyncError::PayloadVerificationFailed(format!(
+                    "external column `{}` (ordinal {ordinal}) was not resolved prior to target write",
+                    col.name
+                )));
+            };
+            if resolved.len() as u64 != *byte_len {
+                return Err(SyncError::PayloadVerificationFailed(format!(
+                    "external column `{}` resolved length {} does not match expected {byte_len}",
+                    col.name,
+                    resolved.len()
+                )));
+            }
+            let actual_digest: [u8; 32] = Sha256::digest(resolved).into();
+            if &actual_digest != sha256 {
+                return Err(SyncError::PayloadVerificationFailed(format!(
+                    "external column `{}` SHA-256 digest mismatch",
+                    col.name
+                )));
+            }
+            resolved
+        }
+    };
+
+    let dt = col.data_type.to_ascii_lowercase();
+    match row_col.type_tag {
+        RowTypeTag::I64 => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "non-UTF8 integer wire bytes for column `{}`",
+                    col.name
+                ))
+            })?;
+            let n: i64 = text.parse().map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid signed integer {text:?} for column `{}`",
+                    col.name
+                ))
+            })?;
+            validate_mysql_signed_int_bounds(col, n)?;
+            Ok((Value::Int(n), 8))
+        }
+        RowTypeTag::U64 => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "non-UTF8 unsigned integer wire bytes for column `{}`",
+                    col.name
+                ))
+            })?;
+            let n: u64 = text.parse().map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid unsigned integer {text:?} for column `{}`",
+                    col.name
+                ))
+            })?;
+            validate_mysql_unsigned_int_bounds(col, n)?;
+            Ok((Value::UInt(n), 8))
+        }
+        RowTypeTag::Bool => {
+            let b = match raw_bytes {
+                b"0" | b"f" | b"false" | b"FALSE" => 0_i64,
+                b"1" | b"t" | b"true" | b"TRUE" => 1_i64,
+                _ => {
+                    return Err(SyncError::DataConversionError(format!(
+                        "invalid boolean wire value for column `{}`",
+                        col.name
+                    )));
+                }
+            };
+            Ok((Value::Int(b), 1))
+        }
+        RowTypeTag::F64 => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "non-UTF8 float wire bytes for column `{}`",
+                    col.name
+                ))
+            })?;
+            let f: f64 = text.parse().map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid float {text:?} for column `{}`",
+                    col.name
+                ))
+            })?;
+            if !f.is_finite() {
+                return Err(SyncError::DataConversionError(format!(
+                    "non-finite float value for column `{}`",
+                    col.name
+                )));
+            }
+            if dt == "float" && (f > f64::from(f32::MAX) || f < f64::from(f32::MIN)) {
+                return Err(SyncError::DataConversionError(format!(
+                    "float overflow for column `{}`",
+                    col.name
+                )));
+            }
+            Ok((Value::Double(f), 8))
+        }
+        RowTypeTag::Decimal => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "non-UTF8 decimal wire bytes for column `{}`",
+                    col.name
+                ))
+            })?;
+            let dec: rust_decimal::Decimal = text.parse().map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid DECIMAL value {text:?} for column `{}`",
+                    col.name
+                ))
+            })?;
+            validate_mysql_decimal(col, &dec, text)?;
+            Ok((Value::Bytes(raw_bytes.to_vec()), raw_bytes.len() as u64))
+        }
+        RowTypeTag::Text => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 text payload for column `{}`",
+                    col.name
+                ))
+            })?;
+            validate_mysql_text_bounds(col, text)?;
+            Ok((Value::Bytes(raw_bytes.to_vec()), raw_bytes.len() as u64))
+        }
+        RowTypeTag::Bytes => {
+            validate_mysql_bytes_bounds(col, raw_bytes)?;
+            Ok((Value::Bytes(raw_bytes.to_vec()), raw_bytes.len() as u64))
+        }
+        RowTypeTag::Date => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 date payload for column `{}`",
+                    col.name
+                ))
+            })?;
+            validate_mysql_date_text(col, text)?;
+            Ok((Value::Bytes(raw_bytes.to_vec()), raw_bytes.len() as u64))
+        }
+        RowTypeTag::DateTime => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 datetime payload for column `{}`",
+                    col.name
+                ))
+            })?;
+            validate_mysql_datetime_text(col, text)?;
+            Ok((Value::Bytes(raw_bytes.to_vec()), raw_bytes.len() as u64))
+        }
+        RowTypeTag::Timestamp => {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid UTF-8 timestamp payload for column `{}`",
+                    col.name
+                ))
+            })?;
+            let secs: i64 = text.parse().map_err(|_| {
+                SyncError::DataConversionError(format!(
+                    "invalid epoch seconds timestamp {text:?} for column `{}`",
+                    col.name
+                ))
+            })?;
+            format_mysql_timestamp_param(col, secs)
+        }
+    }
+}
+
+fn sync_value_to_mysql_value(
+    col: &crate::core::metadata::ColumnSchema,
+    val: &crate::core::models::SyncValue,
+) -> SyncResult<(Value, u64)> {
+    use crate::core::models::SyncValue;
+
+    let dt = col.data_type.to_ascii_lowercase();
+    match val {
+        SyncValue::Null => {
+            if !col.nullable {
+                return Err(SyncError::DataConversionError(format!(
+                    "NULL value supplied for NOT NULL target column `{}`",
+                    col.name
+                )));
+            }
+            Ok((Value::NULL, 1))
+        }
+        SyncValue::Bool(b) => Ok((Value::Int(i64::from(*b)), 1)),
+        SyncValue::I64(n) => {
+            if col.unsigned {
+                let u = u64::try_from(*n).map_err(|_| {
+                    SyncError::DataConversionError(format!(
+                        "negative value {n} for unsigned target column `{}`",
+                        col.name
+                    ))
+                })?;
+                validate_mysql_unsigned_int_bounds(col, u)?;
+                Ok((Value::UInt(u), 8))
+            } else {
+                validate_mysql_signed_int_bounds(col, *n)?;
+                Ok((Value::Int(*n), 8))
+            }
+        }
+        SyncValue::U64(n) => {
+            if col.unsigned {
+                validate_mysql_unsigned_int_bounds(col, *n)?;
+                Ok((Value::UInt(*n), 8))
+            } else {
+                let s = i64::try_from(*n).map_err(|_| {
+                    SyncError::DataConversionError(format!(
+                        "unsigned value {n} overflows signed target column `{}`",
+                        col.name
+                    ))
+                })?;
+                validate_mysql_signed_int_bounds(col, s)?;
+                Ok((Value::Int(s), 8))
+            }
+        }
+        SyncValue::F64(f) => {
+            if !f.is_finite() {
+                return Err(SyncError::DataConversionError(format!(
+                    "non-finite float value for column `{}`",
+                    col.name
+                )));
+            }
+            if dt == "float" && (*f > f64::from(f32::MAX) || *f < f64::from(f32::MIN)) {
+                return Err(SyncError::DataConversionError(format!(
+                    "float overflow for column `{}`",
+                    col.name
+                )));
+            }
+            Ok((Value::Double(*f), 8))
+        }
+        SyncValue::Decimal(dec) => {
+            let text = dec.to_string();
+            validate_mysql_decimal(col, dec, &text)?;
+            let bytes = text.into_bytes();
+            let len = bytes.len() as u64;
+            Ok((Value::Bytes(bytes), len))
+        }
+        SyncValue::String(s) => {
+            validate_mysql_text_bounds(col, s)?;
+            let bytes = s.as_bytes().to_vec();
+            let len = bytes.len() as u64;
+            Ok((Value::Bytes(bytes), len))
+        }
+        SyncValue::Bytes(bytes) => {
+            validate_mysql_bytes_bounds(col, bytes)?;
+            Ok((Value::Bytes(bytes.clone()), bytes.len() as u64))
+        }
+        SyncValue::NaiveDate(d) => {
+            let text = d.format("%Y-%m-%d").to_string();
+            validate_mysql_date_text(col, &text)?;
+            let bytes = text.into_bytes();
+            let len = bytes.len() as u64;
+            Ok((Value::Bytes(bytes), len))
+        }
+        SyncValue::NaiveDateTime(dt_val) => {
+            if dt_val.and_utc().timestamp_subsec_nanos() != 0 {
+                return Err(SyncError::DataConversionError(format!(
+                    "sub-second DATETIME rejected for MySQL 5.5 column `{}`",
+                    col.name
+                )));
+            }
+            let text = dt_val.format("%Y-%m-%d %H:%M:%S").to_string();
+            validate_mysql_datetime_text(col, &text)?;
+            let bytes = text.into_bytes();
+            let len = bytes.len() as u64;
+            Ok((Value::Bytes(bytes), len))
+        }
+        SyncValue::DateTime(ts) => {
+            if ts.timestamp_subsec_nanos() != 0 {
+                return Err(SyncError::DataConversionError(format!(
+                    "sub-second TIMESTAMP rejected for MySQL 5.5 column `{}`",
+                    col.name
+                )));
+            }
+            format_mysql_timestamp_param(col, ts.timestamp())
+        }
+    }
+}
+
+fn validate_mysql_signed_int_bounds(
+    col: &crate::core::metadata::ColumnSchema,
+    value: i64,
+) -> SyncResult<()> {
+    if col.unsigned {
+        let u = u64::try_from(value).map_err(|_| {
+            SyncError::DataConversionError(format!(
+                "negative integer {value} for unsigned column `{}`",
+                col.name
+            ))
+        })?;
+        return validate_mysql_unsigned_int_bounds(col, u);
+    }
+    let (min, max) = match col.data_type.to_ascii_lowercase().as_str() {
+        "tinyint" => (i64::from(i8::MIN), i64::from(i8::MAX)),
+        "smallint" => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        "mediumint" => (-8_388_608, 8_388_607),
+        "int" | "integer" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        "bigint" => (i64::MIN, i64::MAX),
+        _ => return Ok(()),
+    };
+    if value < min || value > max {
+        return Err(SyncError::DataConversionError(format!(
+            "integer {value} out of range [{min}, {max}] for column `{}` ({})",
+            col.name, col.data_type
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mysql_unsigned_int_bounds(
+    col: &crate::core::metadata::ColumnSchema,
+    value: u64,
+) -> SyncResult<()> {
+    if !col.unsigned {
+        let s = i64::try_from(value).map_err(|_| {
+            SyncError::DataConversionError(format!(
+                "unsigned integer {value} overflows signed column `{}`",
+                col.name
+            ))
+        })?;
+        return validate_mysql_signed_int_bounds(col, s);
+    }
+    let max = match col.data_type.to_ascii_lowercase().as_str() {
+        "tinyint" => u64::from(u8::MAX),
+        "smallint" => u64::from(u16::MAX),
+        "mediumint" => 16_777_215,
+        "int" | "integer" => u64::from(u32::MAX),
+        "bigint" => u64::MAX,
+        _ => return Ok(()),
+    };
+    if value > max {
+        return Err(SyncError::DataConversionError(format!(
+            "unsigned integer {value} exceeds max {max} for column `{}` ({} UNSIGNED)",
+            col.name, col.data_type
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mysql_decimal(
+    col: &crate::core::metadata::ColumnSchema,
+    dec: &rust_decimal::Decimal,
+    text: &str,
+) -> SyncResult<()> {
+    if let Some(precision) = col.precision {
+        if precision > 28 {
+            return Err(SyncError::UnsupportedOperation(format!(
+                "DECIMAL precision {precision} > 28 is unsupported for column `{}`",
+                col.name
+            )));
+        }
+        let raw_scale = col.scale.unwrap_or(0);
+        let scale = u32::try_from(raw_scale).map_err(|_| {
+            SyncError::DataConversionError(format!(
+                "negative DECIMAL scale {raw_scale} is unsupported on column `{}`",
+                col.name
+            ))
+        })?;
+        if scale > precision {
+            return Err(SyncError::DataConversionError(format!(
+                "DECIMAL scale {scale} exceeds precision {precision} on column `{}`",
+                col.name
+            )));
+        }
+        if dec.scale() > scale {
+            return Err(SyncError::DataConversionError(format!(
+                "DECIMAL value {text} has scale {} exceeding column `{}` scale {scale}",
+                dec.scale(),
+                col.name
+            )));
+        }
+        let max_int_digits = precision.saturating_sub(scale);
+        let unsigned_text = text.strip_prefix('-').unwrap_or(text);
+        let int_part = unsigned_text.split('.').next().unwrap_or("");
+        let trimmed_int = int_part.trim_start_matches('0');
+        if trimmed_int.len() as u32 > max_int_digits {
+            return Err(SyncError::DataConversionError(format!(
+                "DECIMAL value {text} overflows DECIMAL({precision},{scale}) on column `{}`",
+                col.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mysql_text_bounds(
+    col: &crate::core::metadata::ColumnSchema,
+    text: &str,
+) -> SyncResult<()> {
+    if let Some(max_chars) = col.max_length
+        && matches!(
+            col.data_type.to_ascii_lowercase().as_str(),
+            "char" | "varchar"
+        )
+        && text.chars().count() as u64 > max_chars
+    {
+        return Err(SyncError::DataConversionError(format!(
+            "string length {} exceeds max_length {max_chars} for column `{}`",
+            text.chars().count(),
+            col.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mysql_bytes_bounds(
+    col: &crate::core::metadata::ColumnSchema,
+    bytes: &[u8],
+) -> SyncResult<()> {
+    if let Some(max_len) = col.max_length
+        && bytes.len() as u64 > max_len
+    {
+        return Err(SyncError::DataConversionError(format!(
+            "binary length {} exceeds max_length {max_len} for column `{}`",
+            bytes.len(),
+            col.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mysql_date_text(
+    col: &crate::core::metadata::ColumnSchema,
+    text: &str,
+) -> SyncResult<()> {
+    let parsed = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| {
+        SyncError::DataConversionError(format!(
+            "invalid MySQL DATE {text:?} for column `{}`",
+            col.name
+        ))
+    })?;
+    let year = chrono::Datelike::year(&parsed);
+    if !(1000..=9999).contains(&year) {
+        return Err(SyncError::DataConversionError(format!(
+            "DATE {text:?} outside MySQL valid range 1000-01-01..=9999-12-31 for column `{}`",
+            col.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mysql_datetime_text(
+    col: &crate::core::metadata::ColumnSchema,
+    text: &str,
+) -> SyncResult<()> {
+    if text.contains('.') {
+        return Err(SyncError::DataConversionError(format!(
+            "sub-second DATETIME {text:?} rejected for MySQL 5.5 column `{}`",
+            col.name
+        )));
+    }
+    let parsed =
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").map_err(|_| {
+            SyncError::DataConversionError(format!(
+                "invalid MySQL DATETIME {text:?} for column `{}`",
+                col.name
+            ))
+        })?;
+    let year = chrono::Datelike::year(&parsed.date());
+    if !(1000..=9999).contains(&year) {
+        return Err(SyncError::DataConversionError(format!(
+            "DATETIME {text:?} outside MySQL valid range for column `{}`",
+            col.name
+        )));
+    }
+    Ok(())
+}
+
+fn format_mysql_timestamp_param(
+    col: &crate::core::metadata::ColumnSchema,
+    epoch_secs: i64,
+) -> SyncResult<(Value, u64)> {
+    const MYSQL55_TS_MAX: i64 = 2_147_483_647; // 2038-01-19 03:14:07 UTC
+    let dt = col.data_type.to_ascii_lowercase();
+    if dt == "timestamp" {
+        // Epoch 0 is the MySQL 5.5 zero timestamp (`0000-00-00 00:00:00`); non-zero epochs
+        // 1..=2_147_483_647 are bound as UInt and wrapped with `FROM_UNIXTIME(?)` in `guarded_dml`
+        // so writes are completely independent of the MySQL session time_zone (review M2).
+        if epoch_secs == 0 {
+            return Ok((Value::Bytes(b"0000-00-00 00:00:00".to_vec()), 19));
+        }
+        if !(1..=MYSQL55_TS_MAX).contains(&epoch_secs) {
+            return Err(SyncError::DataConversionError(format!(
+                "TIMESTAMP epoch {epoch_secs} outside MySQL 5.5 range (0 or 1..={MYSQL55_TS_MAX}) for column `{}`",
+                col.name
+            )));
+        }
+        return Ok((Value::UInt(epoch_secs as u64), 8));
+    }
+    let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_secs, 0).ok_or_else(|| {
+        SyncError::DataConversionError(format!(
+            "invalid UTC epoch timestamp {epoch_secs} for column `{}`",
+            col.name
+        ))
+    })?;
+    let formatted = utc.format("%Y-%m-%d %H:%M:%S").to_string();
+    let bytes = formatted.into_bytes();
+    let len = bytes.len() as u64;
+    Ok((Value::Bytes(bytes), len))
+}
+
+fn value_placeholder_for_column(
+    col: &crate::core::metadata::ColumnSchema,
+    value: &Value,
+) -> &'static str {
+    if col.data_type.eq_ignore_ascii_case("timestamp")
+        && matches!(value, Value::UInt(epoch) if *epoch > 0)
+    {
+        "FROM_UNIXTIME(?)"
+    } else {
+        "?"
+    }
+}
+
 /// Builds the DML for `write` on the mapped target table and derived key.
-fn guarded_dml(
+pub(crate) fn guarded_dml(
     target: &TableSchema,
     key: &PkPayload,
     write: &GuardedWrite<'_>,
@@ -550,16 +1388,20 @@ fn guarded_dml(
     };
     let mut seen = BTreeSet::new();
     let mut quoted = Vec::with_capacity(columns.len());
+    let mut col_schemas = Vec::with_capacity(columns.len());
     for (name, _) in columns {
-        if !target.columns.iter().any(|column| &column.name == name)
-            || target.primary_key.iter().any(|pk| pk == name)
-            || !seen.insert(*name)
-        {
+        let Some(col_schema) = target.columns.iter().find(|column| &column.name == name) else {
+            return Err(SyncError::SchemaMismatch(format!(
+                "column {name:?} is not a distinct non-key column of the mapped target table"
+            )));
+        };
+        if target.primary_key.iter().any(|pk| pk == name) || !seen.insert(*name) {
             return Err(SyncError::SchemaMismatch(format!(
                 "column {name:?} is not a distinct non-key column of the mapped target table"
             )));
         }
         quoted.push(MySql55Dialect.quote_identifier(name)?);
+        col_schemas.push(col_schema);
     }
     let values = columns.iter().map(|(_, value)| value.clone());
     Ok(match write {
@@ -575,13 +1417,29 @@ fn guarded_dml(
                 .map(|pk| MySql55Dialect.quote_identifier(pk))
                 .collect::<SyncResult<Vec<_>>>()?;
             names.extend(quoted);
-            let placeholders = vec!["?"; names.len()].join(", ");
+            // Match `row_key_predicate` representation for PK components (especially
+            // `PkComponent::Timestamp(epoch > 0)` -> `FROM_UNIXTIME(?)`, review M2).
+            let mut placeholders: Vec<&'static str> = Vec::with_capacity(names.len());
+            for (pk_name, param) in target.primary_key.iter().zip(&key_params) {
+                let pk_col = target
+                    .columns
+                    .iter()
+                    .find(|c| &c.name == pk_name)
+                    .ok_or_else(|| {
+                        SyncError::SchemaMismatch(format!("missing primary key column {pk_name:?}"))
+                    })?;
+                placeholders.push(value_placeholder_for_column(pk_col, param));
+            }
+            for (col_schema, (_, val)) in col_schemas.iter().zip(columns.iter()) {
+                placeholders.push(value_placeholder_for_column(col_schema, val));
+            }
             let mut params = key_params;
             params.extend(values);
             (
                 format!(
-                    "INSERT INTO {qualified} ({}) VALUES ({placeholders})",
-                    names.join(", ")
+                    "INSERT INTO {qualified} ({}) VALUES ({})",
+                    names.join(", "),
+                    placeholders.join(", ")
                 ),
                 Params::Positional(params),
                 RowExpectation::Affected,
@@ -594,7 +1452,11 @@ fn guarded_dml(
             } else {
                 quoted
                     .iter()
-                    .map(|name| format!("{name} = ?"))
+                    .zip(col_schemas.iter().zip(columns.iter()))
+                    .map(|(name, (col_schema, (_, val)))| {
+                        let ph = value_placeholder_for_column(col_schema, val);
+                        format!("{name} = {ph}")
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -910,13 +1772,16 @@ impl GuardedApplyTxn {
             SyncError::ConflictPending("guarded write lacks its primary key".into())
         })?;
         let (sql, params, expectation) = guarded_dml(&mapping.target, key, &write)?;
-        // The loop-guard scope follows the event (a PK move runs both writes under its UPDATE
-        // scope with the new row image), exactly as captured.
-        let scope_key = match verified.op_type {
-            OpType::Delete => verified.old_pk.as_ref(),
-            OpType::Insert | OpType::Update => verified.new_pk.as_ref(),
+        // Bind the loop-guard scope to the PHYSICAL DML statement (review B1):
+        // AFTER DELETE triggers expect ('D', old_pk, NULL, tombstone),
+        // AFTER INSERT triggers expect ('I', NULL, new_pk, new_row),
+        // AFTER UPDATE triggers expect ('U', key, key, new_row).
+        let (physical_op, stmt_old_key, stmt_new_key) = match write {
+            GuardedWrite::Delete => (OpType::Delete, Some(key), None),
+            GuardedWrite::Insert { .. } => (OpType::Insert, None, Some(key)),
+            GuardedWrite::Update { .. } => (OpType::Update, Some(key), Some(key)),
         };
-        let peer_image = if verified.op_type == OpType::Delete {
+        let peer_image = if physical_op == OpType::Delete {
             PeerImageEvidence {
                 mapping_fingerprint: mapping.fingerprint,
                 image_digest: PeerImageEvidence::tombstone_digest(),
@@ -941,7 +1806,7 @@ impl GuardedApplyTxn {
         let version = verified
             .causality
             .as_ref()
-            .and_then(|causality| causality.keys.iter().find(|e| Some(&e.key) == scope_key))
+            .and_then(|causality| causality.keys.iter().find(|e| &e.key == key))
             .map(|evidence| evidence.new_version)
             .ok_or_else(|| {
                 SyncError::ConflictPending("guarded write lacks causal evidence for its key".into())
@@ -949,9 +1814,9 @@ impl GuardedApplyTxn {
         let statement = ApplyStatement {
             schema: &mapping.target.schema_name,
             table: &mapping.target.table_name,
-            op: verified.op_type,
-            old_key: verified.old_pk.as_ref(),
-            new_key: verified.new_pk.as_ref(),
+            op: physical_op,
+            old_key: stmt_old_key,
+            new_key: stmt_new_key,
             origin: self.context.origin_node_id(),
             peer_version: RowVersion {
                 generation: verified.source_generation,
@@ -1187,7 +2052,7 @@ async fn discard(guard: &mut Option<Conn>) {
     }
 }
 
-fn has_active_applying(previous: &[Value]) -> bool {
+pub(crate) fn has_active_applying(previous: &[Value]) -> bool {
     match previous.first() {
         None | Some(Value::NULL) | Some(Value::Int(0)) | Some(Value::UInt(0)) => false,
         Some(Value::Bytes(bytes)) if bytes == b"0" => false,
@@ -1195,7 +2060,7 @@ fn has_active_applying(previous: &[Value]) -> bool {
     }
 }
 
-async fn read_context(conn: &mut Conn) -> SyncResult<Vec<Value>> {
+pub(crate) async fn read_context(conn: &mut Conn) -> SyncResult<Vec<Value>> {
     let row: Row = conn
         .exec_first(SELECT_CONTEXT, ())
         .await

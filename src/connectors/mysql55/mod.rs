@@ -1,10 +1,12 @@
 //! MySQL 5.5 source connectivity and connection-bound pipeline leases.
 
 pub mod acker;
+pub mod applier;
 pub mod apply_guard;
 pub mod dialect;
 pub mod metadata;
 pub mod reader;
+pub mod target_schema;
 pub mod trigger;
 
 use std::{
@@ -192,6 +194,10 @@ impl MySql55Connector {
 
     pub(crate) fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    pub(crate) fn config(&self) -> &NodeConfig {
+        &self.config
     }
 
     pub fn metadata(&self) -> MySql55MetadataInspector {
