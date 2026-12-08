@@ -861,6 +861,42 @@ impl SourceReader for MySql55SourceReader {
     }
 }
 
+pub(crate) const MAX_NODE_ID_BYTES: usize = 128;
+
+/// Validates a node identifier against SPEC §4.2 #3 (non-empty UTF-8, max 128 bytes).
+pub(crate) fn validate_node_id(
+    value: &str,
+    field: &str,
+    make_err: impl FnOnce(String) -> SyncError,
+) -> SyncResult<()> {
+    if value.trim().is_empty() {
+        return Err(make_err(format!("{field} must not be empty")));
+    }
+    if value.len() > MAX_NODE_ID_BYTES {
+        return Err(make_err(format!(
+            "{field} exceeds {MAX_NODE_ID_BYTES} UTF-8 bytes (got {} bytes)",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a directed link's `(source_node_id, target_node_id)` pair (SPEC §4.2 #1, #3).
+pub(crate) fn validate_link_node_ids(
+    source_node_id: &str,
+    target_node_id: &str,
+    make_err: impl Fn(String) -> SyncError,
+) -> SyncResult<()> {
+    validate_node_id(source_node_id, "source_node_id", &make_err)?;
+    validate_node_id(target_node_id, "target_node_id", &make_err)?;
+    if source_node_id == target_node_id {
+        return Err(make_err(format!(
+            "source_node_id and target_node_id must be distinct (got {source_node_id:?})"
+        )));
+    }
+    Ok(())
+}
+
 fn lease_lost(message: &str) -> SyncError {
     SyncError::TransactionError {
         kind: TransactionKind::LeaseLost,

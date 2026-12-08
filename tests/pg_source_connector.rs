@@ -1263,7 +1263,7 @@ async fn acker_retry_counts_once_when_mysql_fence_release_fails_after_pg_commit(
                     let waiting: bool = observer.query_one(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
                            AND state = 'active' AND wait_event_type = 'Lock'
-                           AND query LIKE 'SELECT status, attempts FROM %')",
+                           AND query LIKE 'SELECT status, attempts%FROM %')",
                         &[],
                     ).await?.get(0);
                     if waiting {
@@ -1389,5 +1389,301 @@ async fn gap04_deletes_exact_mysql_then_pg_acks_and_keeps_the_maximum_id() -> Re
         ensure!(source_high == "5" && target_high == Some(5));
         Ok(())
     }.await;
+    f.finish(outcome).await
+}
+
+#[tokio::test]
+async fn pg_source_rejects_empty_and_mismatched_node_ids_across_trigger_lease_reader_acker()
+-> Result<()> {
+    let mut f = Fixture::new().await?;
+    let outcome = async {
+        let table = f.simple_table("item").await?;
+        let manager = f.triggers()?;
+        let target = f.mysql().await?;
+
+        // 1. Scope / TriggerManager / Lease validation rejects empty, whitespace, >128B UTF-8, NUL, and self-loop.
+        let over_128 = "a".repeat(129);
+        let over_128_utf8 = "节".repeat(43);
+        for bad in ["", "   ", " pg", "pg ", "pg\0x", over_128.as_str(), over_128_utf8.as_str()] {
+            let bad_src = PgSourceScope {
+                source_node_id: bad.into(),
+                ..f.scope()
+            };
+            let bad_peer = PgSourceScope {
+                peer_node_id: bad.into(),
+                ..f.scope()
+            };
+            ensure!(PgTriggerManager::new(f.source.clone(), bad_src.clone(), f.apply_role.clone()).is_err());
+            ensure!(PgTriggerManager::new(f.source.clone(), bad_peer.clone(), f.apply_role.clone()).is_err());
+            ensure!(PgLease::acquire(&f.source, &target, bad_src).await.is_err());
+            ensure!(PgLease::acquire(&f.source, &target, bad_peer).await.is_err());
+        }
+        let self_scope = PgSourceScope {
+            peer_node_id: "pg".into(),
+            ..f.scope()
+        };
+        ensure!(PgTriggerManager::new(f.source.clone(), self_scope.clone(), f.apply_role.clone()).is_err());
+        ensure!(PgLease::acquire(&f.source, &target, self_scope).await.is_err());
+
+        // 2. PG trigger rejects inbound apply_role DML when PG sync_pipeline_state has DEFAULT '' or mismatched target_node_id.
+        let capture = manager.install(&table).await?;
+        let db = f.source.connect_dedicated().await?;
+        let mut writer = f.app_connector(&f.apply_role)?.connect_dedicated().await?;
+
+        db.execute(
+            &format!(
+                "UPDATE {}.sync_pipeline_state SET target_node_id = ''
+                 WHERE pipeline_id = $1 AND source_node_id = 'my'",
+                f.schema
+            ),
+            &[&f.database],
+        )
+        .await?;
+        {
+            let tx = writer.transaction().await?;
+            authorize_apply(&tx, "public.item", "INSERT", None, Some(10)).await?;
+            tx.batch_execute("SET LOCAL bifrost.applying = 'on'").await?;
+            ensure!(
+                tx.batch_execute("INSERT INTO public.item VALUES (10, NULL)").await.is_err(),
+                "trigger must reject empty sync_pipeline_state.target_node_id"
+            );
+            tx.rollback().await?;
+        }
+        db.execute(
+            &format!(
+                "UPDATE {}.sync_pipeline_state SET target_node_id = 'other_pg'
+                 WHERE pipeline_id = $1 AND source_node_id = 'my'",
+                f.schema
+            ),
+            &[&f.database],
+        )
+        .await?;
+        {
+            let tx = writer.transaction().await?;
+            authorize_apply(&tx, "public.item", "INSERT", None, Some(10)).await?;
+            tx.batch_execute("SET LOCAL bifrost.applying = 'on'").await?;
+            ensure!(
+                tx.batch_execute("INSERT INTO public.item VALUES (10, NULL)").await.is_err(),
+                "trigger must reject mismatched sync_pipeline_state.target_node_id"
+            );
+            tx.rollback().await?;
+        }
+        // Restore valid target_node_id = 'pg'.
+        db.execute(
+            &format!(
+                "UPDATE {}.sync_pipeline_state SET target_node_id = 'pg'
+                 WHERE pipeline_id = $1 AND source_node_id = 'my'",
+                f.schema
+            ),
+            &[&f.database],
+        )
+        .await?;
+
+        // 3. PgLease::acquire rejects empty or mismatched target_node_id in MySQL or PG sync_pipeline_state.
+        let mut mysql = target.get_conn().await?;
+        for bad_tgt in ["", "other_mysql"] {
+            mysql
+                .exec_drop(
+                    "UPDATE sync_pipeline_state SET target_node_id = ?
+                     WHERE pipeline_id = ? AND source_node_id = 'pg'",
+                    (bad_tgt, &f.database),
+                )
+                .await?;
+            ensure!(matches!(
+                PgLease::acquire(&f.source, &target, f.scope()).await,
+                Err(SyncError::LeaseLost(_))
+            ));
+            let epoch_after: u64 = mysql
+                .query_first("SELECT lease_epoch FROM sync_pipeline_state")
+                .await?
+                .unwrap();
+            ensure!(epoch_after == 0, "failed lease takeover must not bump MySQL lease_epoch");
+        }
+        mysql
+            .exec_drop(
+                "UPDATE sync_pipeline_state SET target_node_id = 'my'
+                 WHERE pipeline_id = ? AND source_node_id = 'pg'",
+                (&f.database,),
+            )
+            .await?;
+
+        // Seed PG sync_pipeline_state row for (pipeline_id, 'pg') with DEFAULT '' target_node_id -> PgLease::acquire fails closed!
+        db.execute(
+            &format!(
+                "INSERT INTO {}.sync_pipeline_state (pipeline_id, source_node_id, source_generation, lease_epoch, holder_id)
+                 VALUES ($1, 'pg', 7, 0, '')",
+                f.schema
+            ),
+            &[&f.database],
+        )
+        .await?;
+        ensure!(matches!(
+            PgLease::acquire(&f.source, &target, f.scope()).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        let epoch_after_pg_empty: u64 = mysql
+            .query_first("SELECT lease_epoch FROM sync_pipeline_state")
+            .await?
+            .unwrap();
+        ensure!(epoch_after_pg_empty == 0);
+        // Fix PG source fence row to 'my' and acquire lease cleanly.
+        db.execute(
+            &format!(
+                "UPDATE {}.sync_pipeline_state SET target_node_id = 'my'
+                 WHERE pipeline_id = $1 AND source_node_id = 'pg'",
+                f.schema
+            ),
+            &[&f.database],
+        )
+        .await?;
+
+        let mut lease = PgLease::acquire(&f.source, &target, f.scope()).await?;
+        let reader = PgReader::new(&lease, vec![capture])?;
+
+        // 4. Produce real business capture rows and verify PgReader & PgAcker reject empty/mismatched origin_node_id / peer_node_id.
+        let large = vec![0xaa_u8; 64];
+        db.execute("INSERT INTO public.item VALUES (1, $1)", &[&large]).await?;
+        db.execute("INSERT INTO public.item VALUES (2, $1)", &[&large]).await?;
+        let valid_events = reader.poll_pending(&mut lease, 10).await?;
+        ensure!(valid_events.len() == 2);
+        ensure!(valid_events[0].origin_node_id.as_deref() == Some("pg"));
+        let ev1_id = valid_events[0].identity();
+        let ev2_id = valid_events[1].identity();
+        let changes1 = reader.resolve_event(&mut lease, &valid_events[0]).await?;
+        let ext_req1 = ExternalColumnRead {
+            scope: lease.context().scope.clone(),
+            event: ev1_id,
+            key: changes1[0].source_key.clone(),
+            mapping_fingerprint: valid_events[0].new_row_payload.as_ref().unwrap().mapping_fingerprint(),
+            column_ordinal: 1,
+            expected_version: RowVersion { generation: 7, version: ev1_id.event_id },
+            byte_len: large.len() as u64,
+            sha256: Sha256::digest(&large).into(),
+            chunk_bytes: NonZeroUsize::new(32).unwrap(),
+        };
+
+        // Test reader.poll_pending & reader.resolve_event & reader.read_external_column & PgAcker against empty/mismatched origin_node_id and peer_node_id:
+        for (bad_origin, bad_peer, expected_poll_err) in [
+            ("", "my", true),
+            ("rogue", "my", true),
+            ("pg", "", true),
+            ("pg", "other_peer", true),
+            ("my", "my", false), // peer-origin allowed through poll_pending for target LoopGuardViolation, MUST be rejected by resolve/read_external/acker!
+        ] {
+            db.execute(
+                &format!(
+                    "UPDATE {}.sync_outbox SET origin_node_id = $1, peer_node_id = $2 WHERE id = $3",
+                    f.schema
+                ),
+                &[&bad_origin, &bad_peer, &(ev1_id.event_id as i64)],
+            )
+            .await?;
+
+            if expected_poll_err {
+                ensure!(
+                    reader.poll_pending(&mut lease, 10).await.is_err(),
+                    "poll_pending must reject origin={bad_origin:?} peer={bad_peer:?}"
+                );
+            } else {
+                let polled = reader.poll_pending(&mut lease, 10).await?;
+                ensure!(polled.iter().any(|e| e.event_id == ev1_id.event_id && e.origin_node_id.as_deref() == Some("my")));
+                let peer_ev = polled.into_iter().find(|e| e.event_id == ev1_id.event_id).unwrap();
+                ensure!(matches!(
+                    reader.resolve_event(&mut lease, &peer_ev).await,
+                    Err(SyncError::InvalidEventOrigin(_))
+                ));
+            }
+
+            let mut staging = Vec::new();
+            ensure!(
+                matches!(
+                    reader.read_external_column(&mut lease, &ext_req1, &mut staging).await,
+                    Err(SyncError::InvalidEventOrigin(_)) | Err(SyncError::LeaseLost(_))
+                ),
+                "read_external_column must reject origin={bad_origin:?} peer={bad_peer:?}"
+            );
+            ensure!(staging.is_empty());
+
+            f.committed_mysql_event(ev1_id.event_id, true).await?;
+            let mut acker = PgAcker::new(&mut lease);
+            ensure!(
+                matches!(
+                    acker.ack_events(&[ev1_id]).await,
+                    Err(SyncError::InvalidEventOrigin(_))
+                ),
+                "ack_events must reject origin={bad_origin:?} peer={bad_peer:?}"
+            );
+            ensure!(matches!(
+                acker.pending_attempts(ev1_id).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            ensure!(matches!(
+                acker
+                    .schedule_retry(
+                        ev1_id,
+                        0,
+                        std::time::Duration::from_secs(10),
+                        &SyncError::ConflictPending("test".into())
+                    )
+                    .await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            ensure!(matches!(
+                acker.pause(ev1_id, &SyncError::ConflictPending("test".into())).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            ensure!(matches!(
+                acker
+                    .dead_letter(ev1_id, &SyncError::ConflictPending("test".into()))
+                    .await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+
+            // Confirm zero side effects on outbox status, attempts, HWM, and dead_letter.
+            let outbox_row = db
+                .query_one(
+                    &format!("SELECT status, attempts FROM {}.sync_outbox WHERE id = $1", f.schema),
+                    &[&(ev1_id.event_id as i64)],
+                )
+                .await?;
+            ensure!(outbox_row.get::<_, i16>(0) == 0 && outbox_row.get::<_, i32>(1) == 0);
+            let dlq_cnt: i64 = db
+                .query_one(&format!("SELECT COUNT(*) FROM {}.sync_dead_letter", f.schema), &[])
+                .await?
+                .get(0);
+            ensure!(dlq_cnt == 0);
+            let hwm: String = db
+                .query_one(&format!("SELECT high_water_mark::text FROM {}.sync_outbox_meta", f.schema), &[])
+                .await?
+                .get(0);
+            ensure!(hwm == "0");
+        }
+
+        // Also prove resume rejects a paused row whose origin_node_id was emptied to DEFAULT ''.
+        {
+            let mut acker = PgAcker::new(&mut lease);
+            acker.pause(ev2_id, &SyncError::ConflictPending("pause valid".into())).await?;
+            db.execute(
+                &format!("UPDATE {}.sync_outbox SET origin_node_id = DEFAULT WHERE id = $1", f.schema),
+                &[&(ev2_id.event_id as i64)],
+            )
+            .await?;
+            ensure!(matches!(
+                acker.resume(ev2_id).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            let st: i16 = db
+                .query_one(
+                    &format!("SELECT status FROM {}.sync_outbox WHERE id = $1", f.schema),
+                    &[&(ev2_id.event_id as i64)],
+                )
+                .await?
+                .get(0);
+            ensure!(st == 3, "failed resume must preserve PAUSED status");
+        }
+
+        Ok(())
+    }
+    .await;
     f.finish(outcome).await
 }

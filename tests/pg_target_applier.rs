@@ -982,14 +982,14 @@ async fn one_way_fencing_fk_topological_composite_pk_and_dedup() -> Result<()> {
     let qoutbox = quote_qualified_pg_table(&fixture.schema, OUTBOX_TABLE)?;
     pg_client
         .batch_execute(&format!(
-            "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"capture_generation\", \"status\", \"created_at\", \"acked_at\")
+            "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"origin_node_id\", \"peer_node_id\", \"capture_generation\", \"status\", \"created_at\", \"acked_at\")
              VALUES
-                ('parents', 'I', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
-                ('parents', 'I', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
-                ('comp_items', 'I', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
-                ('comp_items', 'U', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
-                ('parents', 'D', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
-                ('parents', 'I', 7, 0, NOW(), NULL);"
+                ('parents', 'I', '{source_node}', '{target_node}', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                ('parents', 'I', '{source_node}', '{target_node}', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                ('comp_items', 'I', '{source_node}', '{target_node}', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                ('comp_items', 'U', '{source_node}', '{target_node}', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                ('parents', 'D', '{source_node}', '{target_node}', 7, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                ('parents', 'I', '{source_node}', '{target_node}', 7, 0, NOW(), NULL);"
         ))
         .await?;
     let mut lease_conn = fixture.admin.connect_dedicated().await?;
@@ -2369,10 +2369,10 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             mc.exec_drop(
                 format!(
                     "INSERT INTO `{repair_mysql_db}`.`sync_pipeline_state`
-                     (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`)
-                     VALUES (?, ?, ?, 1)"
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`)
+                     VALUES (?, ?, ?, ?, ?, '', 1, UTC_TIMESTAMP())"
                 ),
-                (pipeline_id, mysql_gen, reverse_epoch),
+                (pipeline_id, pg_node, mysql_node, pg_gen, reverse_epoch),
             )
             .await?;
             mc.query_drop(format!(
@@ -3943,10 +3943,10 @@ async fn bidirectional_predecessor_chain_live_absent_and_newer_wins() -> Result<
     let outbox_id: i64 = pg_client
         .query_one(
             &format!(
-                "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"capture_generation\", \"created_at\")
-                 VALUES ('parents', 'U', $1::text::numeric(20,0), NOW()) RETURNING \"id\""
+                "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"origin_node_id\", \"peer_node_id\", \"capture_generation\", \"created_at\")
+                 VALUES ('parents', 'U', $1, $2, $3::text::numeric(20,0), NOW()) RETURNING \"id\""
             ),
-            &[&pg_gen.to_string()],
+            &[&pg_node, &mysql_node, &pg_gen.to_string()],
         )
         .await?
         .get(0);
@@ -4759,10 +4759,10 @@ async fn r2_m5_default_entry_newer_wins_uses_measured_clock() -> Result<()> {
         let outbox_id: i64 = client
             .query_one(
                 &format!(
-                    "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"capture_generation\", \"created_at\")
-                     VALUES ('parents', 'U', $1::text::numeric(20,0), NOW()) RETURNING \"id\""
+                    "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"origin_node_id\", \"peer_node_id\", \"capture_generation\", \"created_at\")
+                     VALUES ('parents', 'U', $1, $2, $3::text::numeric(20,0), NOW()) RETURNING \"id\""
                 ),
-                &[&R2_PG_GEN.to_string()],
+                &[&R2_PG, &R2_MYSQL, &R2_PG_GEN.to_string()],
             )
             .await?
             .get(0);
@@ -4891,8 +4891,8 @@ async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
         for (id, status, acked_days) in [(1, 1, Some(10)), (2, 0, None), (3, 1, Some(1)), (4, 1, Some(10)), (5, 1, Some(10)), (6, 1, Some(10))] {
             let acked = acked_days.map_or("NULL".to_owned(), |d| format!("DATE_SUB(NOW(), INTERVAL {d} DAY)"));
             mc.query_drop(format!(
-                "INSERT INTO `{db}`.`sync_outbox` (`id`, `table_name`, `op_type`, `status`, `created_at`, `next_attempt_at`, `acked_at`)
-                 VALUES ({id}, 'parents', 'U', {status}, NOW(), NOW(), {acked})"
+                "INSERT INTO `{db}`.`sync_outbox` (`id`, `table_name`, `op_type`, `origin_node_id`, `peer_node_id`, `status`, `created_at`, `next_attempt_at`, `acked_at`)
+                 VALUES ({id}, 'parents', 'U', '{R2_MYSQL}', '{R2_PG}', {status}, NOW(), NOW(), {acked})"
             ))
             .await?;
         }
@@ -5057,4 +5057,456 @@ async fn r2_c4_concurrent_same_key_insert_during_first_touch_rolls_back() -> Res
     assert!(env.ledger().await?.is_empty());
     assert_eq!(env.parent(97).await?, Some(("concurrent".into(), 7)));
     env.fixture.cleanup().await
+}
+
+#[tokio::test]
+async fn pg_target_applier_rejects_empty_and_mismatched_node_ids_fail_closed() -> Result<()> {
+    let fixture = IsolatedPgApplierFixture::new("node_id_reject").await?;
+    let pipeline_id = "pipe_node_id_reject";
+    let mysql_node = "mysql_src";
+    let pg_node = "pg_tgt";
+    let holder_id = "holder-node-id";
+    let mysql_gen = 5_u64;
+    let pg_gen = 11_u64;
+    let lease_epoch = 1_u64;
+
+    fixture.seed_outbox_meta(pg_gen).await?;
+    fixture.register_capture_layouts(pg_gen).await?;
+
+    let pg_client = fixture.pool.get_client_with_reconnect().await?;
+    let qstate = quote_qualified_pg_table(&fixture.schema, PIPELINE_STATE_TABLE)?;
+    let qapplied = quote_qualified_pg_table(&fixture.schema, APPLIED_EVENTS_TABLE)?;
+    let qdlq = quote_qualified_pg_table(&fixture.schema, DEAD_LETTER_TABLE)?;
+    let qaudit = quote_qualified_pg_table(&fixture.schema, CONFLICT_AUDIT_TABLE)?;
+    let qparents = quote_qualified_pg_table(&fixture.schema, "parents")?;
+    let qcand = quote_qualified_pg_table(&fixture.schema, CONFLICT_CANDIDATES_TABLE)?;
+    let qoutbox = quote_qualified_pg_table(&fixture.schema, OUTBOX_TABLE)?;
+    let qrow_state = quote_qualified_pg_table(&fixture.schema, ROW_STATE_TABLE)?;
+
+    // 1. Constructor rejects empty / whitespace / >128-byte UTF-8 / NUL target_node_id.
+    let over_128 = "a".repeat(129);
+    let over_128_utf8 = "节".repeat(43);
+    for bad in [
+        "",
+        "   ",
+        " pg",
+        "pg ",
+        "pg\0x",
+        over_128.as_str(),
+        over_128_utf8.as_str(),
+    ] {
+        assert!(matches!(
+            PgTargetApplier::new(fixture.pool.clone(), bad, holder_id, vec![]),
+            Err(SyncError::ConfigurationError(_))
+        ));
+    }
+
+    let applier = fixture
+        .build_applier(pipeline_id, pg_node, holder_id)
+        .await?;
+    applier.ensure_applier_tables().await?;
+
+    let scope = EventScope {
+        pipeline_id: pipeline_id.into(),
+        source_node_id: mysql_node.into(),
+        source_generation: mysql_gen,
+    };
+    let ctx = ApplyContext {
+        scope: scope.clone(),
+        lease_epoch: LeaseEpoch(lease_epoch),
+    };
+    let proof_key = AuditKey::for_pipeline(b"0123456789abcdef0123456789abcdef", pipeline_id)?;
+    let bidi_ctx = BidirectionalApplyContext::new(ctx.clone(), pg_node.into())?
+        .with_target_authority(pg_gen, proof_key.clone())?;
+    let policy = ConflictPolicy {
+        detect_type: ConflictDetectType::UseChangedData,
+        resolve_type: ConflictResolveType::NodePriority,
+        node_priority: NodePriority {
+            preferred_node: mysql_node.into(),
+        },
+        max_clock_skew_ms: None,
+    };
+
+    let one_way_ev = OutboxEvent {
+        event_id: 1,
+        source_generation: mysql_gen,
+        origin_node_id: None,
+        table_name: "parents".into(),
+        op_type: OpType::Insert,
+        old_pk: None,
+        new_pk: Some(single_pk(10)),
+        old_row_payload: None,
+        new_row_payload: None,
+        causality: None,
+        created_at: Utc::now(),
+    };
+    let one_way_batch = ApplyBatch::new(
+        scope.clone(),
+        vec![one_way_ev.clone()],
+        vec![mapping(
+            "parents",
+            single_pk(10),
+            parent_change(OpType::Insert, 10, "p10", 10),
+            vec![1],
+        )],
+    )?;
+    let bidi_ev = make_bidi_event(
+        &scope,
+        pg_node,
+        pg_gen,
+        2,
+        20,
+        "p20",
+        20,
+        0,
+        1,
+        vec![0, 1, 2],
+    )?;
+    let bidi_batch = BidirectionalApplyBatch {
+        batch: ApplyBatch::new(
+            scope.clone(),
+            vec![bidi_ev.clone()],
+            vec![mapping(
+                "parents",
+                single_pk(20),
+                parent_change(OpType::Update, 20, "p20", 20),
+                vec![2],
+            )],
+        )?,
+        policy_version: 1,
+        policies: BTreeMap::from([("parents".into(), policy.clone())]),
+    };
+
+    // 2. Insert sync_pipeline_state using DEFAULT '' for target_node_id and test all target paths fail closed.
+    pg_client
+        .execute(
+            &format!(
+                "INSERT INTO {qstate} (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"lease_epoch\", \"holder_id\")
+                 VALUES ($1, $2, $3::text::numeric, $4, $5)"
+            ),
+            &[&pipeline_id, &mysql_node, &mysql_gen.to_string(), &(lease_epoch as i64), &holder_id],
+        )
+        .await?;
+
+    for bad_label in ["DEFAULT ''", "mismatched 'other_pg'"] {
+        if bad_label.starts_with("mismatched") {
+            pg_client
+                .execute(
+                    &format!(
+                        "UPDATE {qstate} SET \"target_node_id\" = 'other_pg'
+                         WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
+                    ),
+                    &[&pipeline_id, &mysql_node],
+                )
+                .await?;
+        }
+
+        assert!(
+            matches!(
+                applier.apply_one_way_fenced(&ctx, &one_way_batch).await,
+                Err(SyncError::LeaseLost(_))
+            ),
+            "{bad_label}: apply_one_way_fenced must reject"
+        );
+        assert!(
+            matches!(
+                applier
+                    .apply_bidirectional_with_live_observation(&bidi_ctx, &bidi_batch, None)
+                    .await,
+                Err(SyncError::LeaseLost(_))
+            ),
+            "{bad_label}: apply_bidirectional_with_live_observation must reject"
+        );
+        assert!(
+            matches!(
+                applier.advance_lease_epoch(&scope, holder_id).await,
+                Err(SyncError::LeaseLost(_))
+            ),
+            "{bad_label}: advance_lease_epoch must reject without overwriting target_node_id"
+        );
+        assert!(
+            matches!(
+                applier.event_watermark(pipeline_id).await,
+                Err(SyncError::LeaseLost(_))
+            ),
+            "{bad_label}: event_watermark must reject"
+        );
+        assert!(
+            matches!(
+                applier
+                    .write_dead_letter(&ctx, &bidi_ev, &SyncError::ConflictPending("dlq".into()))
+                    .await,
+                Err(SyncError::LeaseLost(_))
+            ),
+            "{bad_label}: write_dead_letter must reject"
+        );
+        let audit_rec = ConflictAuditRecord {
+            resolution_id: [0x55; 32],
+            pipeline_id: pipeline_id.into(),
+            table_name: "parents".into(),
+            keys: vec![ConflictAuditKey {
+                redacted_key_id: proof_key.redact("parents", &single_pk(20).encode()?),
+                candidates: BTreeMap::from([(
+                    mysql_node.into(),
+                    RowVersion {
+                        generation: mysql_gen,
+                        version: 2,
+                    },
+                )]),
+            }],
+            policy_version: 1,
+            policy: policy.clone(),
+            conflict_type: ConflictType::ConcurrentUpdate,
+            resolution: ConflictResolution::PendingManual,
+            state: ConflictAuditState::Pending,
+            operator: None,
+            recorded_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert!(
+            matches!(
+                applier.write_conflict_audit(&bidi_ctx, &audit_rec).await,
+                Err(SyncError::LeaseLost(_))
+            ),
+            "{bad_label}: write_conflict_audit must reject"
+        );
+
+        let p_cnt: i64 = pg_client
+            .query_one(&format!("SELECT COUNT(*) FROM {qparents}"), &[])
+            .await?
+            .get(0);
+        let a_cnt: i64 = pg_client
+            .query_one(&format!("SELECT COUNT(*) FROM {qapplied}"), &[])
+            .await?
+            .get(0);
+        let d_cnt: i64 = pg_client
+            .query_one(&format!("SELECT COUNT(*) FROM {qdlq}"), &[])
+            .await?
+            .get(0);
+        let au_cnt: i64 = pg_client
+            .query_one(&format!("SELECT COUNT(*) FROM {qaudit}"), &[])
+            .await?
+            .get(0);
+        assert_eq!(
+            (p_cnt, a_cnt, d_cnt, au_cnt),
+            (0, 0, 0, 0),
+            "{bad_label} must leave zero side effects"
+        );
+    }
+
+    // 3. Seed valid target_node_id, then test empty / mismatched origin_node_id & candidate / outbox rejections.
+    fixture
+        .seed_pipeline_fence(
+            pipeline_id,
+            mysql_node,
+            pg_node,
+            mysql_gen,
+            lease_epoch,
+            holder_id,
+        )
+        .await?;
+
+    // Empty / loopback / rogue origin_node_id on bidirectional apply must fail closed with zero side effects.
+    for bad_origin in [
+        None,
+        Some("".to_owned()),
+        Some(pg_node.to_owned()),
+        Some("rogue_node".to_owned()),
+    ] {
+        let mut ev = bidi_ev.clone();
+        ev.origin_node_id = bad_origin.clone();
+        let batch = BidirectionalApplyBatch {
+            batch: ApplyBatch::new(scope.clone(), vec![ev], bidi_batch.batch.changes().to_vec())?,
+            policy_version: 1,
+            policies: BTreeMap::from([("parents".into(), policy.clone())]),
+        };
+        let res = applier
+            .apply_bidirectional_with_live_observation(&bidi_ctx, &batch, None)
+            .await;
+        assert!(res.is_err(), "origin {bad_origin:?} must fail closed");
+    }
+
+    // write_dead_letter rejects Some("") and >128-byte origin_node_id with zero DLQ side effects.
+    for bad_origin in [Some("".to_owned()), Some("x".repeat(129))] {
+        let mut ev = bidi_ev.clone();
+        ev.origin_node_id = bad_origin;
+        assert!(matches!(
+            applier
+                .write_dead_letter(&ctx, &ev, &SyncError::ConflictPending("bad origin".into()))
+                .await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+    }
+    assert_eq!(
+        pg_client
+            .query_one(&format!("SELECT COUNT(*) FROM {qdlq}"), &[])
+            .await?
+            .get::<_, i64>(0),
+        0
+    );
+
+    // write_conflict_audit rejects mismatched context target_node_id.
+    let wrong_target_ctx = BidirectionalApplyContext::new(ctx.clone(), "other_pg".into())?
+        .with_target_authority(pg_gen, proof_key.clone())?;
+    let audit_rec = ConflictAuditRecord {
+        resolution_id: [0x66; 32],
+        pipeline_id: pipeline_id.into(),
+        table_name: "parents".into(),
+        keys: vec![ConflictAuditKey {
+            redacted_key_id: proof_key.redact("parents", &single_pk(20).encode()?),
+            candidates: BTreeMap::from([(
+                mysql_node.into(),
+                RowVersion {
+                    generation: mysql_gen,
+                    version: 2,
+                },
+            )]),
+        }],
+        policy_version: 1,
+        policy: policy.clone(),
+        conflict_type: ConflictType::ConcurrentUpdate,
+        resolution: ConflictResolution::PendingManual,
+        state: ConflictAuditState::Pending,
+        operator: None,
+        recorded_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert!(matches!(
+        applier
+            .write_conflict_audit(&wrong_target_ctx, &audit_rec)
+            .await,
+        Err(SyncError::LeaseLost(_))
+    ));
+    assert_eq!(
+        pg_client
+            .query_one(&format!("SELECT COUNT(*) FROM {qaudit}"), &[])
+            .await?
+            .get::<_, i64>(0),
+        0
+    );
+
+    // inspect_pending_repairs rejects candidate row with empty target_node_id / mismatched target_node_id.
+    let fp = MappingFingerprint([0x11; 32]);
+    let zero_bl = encode_peer_baseline(0, 0, fp, PeerImageEvidence::absent_digest());
+    pg_client
+        .execute(
+            &format!(
+                "INSERT INTO {qcand} (
+                    \"pipeline_id\", \"resolution_id\", \"table_name\", \"key_payload\",
+                    \"source_node_id\", \"source_generation\", \"source_event_id\", \"source_version\",
+                    \"target_node_id\", \"target_generation\", \"target_version\", \"policy_version\",
+                    \"resolution_outcome\", \"winning_peer_baseline\", \"audit_state\"
+                 ) VALUES ($1, $2, 'parents', $3, $4, 5, 1, 1, '', 11, 1, 1, 'PendingManual', $5, 'Pending')"
+            ),
+            &[
+                &pipeline_id,
+                &[0x77_u8; 32].as_slice(),
+                &single_pk(20).encode()?.as_slice(),
+                &mysql_node,
+                &zero_bl.as_slice(),
+            ],
+        )
+        .await?;
+    assert!(matches!(
+        applier.inspect_pending_repairs(pipeline_id).await,
+        Err(SyncError::LeaseLost(_))
+    ));
+    pg_client
+        .execute(&format!("DELETE FROM {qcand}"), &[])
+        .await?;
+
+    // UseTimestamp + NewerWins rejects sync_outbox row with DEFAULT '' origin_node_id / peer_node_id.
+    let bad_outbox_id: i64 = pg_client
+        .query_one(
+            &format!(
+                "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"capture_generation\", \"created_at\")
+                 VALUES ('parents', 'U', $1::text::numeric(20,0), NOW()) RETURNING \"id\""
+            ),
+            &[&pg_gen.to_string()],
+        )
+        .await?
+        .get(0);
+    pg_client
+        .execute(
+            &format!(
+                "INSERT INTO {qparents} (\"id\", \"name\", \"score\") VALUES (50, 'pg_ts', 50)"
+            ),
+            &[],
+        )
+        .await?;
+    let shared_base = parent_row_payload(50, "shared_base", 10)?;
+    let shared_digest = shared_base.digest(RowPayloadLimits::UNBOUNDED)?;
+    pg_client
+        .execute(
+            &format!(
+                "INSERT INTO {qrow_state} (\"pipeline_id\", \"table_name\", \"key_payload\", \"source_generation\", \"local_version\", \"peer_baseline\")
+                 VALUES ($1, 'parents', $2, $3::text::numeric(20,0), $4, $5)"
+            ),
+            &[
+                &pipeline_id,
+                &single_pk(50).encode()?.as_slice(),
+                &pg_gen.to_string(),
+                &bad_outbox_id,
+                &encode_peer_baseline(mysql_gen, 1, fp, shared_digest).as_slice(),
+            ],
+        )
+        .await?;
+    let ts_policy = ConflictPolicy {
+        detect_type: ConflictDetectType::UseTimestamp,
+        resolve_type: ConflictResolveType::NewerWins,
+        node_priority: NodePriority {
+            preferred_node: mysql_node.into(),
+        },
+        max_clock_skew_ms: Some(5_000),
+    };
+    let ts_ev = make_bidi_event(
+        &scope,
+        pg_node,
+        pg_gen,
+        51,
+        50,
+        "mysql_ts",
+        50,
+        1,
+        2,
+        vec![1],
+    )?;
+    let ts_batch = BidirectionalApplyBatch {
+        batch: ApplyBatch::new(
+            scope,
+            vec![ts_ev],
+            vec![mapping(
+                "parents",
+                single_pk(50),
+                parent_change(OpType::Update, 50, "mysql_ts", 50),
+                vec![51],
+            )],
+        )?,
+        policy_version: 1,
+        policies: BTreeMap::from([("parents".into(), ts_policy)]),
+    };
+    let ts_res = applier
+        .apply_bidirectional_with_live_observation(
+            &bidi_ctx,
+            &ts_batch,
+            Some(ClockEvidence {
+                observed_skew_ms: 10,
+                common_fractional_digits: 0,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(ts_res, Err(SyncError::InvalidEventOrigin(_))),
+        "UseTimestamp lookup on empty-origin outbox row must fail closed: {ts_res:?}"
+    );
+    assert_eq!(
+        pg_client
+            .query_one(&format!("SELECT COUNT(*) FROM {qapplied}"), &[])
+            .await?
+            .get::<_, i64>(0),
+        0
+    );
+
+    fixture.cleanup().await?;
+    Ok(())
 }

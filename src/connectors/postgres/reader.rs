@@ -30,7 +30,10 @@ use super::{
         PgCaptureTable, PgSourceScope, ROW_STATE_TABLE, config_error,
     },
     pool::run_pg,
-    schema::{OUTBOX_TABLE, quote_pg_identifier, quote_qualified_pg_table},
+    schema::{
+        OUTBOX_TABLE, is_valid_node_id, quote_pg_identifier, quote_qualified_pg_table,
+        validate_node_id_origin,
+    },
     trigger::PgVerifiedCapture,
 };
 
@@ -137,6 +140,12 @@ impl PgReader {
             .source_transaction(IsolationLevel::RepeatableRead)
             .await?;
         let event = self.load_event(&tx, timeout, requested.identity()).await?;
+        if event.origin_node_id.as_deref() != Some(self.scope.source_node_id.as_str()) {
+            return Err(SyncError::InvalidEventOrigin(format!(
+                "PostgreSQL event {} origin {:?} does not match configured source {:?}",
+                event.event_id, event.origin_node_id, self.scope.source_node_id
+            )));
+        }
         if &event != requested {
             return Err(invalid(
                 "requested event differs from its persisted PostgreSQL capture",
@@ -235,6 +244,12 @@ impl PgReader {
             .source_transaction(IsolationLevel::RepeatableRead)
             .await?;
         let event = self.load_event(&tx, timeout, request.event).await?;
+        if event.origin_node_id.as_deref() != Some(self.scope.source_node_id.as_str()) {
+            return Err(SyncError::InvalidEventOrigin(format!(
+                "PostgreSQL external read event {} origin {:?} does not match configured source {:?}",
+                event.event_id, event.origin_node_id, self.scope.source_node_id
+            )));
+        }
         self.read_external_in(&tx, timeout, &event, request, staging)
             .await?;
         run_pg(
@@ -386,8 +401,18 @@ impl PgReader {
         let id = u64::try_from(row.get::<_, i64>(0))
             .map_err(|_| invalid("negative PostgreSQL outbox event ID"))?;
         let generation = parse::<u64>(row.get(1))?;
-        if generation != self.scope.source_generation
-            || row.get::<_, &str>(3) != self.scope.peer_node_id
+        let origin_node_id: &str = row.get(2);
+        let peer_node_id: &str = row.get(3);
+        validate_node_id_origin(origin_node_id, "sync_outbox.origin_node_id")?;
+        if origin_node_id != self.scope.source_node_id && origin_node_id != self.scope.peer_node_id
+        {
+            return Err(SyncError::InvalidEventOrigin(format!(
+                "PostgreSQL outbox event {id} has unknown origin_node_id {origin_node_id:?}"
+            )));
+        }
+        if !is_valid_node_id(peer_node_id)
+            || peer_node_id != self.scope.peer_node_id
+            || generation != self.scope.source_generation
             || id == 0
         {
             return Err(SyncError::LeaseLost(
@@ -465,7 +490,7 @@ impl PgReader {
         Ok(OutboxEvent {
             event_id: id,
             source_generation: generation,
-            origin_node_id: Some(row.get(2)),
+            origin_node_id: Some(origin_node_id.to_owned()),
             table_name,
             op_type,
             old_pk: old.as_ref().map(|side| side.key.clone()),

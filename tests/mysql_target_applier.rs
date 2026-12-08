@@ -25,8 +25,9 @@ use bifrost::connectors::mysql55::{
     dialect::{MySql55Dialect, MySql55RowLayout},
     metadata::BidirectionalPreflightOptions,
     target_schema::{
-        APPLIED_EVENTS_TABLE, CONFLICT_HANDOFF_TABLE, ConflictHandoffRecord,
-        MySql55TargetSchemaManager, TARGET_PIPELINE_STATE_TABLE,
+        APPLIED_EVENTS_TABLE, BOOTSTRAP_STATE_TABLE, CONFLICT_HANDOFF_TABLE, ConflictHandoffRecord,
+        DEAD_LETTER_TABLE, MySql55TargetSchemaManager, MySqlBootstrapStateRow,
+        TARGET_PIPELINE_STATE_TABLE, TARGET_ROW_VERSIONS_TABLE,
     },
     trigger::{BidirectionalCapture, TriggerManager},
 };
@@ -2977,6 +2978,448 @@ async fn pk_move_two_step_interleaving_real_dual_connections() -> Result<()> {
             drop(conn_after);
         }
 
+        connector.close().await?;
+        Ok(())
+    }
+    .await;
+    db.cleanup().await?;
+    test_res
+}
+
+#[tokio::test]
+async fn n3_unified_sync_pipeline_state_and_n10_multi_table_bootstrap_state() -> Result<()> {
+    let db = IsolatedMySqlDb::create("n3n10").await?;
+    let test_res = async {
+        let connector = db.connector().await?;
+        let mut conn = connector.get_conn().await?;
+
+        // N-3: Running MySql55Dialect bidirectional DDL FIRST must create the exact unified
+        // sync_pipeline_state table so MySql55TargetSchemaManager::ensure_system_tables +
+        // verify_system_tables succeed without PK/column conflict.
+        for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&db.db_name)? {
+            conn.query_drop(ddl).await?;
+        }
+        let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
+        mgr.ensure_system_tables().await?;
+        mgr.verify_system_tables().await?;
+
+        // N-3: Multiple inbound links for the SAME pipeline_id coexist under PK (pipeline_id, source_node_id).
+        let scope_a = EventScope {
+            pipeline_id: "pipe-n3".into(),
+            source_node_id: "pg_alpha".into(),
+            source_generation: 3,
+        };
+        let scope_b = EventScope {
+            pipeline_id: "pipe-n3".into(),
+            source_node_id: "pg_beta".into(),
+            source_generation: 7,
+        };
+        let row_a = mgr
+            .ensure_pipeline_state_row(&scope_a, "mysql_hub", 1, "h-a")
+            .await?;
+        let row_b = mgr
+            .ensure_pipeline_state_row(&scope_b, "mysql_hub", 2, "h-b")
+            .await?;
+        ensure!(row_a.source_node_id == "pg_alpha" && row_a.target_node_id == "mysql_hub");
+        ensure!(row_b.source_node_id == "pg_beta" && row_b.target_node_id == "mysql_hub");
+
+        // GuardedApplyTxn locks strictly the matching (pipeline_id, source_node_id) row.
+        db.exec_ddl(
+            "CREATE TABLE n3_items (id BIGINT NOT NULL PRIMARY KEY, val VARCHAR(64) NOT NULL) ENGINE=InnoDB",
+        )
+        .await?;
+        let fp = MappingFingerprint([0x33; 32]);
+        let mapping = GuardedTargetMapping::inspect(
+            &connector.metadata(),
+            "n3_items",
+            &db.db_name,
+            "n3_items",
+            fp,
+        )
+        .await?;
+        let audit_key = AuditKey::for_pipeline(&[0x33; 32], "pipe-n3")?;
+        let bidi_b = BidirectionalApplyContext::new(
+            ApplyContext {
+                scope: scope_b.clone(),
+                lease_epoch: LeaseEpoch(2),
+            },
+            "mysql_hub".into(),
+        )?
+        .with_target_authority(9, audit_key)?;
+        let txn = GuardedApplyTxn::begin(connector.get_conn().await?, &db.db_name, &bidi_b, [mapping])
+            .await?;
+        ensure!(txn.fence().lease_epoch == 2 && txn.fence().generation == 9);
+        txn.rollback().await?;
+
+        // N-10: sync_bootstrap_state supports multiple table rows per link AND multiple links.
+        let bs_orders = MySqlBootstrapStateRow {
+            pipeline_id: "pipe-n3".into(),
+            source_node_id: "pg_alpha".into(),
+            target_node_id: "mysql_hub".into(),
+            source_generation: 3,
+            table_name: "orders".into(),
+            strategy: "reconcile_from_authoritative".into(),
+            phase: "SNAPSHOT".into(),
+            schema_fingerprint: Some([0x11; 32]),
+            last_table_name: Some("orders".into()),
+            last_pk_cursor: Some(vec![1, 2, 3]),
+            rows_processed: 42,
+            last_error: None,
+        };
+        let bs_items = MySqlBootstrapStateRow {
+            table_name: "items".into(),
+            phase: "CATCHUP".into(),
+            rows_processed: 100,
+            last_table_name: Some("items".into()),
+            ..bs_orders.clone()
+        };
+        let bs_beta_orders = MySqlBootstrapStateRow {
+            source_node_id: "pg_beta".into(),
+            source_generation: 7,
+            phase: "READY".into(),
+            rows_processed: 7,
+            ..bs_orders.clone()
+        };
+        mgr.upsert_bootstrap_state(&bs_orders).await?;
+        mgr.upsert_bootstrap_state(&bs_items).await?;
+        mgr.upsert_bootstrap_state(&bs_beta_orders).await?;
+
+        // Update only `orders` on link `pg_alpha -> mysql_hub`; `items` and `pg_beta` stay intact.
+        let bs_orders_v2 = MySqlBootstrapStateRow {
+            phase: "READY".into(),
+            rows_processed: 99,
+            ..bs_orders.clone()
+        };
+        mgr.upsert_bootstrap_state(&bs_orders_v2).await?;
+
+        let got_orders = mgr
+            .read_bootstrap_state("pipe-n3", "pg_alpha", "mysql_hub", "orders")
+            .await?
+            .context("orders bootstrap row")?;
+        let got_items = mgr
+            .read_bootstrap_state("pipe-n3", "pg_alpha", "mysql_hub", "items")
+            .await?
+            .context("items bootstrap row")?;
+        let got_beta = mgr
+            .read_bootstrap_state("pipe-n3", "pg_beta", "mysql_hub", "orders")
+            .await?
+            .context("beta orders bootstrap row")?;
+        ensure!(got_orders == bs_orders_v2);
+        ensure!(got_items == bs_items);
+        ensure!(got_beta == bs_beta_orders);
+
+        let alpha_rows = mgr
+            .list_bootstrap_states("pipe-n3", "pg_alpha", "mysql_hub")
+            .await?;
+        ensure!(alpha_rows == vec![bs_items, bs_orders_v2]);
+
+        // Fail-closed: drifted sync_bootstrap_state PK missing table_name is rejected.
+        conn.query_drop("DELETE FROM sync_bootstrap_state").await?;
+        drop(conn);
+        db.exec_ddl(&format!(
+            "ALTER TABLE `{BOOTSTRAP_STATE_TABLE}` DROP PRIMARY KEY, ADD PRIMARY KEY (`pipeline_id`, `source_node_id`)"
+        ))
+        .await?;
+        ensure!(matches!(
+            mgr.verify_system_tables().await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+
+        connector.close().await?;
+        Ok(())
+    }
+    .await;
+    db.cleanup().await?;
+    test_res
+}
+
+#[tokio::test]
+async fn node_id_non_empty_and_mismatch_fail_closed_zero_side_effects() -> Result<()> {
+    let db = IsolatedMySqlDb::create("nodeid_tgt").await?;
+    let test_res = async {
+        db.exec_ddl(
+            "CREATE TABLE items (
+                id BIGINT NOT NULL,
+                val VARCHAR(128) NOT NULL,
+                PRIMARY KEY (id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+        )
+        .await?;
+        let connector = db.connector().await?;
+        let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
+        mgr.ensure_system_tables().await?;
+
+        let (mapping, cols) = GuardedTargetMapping::inspect_ordered(
+            &connector.metadata(),
+            "items",
+            &db.db_name,
+            "items",
+            vec!["id".into(), "val".into()],
+        )
+        .await?;
+        let fp = mapping.fingerprint();
+        let spec = MySqlTargetTableSpec::new(mapping.clone(), cols, vec![])?;
+        let over_utf8 = "节".repeat(43); // 129 UTF-8 bytes
+
+        // 1. Constructor & schema manager reject empty / whitespace / >128B node IDs.
+        for bad in ["", "   ", over_utf8.as_str()] {
+            ensure!(matches!(
+                MySql55TargetApplier::new(connector.clone(), &db.db_name, bad, "holder", vec![spec.clone()]),
+                Err(SyncError::ConfigurationError(_))
+            ));
+            let bad_scope = EventScope {
+                pipeline_id: "pipe-nid".into(),
+                source_node_id: bad.into(),
+                source_generation: 1,
+            };
+            ensure!(matches!(
+                mgr.ensure_pipeline_state_row(&bad_scope, "mysql", 1, "h").await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+            let bad_bs = MySqlBootstrapStateRow {
+                pipeline_id: "pipe-nid".into(),
+                source_node_id: "pg".into(),
+                target_node_id: bad.into(),
+                source_generation: 1,
+                table_name: "items".into(),
+                strategy: "empty_target".into(),
+                phase: "INIT".into(),
+                schema_fingerprint: None,
+                last_table_name: None,
+                last_pk_cursor: None,
+                rows_processed: 0,
+                last_error: None,
+            };
+            ensure!(matches!(
+                mgr.upsert_bootstrap_state(&bad_bs).await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+            ensure!(matches!(
+                mgr.read_bootstrap_state("pipe-nid", "pg", bad, "items").await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+            ensure!(matches!(
+                mgr.list_bootstrap_states("pipe-nid", bad, "mysql").await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+        }
+
+        let applier = MySql55TargetApplier::new(
+            connector.clone(),
+            &db.db_name,
+            "mysql",
+            "holder-nid",
+            vec![spec],
+        )?;
+        let (apply_ctx, bidi_ctx, _) =
+            make_context("pipe-nid", "pg", "mysql", 4, 2, 1, &[0x44; 32]);
+
+        let mut conn = connector.get_conn().await?;
+
+        // 2. Corrupted sync_pipeline_state with target_node_id = '' -> ALL paths fail closed
+        //    with ZERO side effects in business table, sync_applied_events, sync_dead_letter, etc.
+        conn.query_drop(
+            "INSERT INTO sync_pipeline_state \
+             (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+              `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`) \
+             VALUES ('pipe-nid', 'pg', '', 4, 0, 1, 'holder-nid', 1, UTC_TIMESTAMP())",
+        )
+        .await?;
+
+        ensure!(matches!(
+            mgr.read_pipeline_state("pipe-nid", "pg").await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            mgr.ensure_pipeline_state_row(&apply_ctx.scope, "mysql", 1, "holder-nid").await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            applier.advance_lease_epoch(&apply_ctx.scope, "holder-nid").await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            GuardedApplyTxn::begin(connector.get_conn().await?, &db.db_name, &bidi_ctx, [mapping.clone()]).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        let valid_row = make_row_payload(
+            fp,
+            vec![
+                (RowTypeTag::I64, RowColumnValue::Inline(b"10".to_vec())),
+                (RowTypeTag::Text, RowColumnValue::Inline(b"v".to_vec())),
+            ],
+        );
+        let valid_ev = OutboxEvent {
+            event_id: 1,
+            source_generation: 4,
+            origin_node_id: Some("pg".into()),
+            table_name: "items".into(),
+            op_type: OpType::Insert,
+            old_pk: None,
+            new_pk: Some(pk_i64(10)),
+            old_row_payload: None,
+            new_row_payload: Some(valid_row),
+            causality: Some(EventCausality {
+                keys: vec![KeyVersionEvidence {
+                    key: pk_i64(10),
+                    baseline: BTreeMap::from([(
+                        "pg".into(),
+                        RowVersion { generation: 4, version: 0 },
+                    )]),
+                    peer_image: None,
+                    new_version: 1,
+                }],
+                changed_columns: vec![0, 1],
+            }),
+            created_at: Utc::now(),
+        };
+        let policies = BTreeMap::from([("items".into(), default_policy("mysql"))]);
+        let valid_bidi_batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![valid_ev.clone()],
+            vec![dummy_change("items", OpType::Insert, 10, vec![1])],
+            policies.clone(),
+        );
+        let valid_ow_ev = OutboxEvent {
+            origin_node_id: None,
+            old_row_payload: None,
+            new_row_payload: None,
+            causality: None,
+            ..valid_ev.clone()
+        };
+        let ow_batch = ApplyBatch::new(
+            apply_ctx.scope.clone(),
+            vec![valid_ow_ev],
+            vec![dummy_change("items", OpType::Insert, 10, vec![1])],
+        )?;
+        ensure!(matches!(
+            applier.apply_bidirectional_batch_detailed(&bidi_ctx, &valid_bidi_batch, &BidirectionalApplyOptions::default()).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            applier.apply_batch(&apply_ctx, &ow_batch).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            applier.write_dead_letter(&apply_ctx, &valid_ev, &SyncError::DataConversionError("x".into())).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // Repeat with mismatched target_node_id = 'other_mysql'.
+        conn.query_drop(
+            "UPDATE sync_pipeline_state SET `target_node_id` = 'other_mysql' \
+             WHERE BINARY `pipeline_id` = BINARY 'pipe-nid' AND BINARY `source_node_id` = BINARY 'pg'",
+        )
+        .await?;
+        ensure!(matches!(
+            applier.apply_bidirectional_batch_detailed(&bidi_ctx, &valid_bidi_batch, &BidirectionalApplyOptions::default()).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            applier.advance_lease_epoch(&apply_ctx.scope, "holder-nid").await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            GuardedApplyTxn::begin(connector.get_conn().await?, &db.db_name, &bidi_ctx, [mapping]).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // Verify ZERO side effects across all tables.
+        for tbl in ["items", APPLIED_EVENTS_TABLE, DEAD_LETTER_TABLE, TARGET_ROW_VERSIONS_TABLE, CONFLICT_HANDOFF_TABLE] {
+            let cnt: Option<u64> = conn.query_first(format!("SELECT COUNT(*) FROM `{tbl}`")).await?;
+            ensure!(cnt == Some(0), "expected 0 rows in `{tbl}`, got {cnt:?}");
+        }
+
+        // Fix sync_pipeline_state target_node_id = 'mysql' and test other *_node_id counterexamples.
+        conn.query_drop(
+            "UPDATE sync_pipeline_state SET `target_node_id` = 'mysql' \
+             WHERE BINARY `pipeline_id` = BINARY 'pipe-nid' AND BINARY `source_node_id` = BINARY 'pg'",
+        )
+        .await?;
+
+        // 3. Empty origin_node_id in apply_batch, apply_bidirectional_batch, and write_dead_letter -> zero side effects.
+        for bad_origin in ["", "   ", over_utf8.as_str()] {
+            let bad_ev = OutboxEvent {
+                origin_node_id: Some(bad_origin.into()),
+                ..valid_ev.clone()
+            };
+            let bad_bidi_batch = make_bidi_batch(
+                &apply_ctx.scope,
+                vec![bad_ev.clone()],
+                vec![dummy_change("items", OpType::Insert, 10, vec![1])],
+                policies.clone(),
+            );
+            let bad_ow_batch = ApplyBatch::new(
+                apply_ctx.scope.clone(),
+                vec![bad_ev.clone()],
+                vec![dummy_change("items", OpType::Insert, 10, vec![1])],
+            )?;
+            ensure!(matches!(
+                applier.apply_bidirectional_batch_detailed(&bidi_ctx, &bad_bidi_batch, &BidirectionalApplyOptions::default()).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            ensure!(matches!(
+                applier.apply_batch(&apply_ctx, &bad_ow_batch).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+            ensure!(matches!(
+                applier.write_dead_letter(&apply_ctx, &bad_ev, &SyncError::DataConversionError("x".into())).await,
+                Err(SyncError::InvalidEventOrigin(_))
+            ));
+        }
+
+        // 4. Corrupted sync_target_row_versions row with last_origin_node_id = '' -> fail-closed with zero side effects.
+        let pk10 = pk_i64(10).encode()?;
+        let pk10_digest: [u8; 32] = Sha256::digest(&pk10).into();
+        conn.exec_drop(
+            "INSERT INTO sync_target_row_versions \
+             (`pipeline_id`, `table_name`, `key_digest`, `key_payload`, `local_generation`, \
+              `local_version`, `peer_generation`, `peer_version`, `is_tombstone`, \
+              `mapping_fingerprint`, `row_digest`, `row_payload`, `last_origin_node_id`, \
+              `last_event_timestamp_ms`, `updated_at`) \
+             VALUES ('pipe-nid', 'items', ?, ?, 2, 1, 0, 0, 0, ?, ?, NULL, '', 0, UTC_TIMESTAMP())",
+            (pk10_digest.as_slice(), &pk10, fp.0.as_slice(), [0_u8; 32].as_slice()),
+        )
+        .await?;
+        ensure!(matches!(
+            applier.apply_bidirectional_batch_detailed(&bidi_ctx, &valid_bidi_batch, &BidirectionalApplyOptions::default()).await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+        let applied_cnt: Option<u64> = conn
+            .query_first(format!("SELECT COUNT(*) FROM `{APPLIED_EVENTS_TABLE}`"))
+            .await?;
+        let item_cnt: Option<u64> = conn.query_first("SELECT COUNT(*) FROM `items`").await?;
+        ensure!(applied_cnt == Some(0) && item_cnt == Some(0));
+
+        // 5. Corrupted sync_conflict_handoff row with winner_node_id = '' -> load_pending_conflict_handoffs fails closed.
+        conn.exec_drop(
+            "INSERT INTO sync_applied_events \
+             (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`, `table_name`, `ack_ready`, `applied_at`) \
+             VALUES ('pipe-nid', 'pg', 4, 1, 'items', 0, UTC_TIMESTAMP())",
+            (),
+        )
+        .await?;
+        conn.exec_drop(
+            "INSERT INTO sync_conflict_handoff \
+             (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`, `resolution_id`, \
+              `table_name`, `redacted_key_id`, `policy_version`, `detect_type`, `resolve_type`, \
+              `preferred_node`, `conflict_type`, `resolution_outcome`, `winner_node_id`, \
+              `local_generation`, `local_version`, `peer_generation`, `peer_version`, \
+              `mysql_applied`, `peer_repair_required`, `peer_repaired`, `pg_audit_synced`, \
+              `handoff_state`, `created_at`, `updated_at`) \
+             VALUES ('pipe-nid', 'pg', 4, 1, ?, 'items', ?, 1, 'use_changed_data', 'node_priority', \
+                     'mysql', 'concurrent_update', 'node_wins', '', 2, 1, 4, 1, 1, 0, 0, 0, \
+                     'AWAITING_AUDIT', UTC_TIMESTAMP(), UTC_TIMESTAMP())",
+            ([0x11_u8; 32].as_slice(), [0x22_u8; 32].as_slice()),
+        )
+        .await?;
+        ensure!(matches!(
+            applier.load_pending_conflict_handoffs(&apply_ctx).await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+
+        drop(conn);
         connector.close().await?;
         Ok(())
     }

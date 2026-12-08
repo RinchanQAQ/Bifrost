@@ -237,14 +237,8 @@ impl MySql55Dialect {
    PRIMARY KEY (`table_name`, `key_digest`)
 ) ENGINE=InnoDB"
             ));
-            statements.push(format!(
-                "CREATE TABLE IF NOT EXISTS {pipeline_state} (
-   `pipeline_id` VARCHAR(128) NOT NULL,
-   `source_generation` BIGINT UNSIGNED NOT NULL,
-   `lease_epoch` BIGINT UNSIGNED NOT NULL,
-   `fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1,
-   PRIMARY KEY (`pipeline_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+            statements.push(super::target_schema::pipeline_state_table_ddl(
+                &pipeline_state,
             ));
         }
         Ok(statements)

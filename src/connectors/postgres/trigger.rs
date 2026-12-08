@@ -62,6 +62,7 @@ impl PgVerifiedCapture {
         tx: &Transaction<'_>,
         timeout: Duration,
     ) -> SyncResult<()> {
+        self.scope.validate()?;
         let spec = CaptureSpec::load(
             tx,
             timeout,
@@ -582,6 +583,7 @@ impl<'a> CaptureSpec<'a> {
     }
 
     fn body(&self) -> SyncResult<String> {
+        self.scope.validate()?;
         let old = encode_row(self.table, "OLD", "before")?;
         let new = encode_row(self.table, "NEW", "after")?;
         let outbox = quote_qualified_pg_table(self.managed_schema, OUTBOX_TABLE)?;
@@ -722,6 +724,7 @@ pub(crate) async fn verify_outbox_owner(
     schema: &str,
     scope: &PgSourceScope,
 ) -> SyncResult<()> {
+    scope.validate()?;
     let owner = quote_qualified_pg_table(schema, OUTBOX_OWNER_TABLE)?;
     let meta = quote_qualified_pg_table(schema, OUTBOX_META_TABLE)?;
     let row = run_pg(

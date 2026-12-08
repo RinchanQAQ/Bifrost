@@ -49,8 +49,8 @@ use bifrost::core::metadata::{
 use bifrost::core::models::{
     AckedEvents, AffectedKey, ApplyBatch, ApplyContext, ApplyStats, BidirectionalApplyBatch,
     BidirectionalApplyContext, ChangeRow, CleanedEvents, CommittedEvents, EventChangeMapping,
-    EventScope, LeaseEpoch, OpType, OutboxEvent, PkComponent, PkPayload, RowPayload, RowVersion,
-    SyncValue,
+    EventIdentity, EventScope, LeaseEpoch, OpType, OutboxEvent, PkComponent, PkPayload, RowPayload,
+    RowVersion, SyncValue,
 };
 use bifrost::core::row_payload::{
     ExternalColumnRead, RowColumn, RowColumnValue, RowPayloadLimits, RowTypeTag,
@@ -233,11 +233,15 @@ async fn exercise_bidirectional_fixture(
         install
             .exec_drop(
                 format!(
-                    "INSERT INTO {PIPELINE_STATE_TABLE} (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`) \
-                     VALUES (?, 4, 1, 1) \
-                     ON DUPLICATE KEY UPDATE `source_generation` = VALUES(`source_generation`), `lease_epoch` = VALUES(`lease_epoch`)"
+                    "INSERT INTO {PIPELINE_STATE_TABLE} \
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                      `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`) \
+                     VALUES (?, ?, ?, ?, 0, 1, 'test-holder', 1, UTC_TIMESTAMP()) \
+                     ON DUPLICATE KEY UPDATE `target_node_id` = VALUES(`target_node_id`), \
+                     `source_generation` = VALUES(`source_generation`), `lease_epoch` = VALUES(`lease_epoch`), \
+                     `updated_at` = UTC_TIMESTAMP()"
                 ),
-                (schema,),
+                (schema, &scope.source_node_id, "pg", scope.source_generation),
             )
             .await?;
         ensure!(inspector.inspect_table(schema, CAPTURE_VERSIONS_TABLE).await?.storage_engine.as_deref() == Some("InnoDB"));
@@ -1410,9 +1414,13 @@ async fn validate_reader_output(
             .exec_drop(
                 format!(
                     "UPDATE `{pipeline_schema}`.`{PIPELINE_STATE_TABLE}` \
-                     SET `fence_seq` = `fence_seq` + 1 WHERE BINARY `pipeline_id` = BINARY ?"
+                     SET `fence_seq` = `fence_seq` + 1 \
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
                 ),
-                (&context.apply_context().scope.pipeline_id,),
+                (
+                    &context.apply_context().scope.pipeline_id,
+                    &context.apply_context().scope.source_node_id,
+                ),
             )
             .await?;
         let txn_d = GuardedApplyTxn::begin(
@@ -2876,11 +2884,15 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         install
             .exec_drop(
                 format!(
-                    "INSERT INTO {PIPELINE_STATE_TABLE} (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`) \
-                     VALUES (?, 3, 1, 1) \
-                     ON DUPLICATE KEY UPDATE `source_generation` = VALUES(`source_generation`), `lease_epoch` = VALUES(`lease_epoch`)"
+                    "INSERT INTO {PIPELINE_STATE_TABLE} \
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                      `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`) \
+                     VALUES (?, ?, ?, ?, 0, 1, 'test-holder', 1, UTC_TIMESTAMP()) \
+                     ON DUPLICATE KEY UPDATE `target_node_id` = VALUES(`target_node_id`), \
+                     `source_generation` = VALUES(`source_generation`), `lease_epoch` = VALUES(`lease_epoch`), \
+                     `updated_at` = UTC_TIMESTAMP()"
                 ),
-                (&new_scope.pipeline_id,),
+                (&new_scope.pipeline_id, &new_scope.source_node_id, "pg", new_scope.source_generation),
             )
             .await?;
         let mut business = connector.get_conn().await?;
@@ -4228,11 +4240,289 @@ async fn exercise_packet_budget_and_large_payloads() -> Result<()> {
             source.reconnect_requery_count()
         );
 
-        drop(source);
+    drop(source);
         high_connector.close().await?;
         Ok(())
     })
     .await;
     let _ = lock_conn.disconnect().await;
     db.finish(res, &[&writer, &reader_user]).await
+}
+
+#[tokio::test]
+async fn mysql_source_and_guard_node_id_and_n3_fence_counterexamples() -> Result<()> {
+    let mut db = IsolatedMysqlDb::new("nodeid_src").await?;
+    let writer = format!("wn{:010x}", db.timestamp & 0x00_ffff_ffff);
+    let password = "NodeIdPass_123";
+    let res = async {
+        db.admin
+            .query_drop(format!(
+                "CREATE USER '{writer}'@'%' IDENTIFIED BY '{password}'"
+            ))
+            .await?;
+        let mut cfg = node_config(
+            &db.local,
+            &db.schema,
+            "root".into(),
+            db.local.mysql_root_password.clone(),
+        );
+        cfg.install_credentials = Some(InstallCredentialsConfig {
+            username: "root".into(),
+            password: Some(SecretString::new(db.local.mysql_root_password.clone())),
+            password_env: None,
+        });
+        let connector = MySql55Connector::new(cfg)?;
+        connector.connect().await?;
+        let mut install = connector.installation_conn().await?;
+        for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&db.schema)? {
+            install.query_drop(ddl).await?;
+        }
+        install
+            .query_drop("INSERT INTO sync_outbox_meta (id, source_generation, high_water_mark) VALUES (1, 2, 0)")
+            .await?;
+        install
+            .query_drop("CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB")
+            .await?;
+        install
+            .query_drop("CREATE TABLE peer_items (id BIGINT NOT NULL PRIMARY KEY) ENGINE=InnoDB")
+            .await?;
+        db.admin
+            .query_drop(format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON {}.items TO '{writer}'@'%'",
+                db.quoted
+            ))
+            .await?;
+
+        let table = connector.metadata().preflight_table(&db.schema, "items").await?;
+        let peer_table = connector.metadata().preflight_table(&db.schema, "peer_items").await?;
+        let payload = PayloadConfig::default();
+        let fp = MappingFingerprint([0x71; 32]);
+        let mut sync_cfg = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+        sync_cfg.pipeline.id = db.schema.clone();
+        sync_cfg.pipeline.source = "mysql_src".into();
+        sync_cfg.pipeline.mode = SyncMode::Bidirectional;
+        sync_cfg.pipeline.acknowledge_shared_pk_collision_risk = true;
+        let budget = connector
+            .metadata()
+            .check_bidirectional_preflight(
+                &sync_cfg,
+                &table,
+                &PrimaryKeyGeneration { generated_columns: vec![] },
+                MysqlPayloadBudget {
+                    encoded_row_bytes: 512,
+                    trigger_intermediate_bytes: 4096,
+                    outbox_packet_bytes: 8192,
+                    external_read_packet_bytes: None,
+                    target_write_packet_bytes: 4096,
+                },
+            )
+            .await?;
+        let layout = MySql55RowLayout::new(&table, &["id", "label"], fp, payload, budget)?;
+        let capture = BidirectionalCapture {
+            layout: layout.clone(),
+            peer_node_id: "pg_tgt".into(),
+            apply_username: writer.clone(),
+            pools: CapturePools::new(&connector, &connector),
+        };
+
+        // 1. TriggerManager / BidirectionalCapture rejects >128 UTF-8 byte node IDs (even <=128 chars).
+        let over_utf8_node = "节".repeat(43); // 43 chars, 129 UTF-8 bytes
+        let bad_capture = BidirectionalCapture {
+            peer_node_id: over_utf8_node.clone(),
+            ..capture.clone()
+        };
+        let scope = EventScope {
+            pipeline_id: db.schema.clone(),
+            source_node_id: "mysql_src".into(),
+            source_generation: 2,
+        };
+        ensure!(matches!(
+            TriggerManager::new(&db.schema)?
+                .with_bidirectional_capture(bad_capture)
+                .install_capture(&table, &scope)
+                .await,
+            Err(bifrost::connectors::mysql55::trigger::TriggerInstallError {
+                cause: TriggerError::Sync(SyncError::ConfigurationError(_)),
+                ..
+            })
+        ));
+        let empty_scope = EventScope {
+            source_node_id: "   ".into(),
+            ..scope.clone()
+        };
+        ensure!(matches!(
+            TriggerManager::new(&db.schema)?
+                .with_bidirectional_capture(capture.clone())
+                .install_capture(&table, &empty_scope)
+                .await,
+            Err(bifrost::connectors::mysql55::trigger::TriggerInstallError {
+                cause: TriggerError::Sync(SyncError::ConfigurationError(_)),
+                ..
+            })
+        ));
+
+        // Install valid capture and verify N-3 GuardedApplyTxn fence checks.
+        let installed = TriggerManager::new(&db.schema)?
+            .with_bidirectional_capture(capture)
+            .install_capture(&table, &scope)
+            .await?;
+        let absent_key = AuditKey::for_pipeline(&[0x66_u8; 32], &scope.pipeline_id)?;
+        let ctx = BidirectionalApplyContext::new(
+            ApplyContext {
+                scope: scope.clone(),
+                lease_epoch: LeaseEpoch(1),
+            },
+            "pg_tgt".into(),
+        )?
+        .with_target_authority(9, absent_key)?;
+        let mapping = GuardedTargetMapping::inspect(
+            &connector.metadata(),
+            "peer_items",
+            &db.schema,
+            "peer_items",
+            fp,
+        )
+        .await?;
+
+        // 2a. Missing row in sync_pipeline_state -> GuardedApplyTxn::begin fails closed.
+        ensure!(matches!(
+            GuardedApplyTxn::begin(connector.get_conn().await?, &db.schema, &ctx, [mapping.clone()]).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 2b. Empty target_node_id = '' in sync_pipeline_state -> rejected fail-closed!
+        install
+            .exec_drop(
+                format!(
+                    "INSERT INTO {PIPELINE_STATE_TABLE} \
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, \
+                      `event_id_high_watermark`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`) \
+                     VALUES (?, ?, '', 2, 0, 1, 'h', 1, UTC_TIMESTAMP())"
+                ),
+                (&scope.pipeline_id, &scope.source_node_id),
+            )
+            .await?;
+        ensure!(matches!(
+            GuardedApplyTxn::begin(connector.get_conn().await?, &db.schema, &ctx, [mapping.clone()]).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 2c. Mismatched target_node_id -> rejected fail-closed!
+        install
+            .exec_drop(
+                format!(
+                    "UPDATE {PIPELINE_STATE_TABLE} SET `target_node_id` = 'other_target' \
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
+                ),
+                (&scope.pipeline_id, &scope.source_node_id),
+            )
+            .await?;
+        ensure!(matches!(
+            GuardedApplyTxn::begin(connector.get_conn().await?, &db.schema, &ctx, [mapping.clone()]).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 2d. Valid unified row (source_generation = 2 != target_generation = 9) succeeds!
+        install
+            .exec_drop(
+                format!(
+                    "UPDATE {PIPELINE_STATE_TABLE} SET `target_node_id` = 'pg_tgt' \
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
+                ),
+                (&scope.pipeline_id, &scope.source_node_id),
+            )
+            .await?;
+        let txn = GuardedApplyTxn::begin(connector.get_conn().await?, &db.schema, &ctx, [mapping])
+            .await?;
+        txn.rollback().await?;
+
+        // 3. Reader & source counterexamples for empty/mismatched origin_node_id & peer_node_id.
+        let lease = connector.acquire_lease(&scope.pipeline_id).await?;
+        let source = connector
+            .source_reader(
+                MySql55ReaderConfig::new(&db.schema, 2).with_installed_capture(&installed),
+                ctx.apply_context().clone(),
+                lease,
+                1,
+            )
+            .await?;
+        let reader = connector.reader(
+            MySql55ReaderConfig::new(&db.schema, 2).with_installed_capture(&installed),
+        )?;
+        ensure!(matches!(
+            reader.poll_bidirectional(&scope, "", 10).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        ensure!(matches!(
+            reader.poll_bidirectional(&scope, &over_utf8_node, 10).await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // Insert a corrupted sync_outbox row with origin_node_id = '' -> poll_bidirectional fails closed.
+        let pk_bytes = PkPayload::new(vec![PkComponent::I64(1)]).encode()?;
+        install
+            .exec_drop(
+                "INSERT INTO sync_outbox \
+                 (`table_name`, `op_type`, `new_pk_payload`, `origin_node_id`, `peer_node_id`, \
+                  `capture_generation`, `status`, `created_at`, `next_attempt_at`) \
+                 VALUES ('items', 'I', ?, '', 'pg_tgt', 2, 0, UTC_TIMESTAMP(), UTC_TIMESTAMP())",
+                (&pk_bytes,),
+            )
+            .await?;
+        ensure!(matches!(
+            source.poll_bidirectional(&ctx, 10).await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+        let unacked: Option<u64> = install
+            .query_first("SELECT COUNT(*) FROM sync_outbox WHERE status = 0")
+            .await?;
+        ensure!(unacked == Some(1));
+
+        // Corrupt peer_node_id -> poll_bidirectional fails closed as well.
+        install
+            .query_drop("UPDATE sync_outbox SET origin_node_id = 'mysql_src', peer_node_id = ''")
+            .await?;
+        ensure!(matches!(
+            source.poll_bidirectional(&ctx, 10).await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+
+        // read_external_column with empty source_node_id -> rejected fail-closed.
+        let bad_ext_req = ExternalColumnRead {
+            scope: EventScope {
+                source_node_id: "".into(),
+                ..scope.clone()
+            },
+            key: AffectedKey {
+                table_name: "items".into(),
+                pk: PkPayload::new(vec![PkComponent::I64(1)]),
+            },
+            mapping_fingerprint: fp,
+            event: EventIdentity {
+                source_generation: 2,
+                event_id: 1,
+            },
+            column_ordinal: 1,
+            expected_version: RowVersion {
+                generation: 2,
+                version: 1,
+            },
+            byte_len: 10,
+            sha256: [0; 32],
+            chunk_bytes: NonZeroUsize::new(64).unwrap(),
+        };
+        let mut sink = Vec::new();
+        ensure!(matches!(
+            reader.read_external_column(&bad_ext_req, &mut sink).await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+
+        drop(source);
+        drop(install);
+        connector.close().await?;
+        let _ = peer_table;
+        Ok(())
+    }
+    .await;
+    db.finish(res, &[&writer]).await
 }

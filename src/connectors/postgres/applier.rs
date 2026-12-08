@@ -38,7 +38,9 @@ use super::metadata::PgTableMetadata;
 use super::pool::{PgPoolManager, run_pg};
 use super::schema::{
     APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE,
-    PIPELINE_STATE_TABLE, parse_u64_numeric, quote_pg_identifier, quote_qualified_pg_table,
+    PIPELINE_STATE_TABLE, is_valid_node_id, parse_u64_numeric, quote_pg_identifier,
+    quote_qualified_pg_table, validate_node_id_config, validate_node_id_lease,
+    validate_node_id_origin,
 };
 use crate::connectors::mysql55::dialect::{
     CAPTURE_VERSIONS_TABLE as MYSQL_CAPTURE_VERSIONS_TABLE, MySql55Dialect,
@@ -490,7 +492,8 @@ impl PgTargetApplier {
     ) -> SyncResult<Self> {
         let target_node_id = target_node_id.into();
         let holder_id = holder_id.into();
-        if target_node_id.trim().is_empty() || holder_id.trim().is_empty() {
+        validate_node_id_config(&target_node_id, "PgTargetApplier.target_node_id")?;
+        if holder_id.trim().is_empty() {
             return Err(SyncError::ConfigurationError(
                 "PgTargetApplier requires non-empty target_node_id and holder_id".into(),
             ));
@@ -626,6 +629,28 @@ impl PgTargetApplier {
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let row_pipeline_id: String = r.get(0);
+            let source_node_id: String = r.get(4);
+            let target_node_id: String = r.get(8);
+            if row_pipeline_id != pipeline_id {
+                return Err(SyncError::LeaseLost(
+                    "sync_pg_conflict_candidates pipeline_id mismatch".into(),
+                ));
+            }
+            validate_node_id_lease(
+                &source_node_id,
+                "sync_pg_conflict_candidates.source_node_id",
+            )?;
+            validate_node_id_lease(
+                &target_node_id,
+                "sync_pg_conflict_candidates.target_node_id",
+            )?;
+            if target_node_id != self.target_node_id || source_node_id == target_node_id {
+                return Err(SyncError::LeaseLost(format!(
+                    "sync_pg_conflict_candidates target_node_id {target_node_id:?} does not match applier {:?}",
+                    self.target_node_id
+                )));
+            }
             let res_bytes: Vec<u8> = r.get(1);
             let res_id: [u8; 32] = res_bytes.try_into().map_err(|_| {
                 SyncError::PayloadVerificationFailed(
@@ -634,6 +659,14 @@ impl PgTargetApplier {
             })?;
             let state_str: String = r.get(18);
             let winner_node_id: Option<String> = r.get(12);
+            if let Some(ref winner) = winner_node_id {
+                validate_node_id_lease(winner, "sync_pg_conflict_candidates.winner_node_id")?;
+                if winner != &source_node_id && winner != &target_node_id {
+                    return Err(SyncError::LeaseLost(format!(
+                        "sync_pg_conflict_candidates winner_node_id {winner:?} is neither {source_node_id:?} nor {target_node_id:?}"
+                    )));
+                }
+            }
             let audit_state = match state_str.as_str() {
                 "Pending" => ConflictAuditState::Pending,
                 "Repairing" => ConflictAuditState::Repairing {
@@ -648,11 +681,11 @@ impl PgTargetApplier {
                 }
             };
             out.push(PgConflictCandidate {
-                pipeline_id: r.get(0),
+                pipeline_id: row_pipeline_id,
                 resolution_id: res_id,
                 table_name: r.get(2),
                 key_payload: r.get(3),
-                source_node_id: r.get(4),
+                source_node_id,
                 source_generation: parse_u64_numeric(
                     r.get::<_, String>(5).as_str(),
                     "candidate.source_generation",
@@ -665,7 +698,7 @@ impl PgTargetApplier {
                     r.get::<_, String>(7).as_str(),
                     "candidate.source_version",
                 )?,
-                target_node_id: r.get(8),
+                target_node_id,
                 target_generation: parse_u64_numeric(
                     r.get::<_, String>(9).as_str(),
                     "candidate.target_generation",
@@ -721,6 +754,8 @@ impl PgTargetApplier {
         let apply_ctx = context.apply_context();
         let pipeline_id = apply_ctx.scope.pipeline_id.as_str();
         self.require_audit_key(pipeline_id)?;
+        validate_node_id_lease(context.origin_node_id(), "context.origin_node_id")?;
+        validate_node_id_lease(expected_mysql.node_id(), "expected_mysql.node_id")?;
         if context.target_node_id() != self.target_node_id {
             return Err(SyncError::LeaseLost(
                 "complete_repair context target_node_id mismatch".into(),
@@ -879,7 +914,7 @@ impl PgTargetApplier {
         // Every MySQL lock is released explicitly on failure: a dropped transaction would otherwise keep
         // its row locks until the connection is reused.
         let outcome: SyncResult<()> = async {
-            let (live_mysql, _, live_mysql_gen) = verify_mysql_target_in_tx(
+            let (live_mysql, _, live_mysql_fence_gen) = verify_mysql_target_in_tx(
                 &mut mtx,
                 deadline,
                 mysql_config,
@@ -889,9 +924,10 @@ impl PgTargetApplier {
                 expected_mysql.node_id(),
             )
             .await?;
-            if live_mysql_gen != src_gen {
+            if live_mysql_fence_gen != reverse_context.scope.source_generation {
                 return Err(SyncError::LeaseLost(format!(
-                    "MySQL fence generation {live_mysql_gen} differs from the decision's MySQL generation {src_gen}"
+                    "MySQL fence generation {live_mysql_fence_gen} differs from reverse PG generation {}",
+                    reverse_context.scope.source_generation
                 )));
             }
             if &live_mysql != expected_mysql {
@@ -1257,6 +1293,7 @@ impl PgTargetApplier {
     ) -> SyncResult<PgApplyReceipt> {
         let apply_ctx = context.apply_context();
         let audit_key = self.require_audit_key(&apply_ctx.scope.pipeline_id)?;
+        validate_node_id_lease(context.origin_node_id(), "context.origin_node_id")?;
         if context.target_node_id() != self.target_node_id {
             return Err(SyncError::LeaseLost(format!(
                 "bidirectional apply context target {:?} does not match applier target {:?}",
@@ -2697,6 +2734,8 @@ impl PgTargetApplier {
                 outbox_table,
                 target_gen,
                 live_local_version_u64,
+                target_node_id,
+                origin_node_id,
             )
             .await?
         } else {
@@ -3248,31 +3287,47 @@ impl PgTargetApplier {
 #[async_trait]
 impl TargetApplier for PgTargetApplier {
     async fn event_watermark(&self, pipeline_id: &str) -> SyncResult<Option<TargetWatermark>> {
+        if pipeline_id.trim().is_empty() {
+            return Err(SyncError::ConfigurationError(
+                "event_watermark requires non-empty pipeline_id".into(),
+            ));
+        }
         let schema = self.pool.managed_schema();
         let state_table = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
         let client = self.pool.get_client_with_reconnect().await?;
         let deadline = self.pool.query_timeout();
-        let row = run_pg(
+        let rows = run_pg(
             deadline,
             "read PostgreSQL target event watermark",
-            client.query_opt(
+            client.query(
                 &format!(
-                    "SELECT \"source_node_id\", \"source_generation\"::text, \"event_id_high_watermark\"::text
+                    "SELECT \"source_node_id\", \"target_node_id\", \"source_generation\"::text, \"event_id_high_watermark\"::text
                      FROM {state_table}
-                     WHERE \"pipeline_id\" = $1 AND \"target_node_id\" = $2
-                     ORDER BY \"updated_at\" DESC
-                     LIMIT 1"
+                     WHERE \"pipeline_id\" = $1
+                     ORDER BY \"updated_at\" DESC"
                 ),
-                &[&pipeline_id, &self.target_node_id],
+                &[&pipeline_id],
             ),
         )
         .await?;
-        let Some(row) = row else {
+        for row in &rows {
+            let source_node_id: &str = row.get(0);
+            let target_node_id: &str = row.get(1);
+            validate_node_id_lease(source_node_id, "sync_pipeline_state.source_node_id")?;
+            validate_node_id_lease(target_node_id, "sync_pipeline_state.target_node_id")?;
+            if target_node_id != self.target_node_id || source_node_id == target_node_id {
+                return Err(SyncError::LeaseLost(format!(
+                    "sync_pipeline_state target_node_id {target_node_id:?} does not match expected {:?}",
+                    self.target_node_id
+                )));
+            }
+        }
+        let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };
         let source_node_id: String = row.get(0);
-        let gen_txt: String = row.get(1);
-        let hwm_txt: String = row.get(2);
+        let gen_txt: String = row.get(2);
+        let hwm_txt: String = row.get(3);
         let source_generation = parse_u64_numeric(&gen_txt, "source_generation")?;
         let event_id_high_watermark = parse_u64_numeric(&hwm_txt, "event_id_high_watermark")?;
         Ok(Some(TargetWatermark {
@@ -3290,12 +3345,14 @@ impl TargetApplier for PgTargetApplier {
         scope: &EventScope,
         holder_id: &str,
     ) -> SyncResult<LeaseEpoch> {
+        validate_node_id_lease(&scope.source_node_id, "scope.source_node_id")?;
         if scope.pipeline_id.trim().is_empty()
-            || scope.source_node_id.trim().is_empty()
+            || scope.source_node_id == self.target_node_id
+            || scope.source_generation == 0
             || holder_id.trim().is_empty()
         {
             return Err(SyncError::LeaseLost(
-                "advance_lease_epoch requires non-empty pipeline, source_node_id, and holder_id"
+                "advance_lease_epoch requires non-empty pipeline, distinct valid source_node_id, active generation, and holder_id"
                     .into(),
             ));
         }
@@ -3309,34 +3366,75 @@ impl TargetApplier for PgTargetApplier {
             client.transaction(),
         )
         .await?;
-        let gen_dec = Decimal::from(scope.source_generation);
-        let row = run_pg(
+        let existing = run_pg(
             deadline,
-            "lock and advance PG lease_epoch",
-            tx.query_one(
+            "lock existing PG sync_pipeline_state row before advancing lease_epoch",
+            tx.query_opt(
                 &format!(
-                    "INSERT INTO {state_table}
-                        (\"pipeline_id\", \"source_node_id\", \"target_node_id\", \"source_generation\", \"lease_epoch\", \"holder_id\", \"fence_seq\")
-                     VALUES ($1, $2, $3, $4, 1, $5, 1)
-                     ON CONFLICT (\"pipeline_id\", \"source_node_id\") DO UPDATE SET
-                        \"target_node_id\" = EXCLUDED.\"target_node_id\",
-                        \"source_generation\" = GREATEST({state_table}.\"source_generation\", EXCLUDED.\"source_generation\"),
-                        \"lease_epoch\" = {state_table}.\"lease_epoch\" + 1,
-                        \"holder_id\" = EXCLUDED.\"holder_id\",
-                        \"fence_seq\" = {state_table}.\"fence_seq\" + 1,
-                        \"updated_at\" = NOW()
-                     RETURNING \"lease_epoch\""
+                    "SELECT \"target_node_id\" FROM {state_table}
+                     WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2
+                     FOR UPDATE"
                 ),
-                &[
-                    &scope.pipeline_id,
-                    &scope.source_node_id,
-                    &self.target_node_id,
-                    &gen_dec,
-                    &holder_id,
-                ],
+                &[&scope.pipeline_id, &scope.source_node_id],
             ),
         )
         .await?;
+        let gen_dec = Decimal::from(scope.source_generation);
+        let row = if let Some(existing_row) = existing {
+            let live_target: String = existing_row.get(0);
+            validate_node_id_lease(&live_target, "sync_pipeline_state.target_node_id")?;
+            if live_target != self.target_node_id {
+                return Err(SyncError::LeaseLost(format!(
+                    "sync_pipeline_state target_node_id {live_target:?} does not match expected {:?}",
+                    self.target_node_id
+                )));
+            }
+            run_pg(
+                deadline,
+                "advance locked PG lease_epoch",
+                tx.query_one(
+                    &format!(
+                        "UPDATE {state_table} SET
+                            \"source_generation\" = GREATEST(\"source_generation\", $1),
+                            \"lease_epoch\" = \"lease_epoch\" + 1,
+                            \"holder_id\" = $2,
+                            \"fence_seq\" = \"fence_seq\" + 1,
+                            \"updated_at\" = NOW()
+                         WHERE \"pipeline_id\" = $3 AND \"source_node_id\" = $4 AND \"target_node_id\" = $5
+                         RETURNING \"lease_epoch\""
+                    ),
+                    &[
+                        &gen_dec,
+                        &holder_id,
+                        &scope.pipeline_id,
+                        &scope.source_node_id,
+                        &self.target_node_id,
+                    ],
+                ),
+            )
+            .await?
+        } else {
+            run_pg(
+                deadline,
+                "insert initial PG sync_pipeline_state lease_epoch",
+                tx.query_one(
+                    &format!(
+                        "INSERT INTO {state_table}
+                            (\"pipeline_id\", \"source_node_id\", \"target_node_id\", \"source_generation\", \"lease_epoch\", \"holder_id\", \"fence_seq\")
+                         VALUES ($1, $2, $3, $4, 1, $5, 1)
+                         RETURNING \"lease_epoch\""
+                    ),
+                    &[
+                        &scope.pipeline_id,
+                        &scope.source_node_id,
+                        &self.target_node_id,
+                        &gen_dec,
+                        &holder_id,
+                    ],
+                ),
+            )
+            .await?
+        };
         let epoch_i64: i64 = row.get(0);
         let epoch_u64 = u64::try_from(epoch_i64)
             .map_err(|_| SyncError::LeaseLost("negative PostgreSQL lease_epoch".into()))?;
@@ -3382,6 +3480,14 @@ impl TargetApplier for PgTargetApplier {
     ) -> SyncResult<()> {
         let apply_ctx = context.apply_context();
         let _audit_key = self.require_audit_key(&apply_ctx.scope.pipeline_id)?;
+        validate_node_id_lease(context.origin_node_id(), "context.origin_node_id")?;
+        if context.target_node_id() != self.target_node_id {
+            return Err(SyncError::LeaseLost(format!(
+                "write_conflict_audit context target {:?} does not match applier target {:?}",
+                context.target_node_id(),
+                self.target_node_id
+            )));
+        }
         if record.pipeline_id != apply_ctx.scope.pipeline_id {
             return Err(SyncError::ConfigurationError(
                 "ConflictAuditRecord pipeline_id does not match apply context".into(),
@@ -3474,6 +3580,9 @@ impl TargetApplier for PgTargetApplier {
             return Err(SyncError::LeaseLost(
                 "dead-letter event generation does not match active context".into(),
             ));
+        }
+        if let Some(ref origin) = event.origin_node_id {
+            validate_node_id_origin(origin, "sync_dead_letter.origin_node_id")?;
         }
         let schema = self.pool.managed_schema();
         let dlq_table = quote_qualified_pg_table(schema, DEAD_LETTER_TABLE)?;
@@ -4105,8 +4214,17 @@ async fn lock_and_verify_target_fence_in_tx(
     expected_target_node_id: &str,
     expected_holder_id: &str,
 ) -> SyncResult<(PgEndpointIdentity, i64, u64)> {
+    validate_node_id_lease(
+        &context.scope.source_node_id,
+        "context.scope.source_node_id",
+    )?;
+    validate_node_id_lease(expected_target_node_id, "expected_target_node_id")?;
+    if context.scope.source_node_id == expected_target_node_id {
+        return Err(SyncError::LeaseLost(
+            "target apply source_node_id and target_node_id must be distinct".into(),
+        ));
+    }
     if context.scope.pipeline_id.trim().is_empty()
-        || context.scope.source_node_id.trim().is_empty()
         || context.scope.source_generation == 0
         || context.lease_epoch.0 == 0
         || expected_holder_id.trim().is_empty()
@@ -4164,6 +4282,7 @@ async fn lock_and_verify_target_fence_in_tx(
     })?;
 
     let live_target: String = row.get(0);
+    validate_node_id_lease(&live_target, "sync_pipeline_state.target_node_id")?;
     let live_gen = parse_u64_numeric(row.get::<_, String>(1).as_str(), "source_generation")?;
     let live_epoch_i64: i64 = row.get(2);
     let live_holder: String = row.get(3);
@@ -4570,6 +4689,13 @@ async fn upsert_conflict_audit_in_tx(
     peer_generation: u64,
     peer_version: u64,
 ) -> SyncResult<()> {
+    validate_node_id_lease(source_node_id, "sync_conflict_audit.source_node_id")?;
+    validate_node_id_lease(peer_node_id, "sync_conflict_audit.peer_node_id")?;
+    if source_node_id == peer_node_id {
+        return Err(SyncError::LeaseLost(
+            "sync_conflict_audit source_node_id and peer_node_id must be distinct".into(),
+        ));
+    }
     let first_key = record
         .keys
         .first()
@@ -4588,13 +4714,21 @@ async fn upsert_conflict_audit_in_tx(
     let resolve_str = format!("{:?}", record.policy.resolve_type);
     let conflict_str = format!("{:?}", record.conflict_type);
     let (outcome_str, winner_node) = match &record.resolution {
-        ConflictResolution::NodeWins { node_id } => ("NodeWins", Some(node_id.as_str())),
+        ConflictResolution::NodeWins { node_id } => {
+            validate_node_id_lease(node_id, "sync_conflict_audit.winner_node_id")?;
+            ("NodeWins", Some(node_id.as_str()))
+        }
         ConflictResolution::Merge => ("Merge", None),
         ConflictResolution::PendingManual => ("PendingManual", None),
     };
     let (state_str, repaired_node): (&str, Option<&str>) = match &record.state {
         ConflictAuditState::Pending => ("Pending", None),
-        ConflictAuditState::Repairing { repaired_node } => ("Repairing", repaired_node.as_deref()),
+        ConflictAuditState::Repairing { repaired_node } => {
+            if let Some(node) = repaired_node.as_deref() {
+                validate_node_id_lease(node, "sync_conflict_audit.repaired_node")?;
+            }
+            ("Repairing", repaired_node.as_deref())
+        }
         ConflictAuditState::Converged => ("Converged", None),
         ConflictAuditState::Superseded => ("Superseded", None),
     };
@@ -4677,6 +4811,16 @@ async fn upsert_conflict_candidate_in_tx(
     winning_is_tombstone: bool,
     audit_state: &str,
 ) -> SyncResult<()> {
+    validate_node_id_lease(source_node_id, "sync_pg_conflict_candidates.source_node_id")?;
+    validate_node_id_lease(target_node_id, "sync_pg_conflict_candidates.target_node_id")?;
+    if source_node_id == target_node_id {
+        return Err(SyncError::LeaseLost(
+            "sync_pg_conflict_candidates source_node_id and target_node_id must be distinct".into(),
+        ));
+    }
+    if let Some(winner) = winner_node_id {
+        validate_node_id_lease(winner, "sync_pg_conflict_candidates.winner_node_id")?;
+    }
     let src_gen_dec = Decimal::from(source_generation.max(1));
     let src_eid_dec = Decimal::from(source_event_id.max(1));
     let src_ver_dec = Decimal::from(source_version);
@@ -4885,6 +5029,8 @@ async fn lookup_pg_outbox_created_at_in_tx(
     outbox_table: &str,
     capture_generation: SourceGeneration,
     outbox_id: u64,
+    expected_origin_node_id: &str,
+    expected_peer_node_id: &str,
 ) -> SyncResult<Option<DateTime<Utc>>> {
     let Ok(id_i64) = i64::try_from(outbox_id) else {
         return Ok(None);
@@ -4895,13 +5041,29 @@ async fn lookup_pg_outbox_created_at_in_tx(
         "lookup PG sync_outbox created_at timestamp for NewerWins / UseTimestamp",
         tx.query_opt(
             &format!(
-                "SELECT \"created_at\" FROM {outbox_table} WHERE \"id\" = $1 AND \"capture_generation\" = $2"
+                "SELECT \"created_at\", \"origin_node_id\", \"peer_node_id\"
+                 FROM {outbox_table}
+                 WHERE \"id\" = $1 AND \"capture_generation\" = $2"
             ),
             &[&id_i64, &gen_dec],
         ),
     )
     .await?;
-    Ok(row.map(|r| r.get::<_, DateTime<Utc>>(0)))
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let row_origin: &str = row.get(1);
+    let row_peer: &str = row.get(2);
+    if !is_valid_node_id(row_origin)
+        || row_origin != expected_origin_node_id
+        || !is_valid_node_id(row_peer)
+        || row_peer != expected_peer_node_id
+    {
+        return Err(SyncError::InvalidEventOrigin(format!(
+            "PG sync_outbox row {outbox_id} has empty or mismatched node IDs (origin={row_origin:?}, peer={row_peer:?}; expected origin={expected_origin_node_id:?}, peer={expected_peer_node_id:?})"
+        )));
+    }
+    Ok(Some(row.get::<_, DateTime<Utc>>(0)))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -7,7 +7,7 @@ use crate::core::metadata::MappingFingerprint;
 use crate::core::models::MAX_PK_COMPONENTS;
 use crate::core::row_payload::RowTypeTag;
 
-use super::schema::{quote_pg_identifier, quote_qualified_pg_table};
+use super::schema::{quote_pg_identifier, quote_qualified_pg_table, validate_node_id_config};
 
 pub(crate) const ROW_STATE_TABLE: &str = "sync_pg_row_state";
 pub(crate) const MAX_INLINE_ROW: usize = 4 * 1024 * 1024;
@@ -46,8 +46,8 @@ pub struct PgSourceScope {
 impl PgSourceScope {
     pub(crate) fn validate(&self) -> SyncResult<()> {
         validate_label(&self.pipeline_id)?;
-        validate_label(&self.source_node_id)?;
-        validate_label(&self.peer_node_id)?;
+        validate_node_id_config(&self.source_node_id, "PgSourceScope.source_node_id")?;
+        validate_node_id_config(&self.peer_node_id, "PgSourceScope.peer_node_id")?;
         if self.source_node_id == self.peer_node_id || self.source_generation == 0 {
             return Err(config_error(
                 "capture requires distinct nodes and an active generation",

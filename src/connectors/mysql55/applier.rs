@@ -63,7 +63,7 @@ use super::target_schema::{
     verify_innodb_table_on_conn, verify_live_database_and_server_id,
 };
 use super::trigger::{InstalledCapture, TriggerManager};
-use super::{MySql55Connector, run};
+use super::{MySql55Connector, run, validate_link_node_ids, validate_node_id};
 
 const HANDOFF_STATE_PENDING_MANUAL: &str = "PENDING_MANUAL";
 const HANDOFF_STATE_REPAIRING: &str = "REPAIRING";
@@ -496,6 +496,14 @@ impl PgCommittedConflictProof {
         let conflict_type: String = row.try_get(15).map_err(pg_proof_error)?;
         let resolution_outcome: String = row.try_get(16).map_err(pg_proof_error)?;
         let winner_node: Option<String> = row.try_get(17).map_err(pg_proof_error)?;
+        validate_link_node_ids(&pg_source_node, &target_node, SyncError::ConflictPending)?;
+        if let Some(winner) = winner_node.as_deref() {
+            validate_node_id(
+                winner,
+                "sync_conflict_audit.winner_node_id",
+                SyncError::ConflictPending,
+            )?;
+        }
         let pg_peer_repaired = repaired_node.as_deref() == Some(&handoff.source_node_id);
 
         if pg_pipeline_id != handoff.pipeline_id
@@ -741,7 +749,12 @@ impl MySql55TargetApplier {
         let target_node_id = target_node_id.into();
         let holder_id = holder_id.into();
         MySql55Dialect.quote_identifier(&managed_schema)?;
-        if target_node_id.trim().is_empty() || holder_id.trim().is_empty() {
+        validate_node_id(
+            &target_node_id,
+            "target_node_id",
+            SyncError::ConfigurationError,
+        )?;
+        if holder_id.trim().is_empty() {
             return Err(SyncError::ConfigurationError(
                 "MySql55TargetApplier requires non-empty target_node_id and holder_id".into(),
             ));
@@ -859,6 +872,16 @@ impl MySql55TargetApplier {
             ));
         };
         let apply_ctx = context.apply_context();
+        validate_node_id(
+            &apply_ctx.scope.pipeline_id,
+            "pipeline_id",
+            SyncError::ConfigurationError,
+        )?;
+        validate_link_node_ids(
+            &apply_ctx.scope.source_node_id,
+            &self.target_node_id,
+            SyncError::ConfigurationError,
+        )?;
         if batch.batch.scope() != &apply_ctx.scope || apply_ctx.lease_epoch.0 == 0 {
             return Err(SyncError::ConfigurationError(
                 "apply context must match batch scope and carry an active lease_epoch".into(),
@@ -1594,6 +1617,16 @@ impl MySql55TargetApplier {
         &self,
         context: &ApplyContext,
     ) -> SyncResult<Vec<ConflictHandoffRecord>> {
+        validate_node_id(
+            &context.scope.pipeline_id,
+            "pipeline_id",
+            SyncError::LeaseLost,
+        )?;
+        validate_link_node_ids(
+            &context.scope.source_node_id,
+            &self.target_node_id,
+            SyncError::LeaseLost,
+        )?;
         let deadline = self.connector.query_timeout();
         let mut conn = self.connector.get_conn().await?;
         let handoff_table =
@@ -1645,6 +1678,16 @@ impl MySql55TargetApplier {
         target_generation: u64,
         pg_proofs: &[PgCommittedConflictProof],
     ) -> SyncResult<MySqlAckReadyReceipt> {
+        validate_node_id(
+            &context.scope.pipeline_id,
+            "pipeline_id",
+            SyncError::LeaseLost,
+        )?;
+        validate_link_node_ids(
+            &context.scope.source_node_id,
+            &self.target_node_id,
+            SyncError::LeaseLost,
+        )?;
         if pg_proofs.is_empty() || target_generation == 0 {
             return Err(SyncError::ConfigurationError(
                 "complete_handoff_and_mark_ack_ready requires non-empty PgCommittedConflictProof list and active target_generation".into(),
@@ -1873,6 +1916,16 @@ impl MySql55TargetApplier {
         deadline: Duration,
         context: &ApplyContext,
     ) -> SyncResult<MySqlPipelineStateRow> {
+        validate_node_id(
+            &context.scope.pipeline_id,
+            "pipeline_id",
+            SyncError::LeaseLost,
+        )?;
+        validate_link_node_ids(
+            &context.scope.source_node_id,
+            &self.target_node_id,
+            SyncError::LeaseLost,
+        )?;
         let Some(row) = read_pipeline_state_on_conn(
             conn,
             deadline,
@@ -1922,6 +1975,7 @@ impl MySql55TargetApplier {
 #[async_trait]
 impl TargetApplier for MySql55TargetApplier {
     async fn event_watermark(&self, pipeline_id: &str) -> SyncResult<Option<TargetWatermark>> {
+        validate_node_id(pipeline_id, "pipeline_id", SyncError::ConfigurationError)?;
         let deadline = self.connector.query_timeout();
         let mut conn = self.connector.get_conn().await?;
         let state_table =
@@ -1944,10 +1998,27 @@ impl TargetApplier for MySql55TargetApplier {
         let Some(mut row) = row else {
             return Ok(None);
         };
+        let row_pipeline_id = take_string(&mut row, 0, "pipeline_id")?;
+        let row_source_node_id = take_string(&mut row, 1, "source_node_id")?;
+        validate_node_id(
+            &row_pipeline_id,
+            "sync_pipeline_state.pipeline_id",
+            SyncError::LeaseLost,
+        )?;
+        validate_link_node_ids(
+            &row_source_node_id,
+            &self.target_node_id,
+            SyncError::LeaseLost,
+        )?;
+        if row_pipeline_id != pipeline_id {
+            return Err(SyncError::LeaseLost(format!(
+                "sync_pipeline_state pipeline_id mismatch: expected {pipeline_id:?}, got {row_pipeline_id:?}"
+            )));
+        }
         Ok(Some(TargetWatermark {
             scope: EventScope {
-                pipeline_id: take_string(&mut row, 0, "pipeline_id")?,
-                source_node_id: take_string(&mut row, 1, "source_node_id")?,
+                pipeline_id: row_pipeline_id,
+                source_node_id: row_source_node_id,
                 source_generation: take_u64(&mut row, 2, "source_generation")?,
             },
             event_id_high_watermark: take_u64(&mut row, 3, "event_id_high_watermark")?,
@@ -1959,11 +2030,17 @@ impl TargetApplier for MySql55TargetApplier {
         scope: &EventScope,
         holder_id: &str,
     ) -> SyncResult<LeaseEpoch> {
-        if scope.pipeline_id.trim().is_empty()
-            || scope.source_node_id.trim().is_empty()
-            || scope.source_generation == 0
-            || holder_id.trim().is_empty()
-        {
+        validate_node_id(
+            &scope.pipeline_id,
+            "pipeline_id",
+            SyncError::ConfigurationError,
+        )?;
+        validate_link_node_ids(
+            &scope.source_node_id,
+            &self.target_node_id,
+            SyncError::ConfigurationError,
+        )?;
+        if scope.source_generation == 0 || holder_id.trim().is_empty() {
             return Err(SyncError::ConfigurationError(
                 "advance_lease_epoch requires active EventScope and non-empty holder_id".into(),
             ));
@@ -2076,6 +2153,37 @@ impl TargetApplier for MySql55TargetApplier {
         context: &ApplyContext,
         batch: &ApplyBatch,
     ) -> SyncResult<CommittedEvents> {
+        validate_node_id(
+            &context.scope.pipeline_id,
+            "pipeline_id",
+            SyncError::LeaseLost,
+        )?;
+        validate_link_node_ids(
+            &context.scope.source_node_id,
+            &self.target_node_id,
+            SyncError::LeaseLost,
+        )?;
+        for event in batch.events() {
+            if let Some(origin) = event.origin_node_id.as_deref() {
+                validate_node_id(
+                    origin,
+                    "event.origin_node_id",
+                    SyncError::InvalidEventOrigin,
+                )?;
+                if origin == self.target_node_id {
+                    return Err(SyncError::LoopGuardViolation(format!(
+                        "loopback rejected: event {} originated at target node {:?}",
+                        event.event_id, self.target_node_id
+                    )));
+                }
+                if origin != context.scope.source_node_id {
+                    return Err(SyncError::InvalidEventOrigin(format!(
+                        "event {} has invalid origin {:?}, expected {:?}",
+                        event.event_id, origin, context.scope.source_node_id
+                    )));
+                }
+            }
+        }
         batch.validate_context(context)?;
         let mut batch_tables: Vec<(String, String)> = vec![
             (
@@ -2384,6 +2492,23 @@ impl TargetApplier for MySql55TargetApplier {
         event: &OutboxEvent,
         error: &SyncError,
     ) -> SyncResult<()> {
+        validate_node_id(
+            &context.scope.pipeline_id,
+            "pipeline_id",
+            SyncError::LeaseLost,
+        )?;
+        validate_link_node_ids(
+            &context.scope.source_node_id,
+            &self.target_node_id,
+            SyncError::LeaseLost,
+        )?;
+        if let Some(origin) = event.origin_node_id.as_deref() {
+            validate_node_id(
+                origin,
+                "dead_letter.origin_node_id",
+                SyncError::InvalidEventOrigin,
+            )?;
+        }
         if event.source_generation != context.scope.source_generation || event.event_id == 0 {
             return Err(SyncError::LeaseLost(
                 "dead-letter event does not match active source_generation".into(),
@@ -2776,19 +2901,32 @@ fn validate_event_origin_and_policy(
     event: &OutboxEvent,
 ) -> SyncResult<()> {
     match event.origin_node_id.as_deref() {
-        Some(origin) if origin == context.target_node_id() => {
-            return Err(SyncError::LoopGuardViolation(format!(
-                "loopback rejected: event {} originated at target node {:?}",
-                event.event_id,
-                context.target_node_id()
-            )));
+        Some(origin) => {
+            validate_node_id(
+                origin,
+                "event.origin_node_id",
+                SyncError::InvalidEventOrigin,
+            )?;
+            if origin == context.target_node_id() {
+                return Err(SyncError::LoopGuardViolation(format!(
+                    "loopback rejected: event {} originated at target node {:?}",
+                    event.event_id,
+                    context.target_node_id()
+                )));
+            }
+            if origin != context.origin_node_id() {
+                return Err(SyncError::InvalidEventOrigin(format!(
+                    "event {} has invalid origin {:?}, expected {:?}",
+                    event.event_id,
+                    origin,
+                    context.origin_node_id()
+                )));
+            }
         }
-        Some(origin) if origin == context.origin_node_id() => {}
-        other => {
+        None => {
             return Err(SyncError::InvalidEventOrigin(format!(
-                "event {} has invalid origin {:?}, expected {:?}",
+                "event {} is missing origin_node_id, expected {:?}",
                 event.event_id,
-                other,
                 context.origin_node_id()
             )));
         }
@@ -4495,8 +4633,20 @@ async fn load_target_row_version_on_conn(
     let Some(mut row) = row else {
         return Ok(None);
     };
+    let row_pipeline_id = take_string(&mut row, 0, "pipeline_id")?;
+    let last_origin_node_id = take_string(&mut row, 12, "last_origin_node_id")?;
+    validate_node_id(
+        &row_pipeline_id,
+        "sync_target_row_versions.pipeline_id",
+        SyncError::SchemaMismatch,
+    )?;
+    validate_node_id(
+        &last_origin_node_id,
+        "sync_target_row_versions.last_origin_node_id",
+        SyncError::InvalidEventOrigin,
+    )?;
     Ok(Some(TargetRowVersionRecord {
-        pipeline_id: take_string(&mut row, 0, "pipeline_id")?,
+        pipeline_id: row_pipeline_id,
         table_name: take_string(&mut row, 1, "table_name")?,
         key_digest: take_bytes32(&mut row, 2, "key_digest")?,
         key_payload: take_bytes(&mut row, 3, "key_payload")?,
@@ -4508,7 +4658,7 @@ async fn load_target_row_version_on_conn(
         mapping_fingerprint: take_bytes32(&mut row, 9, "mapping_fingerprint")?,
         row_digest: take_bytes32(&mut row, 10, "row_digest")?,
         row_payload: take_opt_bytes(&mut row, 11, "row_payload")?,
-        last_origin_node_id: take_string(&mut row, 12, "last_origin_node_id")?,
+        last_origin_node_id,
         last_event_timestamp_ms: take_i64(&mut row, 13, "last_event_timestamp_ms")?,
     }))
 }
@@ -4519,6 +4669,16 @@ async fn upsert_target_row_version_on_conn(
     managed_schema: &str,
     rec: &TargetRowVersionRecord,
 ) -> SyncResult<()> {
+    validate_node_id(
+        &rec.pipeline_id,
+        "sync_target_row_versions.pipeline_id",
+        SyncError::ConfigurationError,
+    )?;
+    validate_node_id(
+        &rec.last_origin_node_id,
+        "sync_target_row_versions.last_origin_node_id",
+        SyncError::InvalidEventOrigin,
+    )?;
     let table = MySql55Dialect.qualified_name(managed_schema, TARGET_ROW_VERSIONS_TABLE)?;
     let exists: Option<u8> = run(
         deadline,
@@ -4655,6 +4815,28 @@ async fn persist_conflict_handoff_on_conn(
     managed_schema: &str,
     rec: &ConflictHandoffRecord,
 ) -> SyncResult<()> {
+    validate_node_id(
+        &rec.pipeline_id,
+        "sync_conflict_handoff.pipeline_id",
+        SyncError::ConfigurationError,
+    )?;
+    validate_node_id(
+        &rec.source_node_id,
+        "sync_conflict_handoff.source_node_id",
+        SyncError::InvalidEventOrigin,
+    )?;
+    validate_node_id(
+        &rec.preferred_node,
+        "sync_conflict_handoff.preferred_node",
+        SyncError::ConfigurationError,
+    )?;
+    if let Some(winner) = rec.winner_node_id.as_deref() {
+        validate_node_id(
+            winner,
+            "sync_conflict_handoff.winner_node_id",
+            SyncError::InvalidEventOrigin,
+        )?;
+    }
     let table = MySql55Dialect.qualified_name(managed_schema, CONFLICT_HANDOFF_TABLE)?;
     let exists: Option<u8> = run(
         deadline,
@@ -4729,21 +4911,57 @@ async fn persist_conflict_handoff_on_conn(
 }
 
 fn decode_handoff_row(mut row: Row) -> SyncResult<ConflictHandoffRecord> {
+    let pipeline_id = take_string(&mut row, 0, "pipeline_id")?;
+    let source_node_id = take_string(&mut row, 1, "source_node_id")?;
+    let source_generation = take_u64(&mut row, 2, "source_generation")?;
+    let event_id = take_u64(&mut row, 3, "event_id")?;
+    let resolution_id = take_bytes32(&mut row, 4, "resolution_id")?;
+    let table_name = take_string(&mut row, 5, "table_name")?;
+    let redacted_key_id = take_bytes32(&mut row, 6, "redacted_key_id")?;
+    let policy_version = take_u64(&mut row, 7, "policy_version")?;
+    let detect_type = take_string(&mut row, 8, "detect_type")?;
+    let resolve_type = take_string(&mut row, 9, "resolve_type")?;
+    let preferred_node = take_string(&mut row, 10, "preferred_node")?;
+    let conflict_type = take_string(&mut row, 11, "conflict_type")?;
+    let resolution_outcome = take_string(&mut row, 12, "resolution_outcome")?;
+    let winner_node_id = take_opt_string(&mut row, 13, "winner_node_id")?;
+    validate_node_id(
+        &pipeline_id,
+        "sync_conflict_handoff.pipeline_id",
+        SyncError::SchemaMismatch,
+    )?;
+    validate_node_id(
+        &source_node_id,
+        "sync_conflict_handoff.source_node_id",
+        SyncError::InvalidEventOrigin,
+    )?;
+    validate_node_id(
+        &preferred_node,
+        "sync_conflict_handoff.preferred_node",
+        SyncError::SchemaMismatch,
+    )?;
+    if let Some(winner) = winner_node_id.as_deref() {
+        validate_node_id(
+            winner,
+            "sync_conflict_handoff.winner_node_id",
+            SyncError::InvalidEventOrigin,
+        )?;
+    }
     Ok(ConflictHandoffRecord {
-        pipeline_id: take_string(&mut row, 0, "pipeline_id")?,
-        source_node_id: take_string(&mut row, 1, "source_node_id")?,
-        source_generation: take_u64(&mut row, 2, "source_generation")?,
-        event_id: take_u64(&mut row, 3, "event_id")?,
-        resolution_id: take_bytes32(&mut row, 4, "resolution_id")?,
-        table_name: take_string(&mut row, 5, "table_name")?,
-        redacted_key_id: take_bytes32(&mut row, 6, "redacted_key_id")?,
-        policy_version: take_u64(&mut row, 7, "policy_version")?,
-        detect_type: take_string(&mut row, 8, "detect_type")?,
-        resolve_type: take_string(&mut row, 9, "resolve_type")?,
-        preferred_node: take_string(&mut row, 10, "preferred_node")?,
-        conflict_type: take_string(&mut row, 11, "conflict_type")?,
-        resolution_outcome: take_string(&mut row, 12, "resolution_outcome")?,
-        winner_node_id: take_opt_string(&mut row, 13, "winner_node_id")?,
+        pipeline_id,
+        source_node_id,
+        source_generation,
+        event_id,
+        resolution_id,
+        table_name,
+        redacted_key_id,
+        policy_version,
+        detect_type,
+        resolve_type,
+        preferred_node,
+        conflict_type,
+        resolution_outcome,
+        winner_node_id,
         local_generation: take_u64(&mut row, 14, "local_generation")?,
         local_version: take_u64(&mut row, 15, "local_version")?,
         peer_generation: take_u64(&mut row, 16, "peer_generation")?,

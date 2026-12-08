@@ -13,7 +13,53 @@ use crate::core::traits::DdlDialect;
 use super::pool::{PgPoolManager, run_pg};
 
 pub const MAX_PG_IDENTIFIER_BYTES: usize = 63;
+pub const MAX_NODE_ID_BYTES: usize = 128;
 pub const U64_MAX_STR: &str = "18446744073709551615";
+
+/// Returns `true` iff `node_id` is a valid SPEC §4.2 #3 node identifier:
+/// non-empty, no leading/trailing whitespace, no NUL bytes, and at most 128 UTF-8 bytes.
+pub(crate) fn is_valid_node_id(node_id: &str) -> bool {
+    !node_id.is_empty()
+        && node_id.trim() == node_id
+        && node_id.len() <= MAX_NODE_ID_BYTES
+        && !node_id.contains('\0')
+}
+
+pub(crate) fn validate_node_id_config(node_id: &str, field: &str) -> SyncResult<()> {
+    if !is_valid_node_id(node_id) {
+        return Err(SyncError::ConfigurationError(format!(
+            "invalid {field}: node_id must be non-empty UTF-8 <= {MAX_NODE_ID_BYTES} bytes without NUL or surrounding whitespace (got {node_id:?})"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_node_id_schema(node_id: &str, field: &str) -> SyncResult<()> {
+    if !is_valid_node_id(node_id) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "invalid {field}: node_id must be non-empty UTF-8 <= {MAX_NODE_ID_BYTES} bytes without NUL or surrounding whitespace (got {node_id:?})"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_node_id_lease(node_id: &str, field: &str) -> SyncResult<()> {
+    if !is_valid_node_id(node_id) {
+        return Err(SyncError::LeaseLost(format!(
+            "invalid {field}: node_id must be non-empty UTF-8 <= {MAX_NODE_ID_BYTES} bytes without NUL or surrounding whitespace (got {node_id:?})"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_node_id_origin(node_id: &str, field: &str) -> SyncResult<()> {
+    if !is_valid_node_id(node_id) {
+        return Err(SyncError::InvalidEventOrigin(format!(
+            "invalid {field}: node_id must be non-empty UTF-8 <= {MAX_NODE_ID_BYTES} bytes without NUL or surrounding whitespace (got {node_id:?})"
+        )));
+    }
+    Ok(())
+}
 
 pub const APPLIED_EVENTS_TABLE: &str = "sync_applied_events";
 pub const PIPELINE_STATE_TABLE: &str = "sync_pipeline_state";
@@ -654,13 +700,16 @@ impl PgSchemaManager {
         initial_lease_epoch: u64,
         holder_id: &str,
     ) -> SyncResult<PgPipelineStateRow> {
-        if pipeline_id.trim().is_empty()
-            || source_node_id.trim().is_empty()
-            || source_generation == 0
-        {
+        if pipeline_id.trim().is_empty() || source_generation == 0 {
             return Err(SyncError::ConfigurationError(
-                "pipeline state row requires non-empty pipeline/source and active generation"
-                    .into(),
+                "pipeline state row requires non-empty pipeline_id and active generation".into(),
+            ));
+        }
+        validate_node_id_config(source_node_id, "sync_pipeline_state.source_node_id")?;
+        validate_node_id_config(target_node_id, "sync_pipeline_state.target_node_id")?;
+        if source_node_id == target_node_id {
+            return Err(SyncError::ConfigurationError(
+                "sync_pipeline_state source_node_id and target_node_id must be distinct".into(),
             ));
         }
         let schema = self.managed_schema();
@@ -694,13 +743,21 @@ impl PgSchemaManager {
             ),
         )
         .await?;
-        read_pipeline_state_with_client(&client, deadline, schema, pipeline_id, source_node_id)
-            .await?
-            .ok_or_else(|| {
-                SyncError::SchemaMismatch(
-                    "sync_pipeline_state row missing immediately after upsert".into(),
-                )
-            })
+        let row =
+            read_pipeline_state_with_client(&client, deadline, schema, pipeline_id, source_node_id)
+                .await?
+                .ok_or_else(|| {
+                    SyncError::SchemaMismatch(
+                        "sync_pipeline_state row missing immediately after upsert".into(),
+                    )
+                })?;
+        if row.target_node_id != target_node_id {
+            return Err(SyncError::SchemaMismatch(format!(
+                "existing sync_pipeline_state target_node_id {:?} conflicts with expected {target_node_id:?}",
+                row.target_node_id
+            )));
+        }
+        Ok(row)
     }
 
     /// Reads the persisted `sync_pipeline_state` row for `(pipeline_id, source_node_id)`.
@@ -719,6 +776,29 @@ impl PgSchemaManager {
         )
         .await
     }
+
+    /// Reads the persisted `sync_pipeline_state` row for `(pipeline_id, source_node_id)` and
+    /// fails closed if `target_node_id` is empty or does not match `expected_target_node_id`.
+    pub async fn read_pipeline_state_for_target(
+        &self,
+        pipeline_id: &str,
+        source_node_id: &str,
+        expected_target_node_id: &str,
+    ) -> SyncResult<Option<PgPipelineStateRow>> {
+        validate_node_id_config(expected_target_node_id, "expected_target_node_id")?;
+        let row = self
+            .read_pipeline_state(pipeline_id, source_node_id)
+            .await?;
+        if let Some(ref r) = row
+            && r.target_node_id != expected_target_node_id
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "sync_pipeline_state target_node_id {:?} does not match expected {expected_target_node_id:?}",
+                r.target_node_id
+            )));
+        }
+        Ok(row)
+    }
 }
 
 async fn read_pipeline_state_with_client(
@@ -728,6 +808,12 @@ async fn read_pipeline_state_with_client(
     pipeline_id: &str,
     source_node_id: &str,
 ) -> SyncResult<Option<PgPipelineStateRow>> {
+    if pipeline_id.trim().is_empty() {
+        return Err(SyncError::ConfigurationError(
+            "read_pipeline_state requires non-empty pipeline_id".into(),
+        ));
+    }
+    validate_node_id_config(source_node_id, "source_node_id")?;
     let table = quote_qualified_pg_table(schema, PIPELINE_STATE_TABLE)?;
     let sql = format!(
         "SELECT \"pipeline_id\", \"source_node_id\", \"target_node_id\",
@@ -745,13 +831,28 @@ async fn read_pipeline_state_with_client(
     let Some(row) = row else {
         return Ok(None);
     };
+    let row_pipeline_id: String = row.get(0);
+    let row_source_node_id: String = row.get(1);
+    let row_target_node_id: String = row.get(2);
+    if row_pipeline_id.trim().is_empty() {
+        return Err(SyncError::SchemaMismatch(
+            "sync_pipeline_state.pipeline_id cannot be empty".into(),
+        ));
+    }
+    validate_node_id_schema(&row_source_node_id, "sync_pipeline_state.source_node_id")?;
+    validate_node_id_schema(&row_target_node_id, "sync_pipeline_state.target_node_id")?;
+    if row_source_node_id == row_target_node_id {
+        return Err(SyncError::SchemaMismatch(
+            "sync_pipeline_state source_node_id and target_node_id cannot be equal".into(),
+        ));
+    }
     let gen_txt: String = row.get(3);
     let hwm_txt: String = row.get(4);
     let epoch_i64: i64 = row.get(5);
     Ok(Some(PgPipelineStateRow {
-        pipeline_id: row.get(0),
-        source_node_id: row.get(1),
-        target_node_id: row.get(2),
+        pipeline_id: row_pipeline_id,
+        source_node_id: row_source_node_id,
+        target_node_id: row_target_node_id,
         source_generation: parse_u64_numeric(&gen_txt, "source_generation")?,
         event_id_high_watermark: parse_u64_numeric(&hwm_txt, "event_id_high_watermark")?,
         lease_epoch: u64::try_from(epoch_i64).map_err(|_| {
@@ -1058,6 +1159,40 @@ mod tests {
         assert!(joined.contains("\"resolution_id\" BYTEA NOT NULL"));
         assert!(joined.contains("\"redacted_pk_id\" BYTEA NOT NULL"));
         assert!(!joined.contains("BIGSERIAL"));
+        let pipeline_spec = EXPECTED_SYSTEM_TABLES
+            .iter()
+            .find(|s| s.name == PIPELINE_STATE_TABLE)
+            .expect("sync_pipeline_state spec");
+        assert_eq!(pipeline_spec.primary_key, ["pipeline_id", "source_node_id"]);
+        let bootstrap_spec = EXPECTED_SYSTEM_TABLES
+            .iter()
+            .find(|s| s.name == BOOTSTRAP_STATE_TABLE)
+            .expect("sync_bootstrap_state spec");
+        assert_eq!(
+            bootstrap_spec.primary_key,
+            [
+                "pipeline_id",
+                "source_node_id",
+                "target_node_id",
+                "table_name"
+            ]
+        );
+    }
+
+    #[test]
+    fn node_id_validation_enforces_non_empty_utf8_and_128_byte_limit() {
+        assert!(is_valid_node_id("pg"));
+        assert!(is_valid_node_id("节点-1"));
+        assert!(is_valid_node_id(&"a".repeat(MAX_NODE_ID_BYTES)));
+        assert!(!is_valid_node_id(""));
+        assert!(!is_valid_node_id("   "));
+        assert!(!is_valid_node_id(" pg"));
+        assert!(!is_valid_node_id("pg "));
+        assert!(!is_valid_node_id("pg\0node"));
+        assert!(!is_valid_node_id(&"a".repeat(MAX_NODE_ID_BYTES + 1)));
+        // 43 * 3 bytes = 129 UTF-8 bytes (> 128 byte limit even though 43 chars)
+        assert!(!is_valid_node_id(&"节".repeat(43)));
+        assert!(is_valid_node_id(&"节".repeat(42)));
     }
 
     #[test]

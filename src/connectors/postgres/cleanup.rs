@@ -26,8 +26,8 @@ use crate::core::traits::DbConnector;
 
 use super::pool::{PgDedicatedConnection, PgPoolManager, run_pg};
 use super::schema::{
-    APPLIED_EVENTS_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, parse_u64_numeric,
-    quote_qualified_pg_table,
+    APPLIED_EVENTS_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, is_valid_node_id,
+    parse_u64_numeric, quote_qualified_pg_table, validate_node_id_lease,
 };
 
 /// Derives the stable positive 64-bit PostgreSQL advisory lock key scoped to `(pipeline_id, source_node_id)`.
@@ -62,7 +62,7 @@ impl PgEndpointIdentity {
         if system_identifier == 0
             || database_name.trim().is_empty()
             || managed_schema.trim().is_empty()
-            || node_id.trim().is_empty()
+            || !is_valid_node_id(&node_id)
         {
             return Err(SyncError::LeaseLost(
                 "invalid PostgreSQL endpoint identity for cleanup proof".into(),
@@ -117,7 +117,7 @@ impl MySqlEndpointIdentity {
             || port == 0
             || database_name.trim().is_empty()
             || managed_schema.trim().is_empty()
-            || node_id.trim().is_empty()
+            || !is_valid_node_id(&node_id)
         {
             return Err(SyncError::LeaseLost(
                 "invalid MySQL endpoint identity for cleanup proof".into(),
@@ -147,9 +147,9 @@ impl MySqlEndpointIdentity {
                 target_node.driver
             )));
         }
-        if node_id.trim().is_empty() || managed_schema.trim().is_empty() {
+        if !is_valid_node_id(node_id) || managed_schema.trim().is_empty() {
             return Err(SyncError::LeaseLost(
-                "MySQL endpoint identity inspection requires non-empty managed_schema and node_id"
+                "MySQL endpoint identity inspection requires non-empty managed_schema and valid node_id (<= 128 bytes)"
                     .into(),
             ));
         }
@@ -311,8 +311,8 @@ impl PgSourceAckProof {
     ) -> SyncResult<Self> {
         let ctx = acked.context();
         if ctx.scope.pipeline_id.trim().is_empty()
-            || ctx.scope.source_node_id.trim().is_empty()
-            || target_endpoint.node_id().trim().is_empty()
+            || !is_valid_node_id(&ctx.scope.source_node_id)
+            || !is_valid_node_id(target_endpoint.node_id())
             || target_endpoint.node_id() == ctx.scope.source_node_id
             || source_endpoint.node_id() != ctx.scope.source_node_id
             || ctx.scope.source_generation == 0
@@ -537,11 +537,7 @@ impl PgCoordinatedCleanup {
     /// Reads the live unforgeable [`PgEndpointIdentity`] from this connector's database
     /// (`pg_control_system().system_identifier`, `current_database()`, managed schema, `node_id`).
     pub async fn inspect_endpoint_identity(&self, node_id: &str) -> SyncResult<PgEndpointIdentity> {
-        if node_id.trim().is_empty() {
-            return Err(SyncError::LeaseLost(
-                "endpoint identity inspection requires non-empty node_id".into(),
-            ));
-        }
+        validate_node_id_lease(node_id, "endpoint_identity.node_id")?;
         let schema = self.pool.managed_schema();
         let deadline = self.pool.query_timeout();
         let mut client = self.pool.get_client_with_reconnect().await?;
@@ -594,7 +590,8 @@ impl PgCoordinatedCleanup {
         ack_proof: &PgSourceAckProof,
     ) -> SyncResult<PgTargetCleanupReceipt> {
         validate_context_and_holder(context, holder_id)?;
-        if target_node_id.trim().is_empty() || target_node_id == context.scope.source_node_id {
+        validate_node_id_lease(target_node_id, "target_node_id")?;
+        if target_node_id == context.scope.source_node_id {
             return Err(SyncError::LeaseLost(
                 "target cleanup requires a distinct non-empty target_node_id".into(),
             ));
@@ -696,9 +693,8 @@ impl PgCoordinatedCleanup {
         limit: usize,
     ) -> SyncResult<PgPurgeCandidates> {
         validate_context_and_holder(context, holder_id)?;
-        if expected_target.node_id().trim().is_empty()
-            || expected_target.node_id() == context.scope.source_node_id
-        {
+        validate_node_id_lease(expected_target.node_id(), "expected_target.node_id")?;
+        if expected_target.node_id() == context.scope.source_node_id {
             return Err(SyncError::LeaseLost(
                 "source candidate selection requires distinct non-empty target endpoint identity"
                     .into(),
@@ -776,7 +772,7 @@ impl PgCoordinatedCleanup {
             let gen_dec = Decimal::from(context.scope.source_generation);
 
             let select_sql = format!(
-                "SELECT \"id\"
+                "SELECT \"id\", \"origin_node_id\", \"peer_node_id\"
                  FROM {outbox_table}
                  WHERE \"status\" = 1
                    AND \"acked_at\" IS NOT NULL
@@ -795,6 +791,20 @@ impl PgCoordinatedCleanup {
             let mut ids = Vec::with_capacity(rows.len());
             for row in rows {
                 let id_i64: i64 = row.get(0);
+                let row_origin: &str = row.get(1);
+                let row_peer: &str = row.get(2);
+                if !is_valid_node_id(row_origin) || row_origin != context.scope.source_node_id {
+                    return Err(SyncError::InvalidEventOrigin(format!(
+                        "PG sync_outbox row {id_i64} has empty or mismatched origin_node_id {row_origin:?} (expected {:?})",
+                        context.scope.source_node_id
+                    )));
+                }
+                if !is_valid_node_id(row_peer) || row_peer != expected_target.node_id() {
+                    return Err(SyncError::InvalidEventOrigin(format!(
+                        "PG sync_outbox row {id_i64} has empty or mismatched peer_node_id {row_peer:?} (expected {:?})",
+                        expected_target.node_id()
+                    )));
+                }
                 let id_u64 = u64::try_from(id_i64).map_err(|_| {
                     SyncError::DataConversionError("negative sync_outbox.id observed".into())
                 })?;
@@ -977,7 +987,8 @@ impl PgCoordinatedCleanup {
         ack_proof: &PgSourceAckProof,
     ) -> SyncResult<PgTargetCleanupReceipt> {
         validate_context_and_holder(context, holder_id)?;
-        if target_node_id.trim().is_empty() || target_node_id == context.scope.source_node_id {
+        validate_node_id_lease(target_node_id, "target_node_id")?;
+        if target_node_id == context.scope.source_node_id {
             return Err(SyncError::LeaseLost(
                 "MySQL target cleanup requires a distinct non-empty target_node_id".into(),
             ));
@@ -1289,6 +1300,35 @@ impl PgCoordinatedCleanup {
             return Ok(0);
         };
 
+        let verify_outbox_sql = format!(
+            "SELECT \"id\", \"origin_node_id\", \"peer_node_id\"
+             FROM {outbox}
+             WHERE \"id\" = ANY($1)
+               AND \"capture_generation\" = $2
+             FOR UPDATE"
+        );
+        let locked_outbox_rows = run_pg(
+            deadline,
+            "lock and validate PG sync_outbox node IDs before purge",
+            tx.query(&verify_outbox_sql, &[&ids_i64, &gen_dec]),
+        )
+        .await?;
+        for row in locked_outbox_rows {
+            let id_i64: i64 = row.get(0);
+            let row_origin: &str = row.get(1);
+            let row_peer: &str = row.get(2);
+            if !is_valid_node_id(row_origin) || row_origin != context.scope.source_node_id {
+                return Err(SyncError::InvalidEventOrigin(format!(
+                    "PG sync_outbox row {id_i64} has empty or mismatched origin_node_id {row_origin:?} during purge"
+                )));
+            }
+            if !is_valid_node_id(row_peer) || row_peer != expected_target_node_id {
+                return Err(SyncError::InvalidEventOrigin(format!(
+                    "PG sync_outbox row {id_i64} has empty or mismatched peer_node_id {row_peer:?} during purge"
+                )));
+            }
+        }
+
         let delete_sql = format!(
             "DELETE FROM {outbox}
              WHERE \"id\" = ANY($1)
@@ -1296,12 +1336,24 @@ impl PgCoordinatedCleanup {
                AND \"status\" = 1
                AND \"acked_at\" IS NOT NULL
                AND \"acked_at\" <= NOW() - make_interval(days => $3)
-               AND \"capture_generation\" = $4"
+               AND \"capture_generation\" = $4
+               AND \"origin_node_id\" = $5
+               AND \"peer_node_id\" = $6"
         );
         let deleted = run_pg(
             deadline,
             "delete cleaned ACK rows from PG sync_outbox",
-            tx.execute(&delete_sql, &[&ids_i64, &max_id, &ret_days_i32, &gen_dec]),
+            tx.execute(
+                &delete_sql,
+                &[
+                    &ids_i64,
+                    &max_id,
+                    &ret_days_i32,
+                    &gen_dec,
+                    &context.scope.source_node_id,
+                    &expected_target_node_id,
+                ],
+            ),
         )
         .await?;
         run_pg(deadline, "commit PG outbox purge", tx.commit()).await?;
@@ -1371,40 +1423,59 @@ pub(crate) async fn verify_mysql_target_in_tx(
         target_node_id.to_owned(),
     )?;
 
+    validate_context_and_holder(context, target_node_id)?;
+    validate_node_id_lease(target_node_id, "target_node_id")?;
+    if context.scope.source_node_id == target_node_id {
+        return Err(SyncError::LeaseLost(
+            "MySQL target verification requires distinct source_node_id and target_node_id".into(),
+        ));
+    }
     let state_table = MySql55Dialect.qualified_name(managed_schema, MYSQL_PIPELINE_STATE_TABLE)?;
-    let row: Option<(u64, u64, u64)> = tokio::time::timeout(
+    let row: Option<(String, u64, u64, u64)> = tokio::time::timeout(
         deadline,
         tx.exec_first(
             format!(
-                "SELECT `source_generation`, `lease_epoch`, `fence_seq`
+                "SELECT `target_node_id`, `source_generation`, `lease_epoch`, `fence_seq`
                  FROM {state_table}
-                 WHERE BINARY `pipeline_id` = BINARY ?
+                 WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?
                  FOR UPDATE"
             ),
-            (context.scope.pipeline_id.as_str(),),
+            (
+                context.scope.pipeline_id.as_str(),
+                context.scope.source_node_id.as_str(),
+            ),
         ),
     )
     .await
     .map_err(|_| SyncError::ConnectionError("timed out locking MySQL sync_pipeline_state".into()))?
     .map_err(|e| SyncError::ConnectionError(format!("lock MySQL sync_pipeline_state: {e}")))?;
-    let Some((live_gen, live_epoch, live_fence_u64)) = row else {
+    let Some((live_target_node_id, live_gen, live_epoch, live_fence_u64)) = row else {
         return Err(SyncError::LeaseLost(format!(
-            "missing MySQL sync_pipeline_state row for pipeline {:?}",
-            context.scope.pipeline_id
+            "missing MySQL sync_pipeline_state row for pipeline {:?} source {:?}",
+            context.scope.pipeline_id, context.scope.source_node_id
         )));
     };
+    validate_node_id_lease(
+        &live_target_node_id,
+        "mysql sync_pipeline_state.target_node_id",
+    )?;
+    if live_target_node_id != target_node_id {
+        return Err(SyncError::LeaseLost(format!(
+            "MySQL sync_pipeline_state target_node_id {live_target_node_id:?} does not match expected {target_node_id:?}"
+        )));
+    }
     let live_fence_i64 = i64::try_from(live_fence_u64).map_err(|_| {
         SyncError::LeaseLost("MySQL sync_pipeline_state fence_seq exceeds i64 range".into())
     })?;
-    // The MySQL fence row carries MySQL's OWN (target) capture generation; callers compare it.
-    if live_epoch == 0
+    if live_gen == 0
+        || live_gen != context.scope.source_generation
+        || live_epoch == 0
         || live_epoch != context.lease_epoch.0
         || live_fence_i64 <= 0
-        || live_gen == 0
     {
         return Err(SyncError::LeaseLost(format!(
-            "MySQL target fence mismatch (expected epoch={}; observed gen={live_gen}, epoch={live_epoch}, fence_seq={live_fence_i64})",
-            context.lease_epoch.0
+            "MySQL target fence mismatch (expected gen={}, epoch={}, target={target_node_id:?}; observed gen={live_gen}, epoch={live_epoch}, target={live_target_node_id:?}, fence_seq={live_fence_i64})",
+            context.scope.source_generation, context.lease_epoch.0
         )));
     }
     // `FOR UPDATE` only locks on a transactional engine: the fence table must be InnoDB.
@@ -1583,13 +1654,13 @@ fn ensure_same_cluster_local_target(
 
 fn validate_context_and_holder(context: &ApplyContext, holder_id: &str) -> SyncResult<()> {
     if context.scope.pipeline_id.trim().is_empty()
-        || context.scope.source_node_id.trim().is_empty()
+        || !is_valid_node_id(&context.scope.source_node_id)
         || context.scope.source_generation == 0
         || context.lease_epoch.0 == 0
         || holder_id.trim().is_empty()
     {
         return Err(SyncError::LeaseLost(
-            "PostgreSQL coordinated cleanup requires active generation (> 0), lease epoch, and holder_id"
+            "PostgreSQL coordinated cleanup requires active generation (> 0), lease epoch, valid source_node_id, and holder_id"
                 .into(),
         ));
     }
@@ -1706,7 +1777,8 @@ async fn lock_and_verify_pipeline_fence(
         || live_epoch != context.lease_epoch.0
         || live_holder != expected_holder_id
         || live_fence_seq <= 0
-        || live_target_node_id.trim().is_empty()
+        || !is_valid_node_id(&live_target_node_id)
+        || live_target_node_id == context.scope.source_node_id
     {
         return Err(SyncError::LeaseLost(format!(
             "PostgreSQL cleanup fence mismatch: expected (gen={}, epoch={}, holder={expected_holder_id:?}), observed (gen={live_gen}, epoch={live_epoch}, holder={live_holder:?}, fence_seq={live_fence_seq}, target={live_target_node_id:?})",

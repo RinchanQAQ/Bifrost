@@ -19,11 +19,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
+use tracing::{debug, warn};
+
+use super::validate_node_id;
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn as MySqlConn, Params as MySqlParams, Row as MySqlRow, Value as MySqlValue};
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
 
 use crate::core::errors::{SyncError, SyncResult, TransactionKind};
 use crate::core::models::{
@@ -500,16 +502,16 @@ impl AckerConfig {
 
     /// Validates identifiers, active lease epoch, and batch limits.
     pub fn validate(&self) -> SyncResult<()> {
-        if self.active_context.scope.pipeline_id.trim().is_empty() {
-            return Err(SyncError::ConfigurationError(
-                "pipeline_id must not be empty".into(),
-            ));
-        }
-        if self.active_context.scope.source_node_id.trim().is_empty() {
-            return Err(SyncError::ConfigurationError(
-                "source_node_id must not be empty".into(),
-            ));
-        }
+        validate_node_id(
+            &self.active_context.scope.pipeline_id,
+            "pipeline_id",
+            SyncError::ConfigurationError,
+        )?;
+        validate_node_id(
+            &self.active_context.scope.source_node_id,
+            "source_node_id",
+            SyncError::ConfigurationError,
+        )?;
         if self.active_context.lease_epoch.0 == 0 {
             return Err(SyncError::TransactionError {
                 kind: TransactionKind::LeaseLost,
@@ -1017,6 +1019,16 @@ async fn finish_tx<S: OutboxSession, T>(session: &mut S, result: SyncResult<T>) 
 }
 
 fn validate_scope_match(expected: &EventScope, actual: &EventScope) -> SyncResult<()> {
+    validate_node_id(
+        &actual.pipeline_id,
+        "pipeline_id",
+        SyncError::ConfigurationError,
+    )?;
+    validate_node_id(
+        &actual.source_node_id,
+        "source_node_id",
+        SyncError::ConfigurationError,
+    )?;
     if expected.pipeline_id != actual.pipeline_id
         || expected.source_node_id != actual.source_node_id
     {

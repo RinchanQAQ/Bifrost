@@ -15,8 +15,9 @@ use bifrost::connectors::postgres::metadata::{
     validate_string_pk_collation,
 };
 use bifrost::connectors::postgres::schema::{
-    ALL_PG_SYSTEM_TABLES, APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, OUTBOX_META_TABLE,
-    OUTBOX_TABLE, PIPELINE_STATE_TABLE, U64_MAX_STR, quote_pg_identifier, quote_qualified_pg_table,
+    ALL_PG_SYSTEM_TABLES, APPLIED_EVENTS_TABLE, BOOTSTRAP_STATE_TABLE, CONFLICT_AUDIT_TABLE,
+    OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, U64_MAX_STR, quote_pg_identifier,
+    quote_qualified_pg_table,
 };
 use bifrost::connectors::postgres::{
     CleanupTargetEndpoint, PgCoordinatedCleanup, PgDedicatedConnection, PostgresConnector,
@@ -1593,13 +1594,13 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
             let inserted = client
                 .query(
                     &format!(
-                        "INSERT INTO {outbox_q} (\"table_name\", \"op_type\", \"origin_node_id\", \"capture_generation\", \"status\", \"acked_at\") VALUES
-                         ('orders', 'I', 'pg', $1, 1, NOW() - INTERVAL '10 days'),
-                         ('orders', 'U', 'pg', $1, 0, NULL),
-                         ('orders', 'U', 'pg', $1, 1, NOW() - INTERVAL '10 days'),
-                         ('orders', 'I', 'pg', $1, 1, NOW() - INTERVAL '1 day'),
-                         ('orders', 'U', 'pg', 1,  1, NOW() - INTERVAL '10 days'),
-                         ('orders', 'D', 'pg', $1, 1, NOW() - INTERVAL '20 days')
+                        "INSERT INTO {outbox_q} (\"table_name\", \"op_type\", \"origin_node_id\", \"peer_node_id\", \"capture_generation\", \"status\", \"acked_at\") VALUES
+                         ('orders', 'I', 'pg', 'mysql', $1, 1, NOW() - INTERVAL '10 days'),
+                         ('orders', 'U', 'pg', 'mysql', $1, 0, NULL),
+                         ('orders', 'U', 'pg', 'mysql', $1, 1, NOW() - INTERVAL '10 days'),
+                         ('orders', 'I', 'pg', 'mysql', $1, 1, NOW() - INTERVAL '1 day'),
+                         ('orders', 'U', 'pg', 'mysql', 1,  1, NOW() - INTERVAL '10 days'),
+                         ('orders', 'D', 'pg', 'mysql', $1, 1, NOW() - INTERVAL '20 days')
                          RETURNING \"id\""
                     ),
                     &[&gen_dec],
@@ -2427,12 +2428,12 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
                     "INSERT INTO {meta_q} (\"id\", \"source_generation\", \"high_water_mark\")
                      VALUES (1, {active_gen}, 0);
                      INSERT INTO {outbox_q} (
-                        \"table_name\", \"op_type\", \"capture_generation\",
-                        \"status\", \"created_at\", \"acked_at\"
+                        \"table_name\", \"op_type\", \"origin_node_id\", \"peer_node_id\",
+                        \"capture_generation\", \"status\", \"created_at\", \"acked_at\"
                      ) VALUES
-                        ('items', 'I', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
-                        ('items', 'U', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
-                        ('items', 'D', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days');"
+                        ('items', 'I', '{source_node}', '{target_node}', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                        ('items', 'U', '{source_node}', '{target_node}', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                        ('items', 'D', '{source_node}', '{target_node}', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days');"
                 ))
                 .await?;
         }
@@ -2466,11 +2467,16 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
             .query_drop(format!(
                 "CREATE TABLE `{mysql_db}`.`sync_pipeline_state` (
                     `pipeline_id` VARCHAR(128) NOT NULL,
+                    `source_node_id` VARCHAR(128) NOT NULL,
+                    `target_node_id` VARCHAR(128) NOT NULL,
                     `source_generation` BIGINT UNSIGNED NOT NULL,
-                    `lease_epoch` BIGINT UNSIGNED NOT NULL,
+                    `event_id_high_watermark` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+                    `lease_epoch` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+                    `holder_id` VARCHAR(128) NOT NULL DEFAULT '',
                     `fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1,
-                    PRIMARY KEY (`pipeline_id`)
-                 ) ENGINE=InnoDB"
+                    `updated_at` DATETIME NOT NULL,
+                    PRIMARY KEY (`pipeline_id`, `source_node_id`)
+                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
             ))
             .await?;
         mysql_conn
@@ -2494,10 +2500,10 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
             .exec_drop(
                 format!(
                     "INSERT INTO `{mysql_db}`.`sync_pipeline_state`
-                     (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`)
-                     VALUES (?, 1, ?, 5)"
+                     (`pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, `lease_epoch`, `holder_id`, `fence_seq`, `updated_at`)
+                     VALUES (?, ?, ?, ?, ?, ?, 5, UTC_TIMESTAMP())"
                 ),
-                (pipeline_id, lease_epoch),
+                (pipeline_id, source_node, target_node, active_gen, lease_epoch, holder_id),
             )
             .await?;
         mysql_conn
@@ -2581,7 +2587,7 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
 
         // A non-InnoDB fence table cannot provide `FOR UPDATE` locking -> fail closed.
         mysql_conn
-            .query_drop(format!("ALTER TABLE `{mysql_db}`.`sync_pipeline_state` ENGINE=MyISAM"))
+            .query_drop(format!("ALTER TABLE `{mysql_db}`.`sync_pipeline_state` ENGINE=MEMORY"))
             .await?;
         mysql_conn
             .query_drop(format!(
@@ -2602,6 +2608,63 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
         ensure!(myisam.is_err(), "MyISAM fence table must be rejected");
         mysql_conn
             .query_drop(format!("ALTER TABLE `{mysql_db}`.`sync_pipeline_state` ENGINE=InnoDB"))
+            .await?;
+
+        // Counterexample: MySQL sync_pipeline_state with empty or mismatched target_node_id MUST fail closed!
+        mysql_conn
+            .exec_drop(
+                format!(
+                    "UPDATE `{mysql_db}`.`sync_pipeline_state` SET `target_node_id` = ''
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
+                ),
+                (pipeline_id, source_node),
+            )
+            .await?;
+        ensure!(matches!(
+            cleanup
+                .purge_mysql_applied_with_proof(
+                    &mut mysql_conn,
+                    &mysql_cfg,
+                    Some(&mysql_lock),
+                    &ctx,
+                    target_node,
+                    holder_id,
+                    candidates.proof(),
+                )
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        mysql_conn
+            .exec_drop(
+                format!(
+                    "UPDATE `{mysql_db}`.`sync_pipeline_state` SET `target_node_id` = 'other_mysql'
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
+                ),
+                (pipeline_id, source_node),
+            )
+            .await?;
+        ensure!(matches!(
+            cleanup
+                .purge_mysql_applied_with_proof(
+                    &mut mysql_conn,
+                    &mysql_cfg,
+                    Some(&mysql_lock),
+                    &ctx,
+                    target_node,
+                    holder_id,
+                    candidates.proof(),
+                )
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        mysql_conn
+            .exec_drop(
+                format!(
+                    "UPDATE `{mysql_db}`.`sync_pipeline_state` SET `target_node_id` = ?
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
+                ),
+                (target_node, pipeline_id, source_node),
+            )
             .await?;
 
         // Commit real MySQL target cleanup -> non-empty PgTargetCleanupReceipt bound to target_fence_seq = 5.
@@ -2631,9 +2694,10 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
         mysql_conn
             .exec_drop(
                 format!(
-                    "UPDATE `{mysql_db}`.`sync_pipeline_state` SET `fence_seq` = 6 WHERE BINARY `pipeline_id` = BINARY ?"
+                    "UPDATE `{mysql_db}`.`sync_pipeline_state` SET `fence_seq` = 6
+                     WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ?"
                 ),
-                (pipeline_id,),
+                (pipeline_id, source_node),
             )
             .await?;
         ensure!(matches!(
@@ -2713,5 +2777,382 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
             .await?;
     }
     mysql_root.disconnect().await?;
+    fixture.finish(outcome).await
+}
+
+#[tokio::test]
+async fn pg_n3_n10_schema_and_empty_or_mismatched_node_id_fail_closed_cleanup() -> Result<()> {
+    let fixture = IsolatedPgFixture::new("node_id_guard").await?;
+    let outcome: Result<()> = async {
+        let mgr = fixture.admin.schema_manager();
+        mgr.ensure_system_tables().await?;
+
+        let client = fixture.admin.get_client().await?;
+        let state_q = quote_qualified_pg_table(&fixture.schema, PIPELINE_STATE_TABLE)?;
+        let applied_q = quote_qualified_pg_table(&fixture.schema, APPLIED_EVENTS_TABLE)?;
+        let outbox_q = quote_qualified_pg_table(&fixture.schema, OUTBOX_TABLE)?;
+        let meta_q = quote_qualified_pg_table(&fixture.schema, OUTBOX_META_TABLE)?;
+        let bootstrap_q = quote_qualified_pg_table(&fixture.schema, BOOTSTRAP_STATE_TABLE)?;
+
+        // 1. Verify N-3 and N-10 live PG primary keys via pg_constraint.
+        let pk_cols = |table: &'static str| {
+            let client = &client;
+            let schema = &fixture.schema;
+            async move {
+                let rows = client
+                    .query(
+                        "SELECT a.attname
+                         FROM pg_constraint con
+                         JOIN pg_class c ON c.oid = con.conrelid
+                         JOIN pg_namespace n ON n.oid = c.relnamespace
+                         CROSS JOIN LATERAL UNNEST(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                         WHERE n.nspname = $1 AND c.relname = $2 AND con.contype = 'p'
+                         ORDER BY k.ord",
+                        &[schema, &table],
+                    )
+                    .await?;
+                Ok::<Vec<String>, anyhow::Error>(rows.into_iter().map(|r| r.get(0)).collect())
+            }
+        };
+        ensure!(pk_cols(PIPELINE_STATE_TABLE).await? == vec!["pipeline_id", "source_node_id"]);
+        ensure!(
+            pk_cols(BOOTSTRAP_STATE_TABLE).await?
+                == vec!["pipeline_id", "source_node_id", "target_node_id", "table_name"]
+        );
+
+        // N-10: verify multiple tables can coexist per (pipeline_id, source_node_id, target_node_id) link.
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {bootstrap_q}
+                     (\"pipeline_id\", \"source_node_id\", \"target_node_id\", \"source_generation\",
+                      \"table_name\", \"phase\", \"bootstrap_strategy\")
+                     VALUES
+                        ('p_n10', 'mysql_a', 'pg_b', 1, 'orders', 'READY', 'empty_target'),
+                        ('p_n10', 'mysql_a', 'pg_b', 1, 'items', 'SNAPSHOT_LOADING', 'empty_target')"
+                ),
+                &[],
+            )
+            .await?;
+        let boot_cnt: i64 = client
+            .query_one(
+                &format!("SELECT COUNT(*) FROM {bootstrap_q} WHERE \"pipeline_id\" = 'p_n10'"),
+                &[],
+            )
+            .await?
+            .get(0);
+        ensure!(boot_cnt == 2);
+
+        // 2. Reject invalid caller node_ids (empty, whitespace, >128 bytes UTF-8, NUL, self-loop) before any DB write.
+        let over_128 = "a".repeat(129);
+        let over_128_utf8 = "节".repeat(43); // 129 bytes
+        for bad in ["", "   ", " pg", "pg ", "pg\0x", over_128.as_str(), over_128_utf8.as_str()] {
+            ensure!(matches!(
+                mgr.ensure_pipeline_state_row("p1", "mysql", bad, 1, 1, "h1").await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+            ensure!(matches!(
+                mgr.ensure_pipeline_state_row("p1", bad, "pg", 1, 1, "h1").await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+            ensure!(matches!(
+                mgr.read_pipeline_state("p1", bad).await,
+                Err(SyncError::ConfigurationError(_))
+            ));
+        }
+        ensure!(matches!(
+            mgr.ensure_pipeline_state_row("p1", "pg", "pg", 1, 1, "h1").await,
+            Err(SyncError::ConfigurationError(_))
+        ));
+
+        // 3. Seed a sync_pipeline_state row with DEFAULT '' for target_node_id and prove read/ensure/cleanup fail closed.
+        let pipeline_empty = "pipe_empty_tgt";
+        let source_node = "pg";
+        let target_node = "pg_tgt";
+        let holder_id = "holder-empty";
+        let active_gen = 2_u64;
+        let lease_epoch = 4_u64;
+
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {state_q}
+                     (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"lease_epoch\", \"holder_id\")
+                     VALUES ($1, $2, 2, 4, $3)"
+                ),
+                &[&pipeline_empty, &source_node, &holder_id],
+            )
+            .await?;
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {meta_q} (\"id\", \"source_generation\", \"high_water_mark\")
+                     VALUES (1, 2, 0)"
+                ),
+                &[],
+            )
+            .await?;
+        let seeded_rows = client
+            .query(
+                &format!(
+                    "INSERT INTO {outbox_q}
+                     (\"table_name\", \"op_type\", \"origin_node_id\", \"peer_node_id\", \"capture_generation\", \"status\", \"acked_at\")
+                     VALUES
+                        ('orders', 'I', $1, $2, 2, 1, NOW() - INTERVAL '10 days'),
+                        ('orders', 'I', $1, $2, 2, 0, NULL)
+                     RETURNING \"id\""
+                ),
+                &[&source_node, &target_node],
+            )
+            .await?;
+        ensure!(seeded_rows.len() == 2);
+        let seeded_id: i64 = seeded_rows[0].get(0);
+
+        let ctx_empty = ApplyContext {
+            scope: EventScope {
+                pipeline_id: pipeline_empty.into(),
+                source_node_id: source_node.into(),
+                source_generation: active_gen,
+            },
+            lease_epoch: LeaseEpoch(lease_epoch),
+        };
+        ensure!(matches!(
+            mgr.read_pipeline_state(pipeline_empty, source_node).await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        ensure!(matches!(
+            mgr.read_pipeline_state_for_target(pipeline_empty, source_node, target_node)
+                .await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        ensure!(matches!(
+            mgr.ensure_pipeline_state_row(
+                pipeline_empty,
+                source_node,
+                target_node,
+                active_gen,
+                lease_epoch,
+                holder_id,
+            )
+            .await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        // Confirm ensure_pipeline_state_row did NOT overwrite DEFAULT ''!
+        let persisted_tgt: String = client
+            .query_one(
+                &format!(
+                    "SELECT \"target_node_id\" FROM {state_q} WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
+                ),
+                &[&pipeline_empty, &source_node],
+            )
+            .await?
+            .get(0);
+        ensure!(persisted_tgt.is_empty());
+
+        let mut lease_conn = fixture.admin.connect_dedicated().await?;
+        let lock_key = pg_pipeline_advisory_lock_key(pipeline_empty, source_node);
+        let locked: bool = lease_conn
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+            .await?
+            .get(0);
+        ensure!(locked);
+        let cleanup = fixture.admin.cleanup();
+        let target_ep = CleanupTargetEndpoint::Postgres(
+            cleanup.inspect_endpoint_identity(target_node).await?,
+        );
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(
+                    &mut lease_conn,
+                    &ctx_empty,
+                    &target_ep,
+                    holder_id,
+                    7,
+                    100,
+                )
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 4. Seed mismatched target_node_id = 'other_pg' and prove read/ensure/cleanup fail closed.
+        client
+            .execute(
+                &format!(
+                    "UPDATE {state_q} SET \"target_node_id\" = 'other_pg'
+                     WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
+                ),
+                &[&pipeline_empty, &source_node],
+            )
+            .await?;
+        ensure!(matches!(
+            mgr.read_pipeline_state_for_target(pipeline_empty, source_node, target_node)
+                .await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        ensure!(matches!(
+            mgr.ensure_pipeline_state_row(
+                pipeline_empty,
+                source_node,
+                target_node,
+                active_gen,
+                lease_epoch,
+                holder_id,
+            )
+            .await,
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(
+                    &mut lease_conn,
+                    &ctx_empty,
+                    &target_ep,
+                    holder_id,
+                    7,
+                    100,
+                )
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 5. Fix target_node_id to 'pg_tgt', then prove empty/mismatched origin_node_id / peer_node_id
+        //    in sync_outbox is rejected by BOTH select_pg_outbox_purge_candidates AND purge_pg_outbox_acked!
+        client
+            .execute(
+                &format!(
+                    "UPDATE {state_q} SET \"target_node_id\" = $3
+                     WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
+                ),
+                &[&pipeline_empty, &source_node, &target_node],
+            )
+            .await?;
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {applied_q}
+                     (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\", \"write_committed\", \"ack_ready\")
+                     VALUES ($1, $2, 2, $3, 'orders', TRUE, 1)"
+                ),
+                &[&pipeline_empty, &source_node, &Decimal::from(seeded_id as u64)],
+            )
+            .await?;
+
+        // Valid candidate selection & proof minting first, BEFORE corrupting sync_outbox node IDs:
+        let valid_candidates = cleanup
+            .select_pg_outbox_purge_candidates(
+                &mut lease_conn,
+                &ctx_empty,
+                &target_ep,
+                holder_id,
+                7,
+                100,
+            )
+            .await?;
+        ensure!(valid_candidates.event_ids() == [seeded_id as u64]);
+
+        // Corrupt outbox row origin_node_id to DEFAULT '' -> selection AND target-checked outbox purge reject!
+        client
+            .execute(
+                &format!("UPDATE {outbox_q} SET \"origin_node_id\" = DEFAULT WHERE \"id\" = $1"),
+                &[&seeded_id],
+            )
+            .await?;
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(
+                    &mut lease_conn,
+                    &ctx_empty,
+                    &target_ep,
+                    holder_id,
+                    7,
+                    100,
+                )
+                .await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+
+        // Mint target receipt from valid_candidates (target side deletes dedup row), then prove
+        // purge_pg_outbox_acked STILL refuses to delete the outbox row whose origin_node_id = ''!
+        let receipt = cleanup
+            .purge_applied_events(&ctx_empty, target_node, holder_id, valid_candidates.proof())
+            .await?;
+        ensure!(receipt.deleted_applied_rows() == 1);
+        ensure!(matches!(
+            cleanup
+                .purge_pg_outbox_acked(&mut lease_conn, &ctx_empty, &target_ep, holder_id, &receipt)
+                .await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+        let outbox_cnt: i64 = client
+            .query_one(&format!("SELECT COUNT(*) FROM {outbox_q}"), &[])
+            .await?
+            .get(0);
+        ensure!(outbox_cnt == 2, "rejected purge must preserve all outbox rows");
+
+        // Also test mismatched peer_node_id in sync_outbox -> rejected fail-closed!
+        client
+            .execute(
+                &format!(
+                    "UPDATE {outbox_q} SET \"origin_node_id\" = $1, \"peer_node_id\" = 'wrong_peer' WHERE \"id\" = $2"
+                ),
+                &[&source_node, &seeded_id],
+            )
+            .await?;
+        ensure!(matches!(
+            cleanup
+                .select_pg_outbox_purge_candidates(
+                    &mut lease_conn,
+                    &ctx_empty,
+                    &target_ep,
+                    holder_id,
+                    7,
+                    100,
+                )
+                .await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+        ensure!(matches!(
+            cleanup
+                .purge_pg_outbox_acked(&mut lease_conn, &ctx_empty, &target_ep, holder_id, &receipt)
+                .await,
+            Err(SyncError::InvalidEventOrigin(_))
+        ));
+
+        // Also prove purge_applied_events rejects empty/mismatched target_node_id in sync_pipeline_state
+        // with zero deletions from sync_applied_events!
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {applied_q}
+                     (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\", \"write_committed\", \"ack_ready\")
+                     VALUES ($1, $2, 2, $3, 'orders', TRUE, 1)"
+                ),
+                &[&pipeline_empty, &source_node, &Decimal::from(seeded_id as u64)],
+            )
+            .await?;
+        client
+            .execute(
+                &format!(
+                    "UPDATE {state_q} SET \"target_node_id\" = '' WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2"
+                ),
+                &[&pipeline_empty, &source_node],
+            )
+            .await?;
+        ensure!(matches!(
+            cleanup
+                .purge_applied_events(&ctx_empty, target_node, holder_id, valid_candidates.proof())
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        let applied_cnt: i64 = client
+            .query_one(&format!("SELECT COUNT(*) FROM {applied_q}"), &[])
+            .await?
+            .get(0);
+        ensure!(applied_cnt == 1, "rejected target cleanup must preserve sync_applied_events");
+
+        Ok(())
+    }
+    .await;
     fixture.finish(outcome).await
 }

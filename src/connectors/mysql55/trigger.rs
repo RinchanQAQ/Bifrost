@@ -19,6 +19,7 @@ use super::dialect::{
     BIDIRECTIONAL_OUTBOX_COLUMNS, CAPTURE_VERSIONS_TABLE, MySql55Dialect, MySql55RowLayout,
     OUTBOX_META_TABLE, OUTBOX_TABLE, TRIGGER_REGISTRY_TABLE, TriggerRow,
 };
+use super::{validate_link_node_ids, validate_node_id};
 
 const SQL_MODE: &str = "STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES";
 const CLIENT_CHARSET: &str = "utf8mb4";
@@ -71,6 +72,16 @@ pub struct CaptureUpgradePlan {
 impl CaptureUpgradePlan {
     /// Validate generation invariants for the selected legacy outbox handling policy.
     pub fn validate(&self) -> TriggerResult<()> {
+        validate_node_id(
+            &self.old_scope.pipeline_id,
+            "pipeline_id",
+            SyncError::ConfigurationError,
+        )?;
+        validate_node_id(
+            &self.old_scope.source_node_id,
+            "source_node_id",
+            SyncError::ConfigurationError,
+        )?;
         if self.old_scope.pipeline_id != self.new_scope.pipeline_id
             || self.old_scope.source_node_id != self.new_scope.source_node_id
             || self.old_scope.source_generation == 0
@@ -135,10 +146,17 @@ impl ConfiguredCaptureTables {
             MySql55Dialect.quote_identifier(&table.source)?;
             tables.insert((schema.to_owned(), table.source.clone()));
         }
-        if config.pipeline.id.trim().is_empty()
-            || config.pipeline.source.trim().is_empty()
-            || tables.is_empty()
-        {
+        validate_node_id(
+            &config.pipeline.id,
+            "pipeline_id",
+            SyncError::ConfigurationError,
+        )?;
+        validate_node_id(
+            &config.pipeline.source,
+            "source_node_id",
+            SyncError::ConfigurationError,
+        )?;
+        if tables.is_empty() {
             return Err(SyncError::ConfigurationError(
                 "capture inventory requires a pipeline, source node, and at least one table".into(),
             ));
@@ -240,13 +258,18 @@ impl InstalledCapture {
 
 impl BidirectionalCapture {
     fn validate(&self, table: &TableSchema, scope: &EventScope) -> SyncResult<()> {
+        validate_node_id(
+            &scope.pipeline_id,
+            "pipeline_id",
+            SyncError::ConfigurationError,
+        )?;
+        validate_link_node_ids(
+            &scope.source_node_id,
+            &self.peer_node_id,
+            SyncError::ConfigurationError,
+        )?;
         if &self.layout.table != table
             || scope.source_generation == 0
-            || scope.source_node_id.trim().is_empty()
-            || self.peer_node_id.trim().is_empty()
-            || scope.source_node_id.chars().count() > 128
-            || self.peer_node_id.chars().count() > 128
-            || scope.source_node_id == self.peer_node_id
             || self.apply_username.is_empty()
             || self.apply_username.len() > 16
             || !self

@@ -26,6 +26,7 @@ use super::{
     metadata::MySql55MetadataInspector,
     mysql_error,
     reader::row_key_predicate,
+    validate_link_node_ids, validate_node_id,
 };
 
 pub(crate) const SELECT_CONTEXT: &str = "SELECT @bifrost_applying, @bifrost_origin_node, @bifrost_apply_table, \
@@ -239,8 +240,8 @@ impl ApplyStatement<'_> {
     fn parameters(&self) -> SyncResult<Vec<Value>> {
         MySql55Dialect.quote_identifier(self.schema)?;
         MySql55Dialect.quote_identifier(self.table)?;
-        if self.origin.trim().is_empty()
-            || self.peer_version.generation == 0
+        validate_node_id(self.origin, "origin_node_id", SyncError::InvalidEventOrigin)?;
+        if self.peer_version.generation == 0
             || !matches!(
                 (self.op, self.old_key, self.new_key),
                 (OpType::Insert, None, Some(_))
@@ -333,43 +334,68 @@ impl ApplyStatement<'_> {
     }
 }
 
-/// Locks `sync_pipeline_state` for the context pipeline (`SELECT ... FOR UPDATE`) and verifies its
-/// live `(source_generation, lease_epoch)` against `context`.
+/// Locks `sync_pipeline_state` for the `(pipeline_id, source_node_id)` link (`SELECT ... FOR UPDATE`)
+/// and verifies its live `(source_node_id, target_node_id, source_generation, lease_epoch, fence_seq)`
+/// against `context` (N-3, SPEC §4.2, §7.6, §8.1).
 async fn lock_and_read_pipeline_fence(
     conn: &mut Conn,
     pipeline_schema: &str,
     context: &BidirectionalApplyContext,
 ) -> SyncResult<TargetFence> {
-    let Some(expected_gen) = context.target_generation() else {
+    let Some(target_gen) = context.target_generation() else {
         return Err(SyncError::ConflictPending(
             "target apply context lacks configured target generation for fence verification".into(),
         ));
     };
-    let expected_epoch = context.apply_context().lease_epoch.0;
+    let apply_ctx = context.apply_context();
+    let expected_pipeline = apply_ctx.scope.pipeline_id.as_str();
+    let expected_source = apply_ctx.scope.source_node_id.as_str();
+    let expected_target = context.target_node_id();
+    validate_node_id(expected_pipeline, "pipeline_id", SyncError::LeaseLost)?;
+    validate_link_node_ids(expected_source, expected_target, SyncError::LeaseLost)?;
+
+    let expected_source_gen = apply_ctx.scope.source_generation;
+    let expected_epoch = apply_ctx.lease_epoch.0;
     let state_table = MySql55Dialect.qualified_name(pipeline_schema, PIPELINE_STATE_TABLE)?;
-    let row: Option<(u64, u64, u64)> = conn
+    let row: Option<(String, String, String, u64, u64, u64)> = conn
         .exec_first(
             format!(
-                "SELECT `source_generation`, `lease_epoch`, `fence_seq` FROM {state_table} \
-                 WHERE BINARY `pipeline_id` = BINARY ? FOR UPDATE"
+                "SELECT `pipeline_id`, `source_node_id`, `target_node_id`, \
+                        `source_generation`, `lease_epoch`, `fence_seq` \
+                 FROM {state_table} \
+                 WHERE BINARY `pipeline_id` = BINARY ? AND BINARY `source_node_id` = BINARY ? \
+                 FOR UPDATE"
             ),
-            (&context.apply_context().scope.pipeline_id,),
+            (expected_pipeline, expected_source),
         )
         .await
         .map_err(|e| mysql_error("lock MySQL pipeline fence state", e))?;
-    let Some((generation, lease_epoch, fence_seq)) = row else {
+    let Some((live_pipeline, live_source, live_target, source_generation, lease_epoch, fence_seq)) =
+        row
+    else {
         return Err(SyncError::LeaseLost(format!(
-            "missing sync_pipeline_state fence row for pipeline {:?}",
-            context.apply_context().scope.pipeline_id
+            "missing sync_pipeline_state fence row for ({expected_pipeline:?}, {expected_source:?})"
         )));
     };
-    if generation != expected_gen || lease_epoch != expected_epoch || fence_seq == 0 {
+    validate_node_id(
+        &live_pipeline,
+        "sync_pipeline_state.pipeline_id",
+        SyncError::LeaseLost,
+    )?;
+    validate_link_node_ids(&live_source, &live_target, SyncError::LeaseLost)?;
+    if live_pipeline != expected_pipeline
+        || live_source != expected_source
+        || live_target != expected_target
+        || source_generation != expected_source_gen
+        || lease_epoch != expected_epoch
+        || fence_seq == 0
+    {
         return Err(SyncError::LeaseLost(format!(
-            "target pipeline fence mismatch: live=({generation}, {lease_epoch}, {fence_seq}), expected=({expected_gen}, {expected_epoch})"
+            "target pipeline fence mismatch: live=(pipe={live_pipeline:?}, src={live_source:?}, tgt={live_target:?}, gen={source_generation}, epoch={lease_epoch}, seq={fence_seq}), expected=(pipe={expected_pipeline:?}, src={expected_source:?}, tgt={expected_target:?}, gen={expected_source_gen}, epoch={expected_epoch})"
         )));
     }
     Ok(TargetFence {
-        generation,
+        generation: target_gen,
         lease_epoch,
         fence_seq,
     })

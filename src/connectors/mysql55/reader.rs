@@ -35,10 +35,10 @@ use crate::core::models::{
 };
 use crate::core::row_payload::{ExternalColumnRead, RowColumnValue};
 
-use super::MySql55Connector;
 use super::dialect::{
     CAPTURE_VERSIONS_TABLE, MySql55RowLayout, canonical_row_bytes, is_external_column,
 };
+use super::{MySql55Connector, validate_link_node_ids, validate_node_id};
 
 /// Default MySQL 5.5 Outbox table name (`SPEC.md` Section 7.1).
 pub const DEFAULT_OUTBOX_TABLE: &str = "sync_outbox";
@@ -469,11 +469,9 @@ impl MySql55Reader {
             .ok_or_else(|| {
                 SyncError::UnsupportedOperation("reader has no bidirectional layouts".into())
             })?;
-        if scope.source_generation != self.source_generation
-            || scope.source_node_id.is_empty()
-            || peer_node_id.is_empty()
-            || peer_node_id == scope.source_node_id
-        {
+        validate_node_id(&scope.pipeline_id, "pipeline_id", SyncError::LeaseLost)?;
+        validate_link_node_ids(&scope.source_node_id, peer_node_id, SyncError::LeaseLost)?;
+        if scope.source_generation != self.source_generation {
             return Err(SyncError::LeaseLost(
                 "poll scope differs from the active MySQL source".into(),
             ));
@@ -579,7 +577,13 @@ impl MySql55Reader {
                 "MySQL Outbox images exceed the configured row limit or max_allowed_packet; recapture via external digests or increase the packet limit before retrying".into(),
             ));
         }
-        if parse_required_utf8_string(captured_peer, "sync_outbox.peer_node_id")? != peer_node_id {
+        let captured_peer = parse_required_utf8_string(captured_peer, "sync_outbox.peer_node_id")?;
+        validate_node_id(
+            &captured_peer,
+            "sync_outbox.peer_node_id",
+            SyncError::InvalidEventOrigin,
+        )?;
+        if captured_peer != peer_node_id {
             return Err(SyncError::InvalidEventOrigin(
                 "MySQL Outbox peer does not match the configured direction".into(),
             ));
@@ -608,11 +612,11 @@ impl MySql55Reader {
         })?;
         let origin = parse_required_utf8_string(origin, "sync_outbox.origin_node_id")
             .map_err(|_| SyncError::InvalidEventOrigin("invalid MySQL Outbox origin".into()))?;
-        if origin.trim().is_empty() {
-            return Err(SyncError::InvalidEventOrigin(
-                "empty MySQL Outbox origin".into(),
-            ));
-        }
+        validate_node_id(
+            &origin,
+            "sync_outbox.origin_node_id",
+            SyncError::InvalidEventOrigin,
+        )?;
         event.origin_node_id = Some(origin);
         event.old_row_payload = decode_row_image(old, layout)?;
         event.new_row_payload = decode_row_image(new, layout)?;
@@ -703,6 +707,16 @@ impl MySql55Reader {
         request: &ExternalColumnRead,
         staging: &mut (dyn Write + Send),
     ) -> SyncResult<()> {
+        validate_node_id(
+            &request.scope.pipeline_id,
+            "request.scope.pipeline_id",
+            SyncError::InvalidEventOrigin,
+        )?;
+        validate_node_id(
+            &request.scope.source_node_id,
+            "request.scope.source_node_id",
+            SyncError::InvalidEventOrigin,
+        )?;
         let mut verifier = request.verifier()?;
         let layout = self
             .row_layouts
@@ -895,6 +909,17 @@ impl MySql55Reader {
                 "bidirectional_changes requires bidirectional row layouts".into(),
             ));
         }
+        let origin = event.origin_node_id.as_deref().ok_or_else(|| {
+            SyncError::InvalidEventOrigin(format!(
+                "bidirectional event {} is missing origin_node_id",
+                event.event_id
+            ))
+        })?;
+        validate_node_id(
+            origin,
+            "event.origin_node_id",
+            SyncError::InvalidEventOrigin,
+        )?;
         validate_event_for_resolution(event, self.source_generation)?;
         let layout = self.row_layouts.get(&event.table_name).ok_or_else(|| {
             SyncError::SchemaMismatch(format!(

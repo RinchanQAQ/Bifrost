@@ -17,7 +17,7 @@ use super::{
     pool::run_pg,
     reader::pg_event_id,
     schema::{
-        DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE,
+        DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, is_valid_node_id,
         quote_qualified_pg_table,
     },
 };
@@ -42,6 +42,7 @@ impl<'lease> PgAcker<'lease> {
             return Ok(());
         }
         let scope = self.lease.context().scope.clone();
+        let expected_peer = self.lease.scope().peer_node_id.clone();
         let ids = exact_ids(events, &scope)?;
         let schema = self.lease.managed_schema().to_owned();
         let outbox = quote_qualified_pg_table(&schema, OUTBOX_TABLE)?;
@@ -62,7 +63,8 @@ impl<'lease> PgAcker<'lease> {
             .source_transaction(IsolationLevel::ReadCommitted)
             .await?;
         lock_meta_for_update(&source_tx, timeout, &meta, &generation).await?;
-        let pending = source_ack_pending(&source_tx, timeout, &outbox, &scope, &ids).await?;
+        let pending =
+            source_ack_pending(&source_tx, timeout, &outbox, &scope, &expected_peer, &ids).await?;
         let verified = verify_target_ack(&mut target_tx, epoch_timeout, &scope, &pending).await?;
         if !verified.ids.is_empty() {
             let updated = run_pg(
@@ -127,6 +129,7 @@ impl<'lease> PgAcker<'lease> {
     }
 
     pub async fn pending_attempts(&mut self, event: EventIdentity) -> SyncResult<u32> {
+        let source_scope = self.lease.scope().clone();
         let id = exact_ids(&[event], &self.lease.context().scope)?[0];
         let outbox = quote_qualified_pg_table(self.lease.managed_schema(), OUTBOX_TABLE)?;
         self.lease.heartbeat().await?;
@@ -135,9 +138,20 @@ impl<'lease> PgAcker<'lease> {
             .source_transaction(IsolationLevel::ReadCommitted)
             .await?;
         let row = run_pg(timeout, "read pending PostgreSQL retry version", tx.query_opt(
-            &format!("SELECT attempts FROM {outbox} WHERE id = $1 AND status = 0 AND capture_generation = $2::text::numeric"),
+            &format!("SELECT attempts, origin_node_id, peer_node_id FROM {outbox} WHERE id = $1 AND status = 0 AND capture_generation = $2::text::numeric"),
             &[&id, &event.source_generation.to_string()],
         )).await?.ok_or_else(|| lost("PostgreSQL retry event is not pending in this generation"))?;
+        let origin_node_id: &str = row.get(1);
+        let peer_node_id: &str = row.get(2);
+        if !is_valid_node_id(origin_node_id)
+            || origin_node_id != source_scope.source_node_id
+            || !is_valid_node_id(peer_node_id)
+            || peer_node_id != source_scope.peer_node_id
+        {
+            return Err(SyncError::InvalidEventOrigin(
+                "PostgreSQL retry event has empty or mismatched node identity".into(),
+            ));
+        }
         let attempts = u32::try_from(row.get::<_, i32>(0))
             .map_err(|_| lost("invalid PostgreSQL retry version"))?;
         run_pg(timeout, "finish PostgreSQL retry version read", tx.commit()).await?;
@@ -163,6 +177,7 @@ impl<'lease> PgAcker<'lease> {
         transition: StatusUpdate<'_>,
     ) -> SyncResult<()> {
         let scope = self.lease.context().scope.clone();
+        let expected_peer = self.lease.scope().peer_node_id.clone();
         let schema = self.lease.managed_schema().to_owned();
         let [id] = exact_ids(&[event], &scope)?[..] else {
             return Err(lost(
@@ -187,8 +202,19 @@ impl<'lease> PgAcker<'lease> {
 
         let current = run_pg(timeout, "lock exact PostgreSQL outbox row",
             tx.query_opt(&format!(
-                "SELECT status, attempts FROM {outbox} WHERE id = $1 AND capture_generation = $2::text::numeric FOR UPDATE"
+                "SELECT status, attempts, origin_node_id, peer_node_id FROM {outbox} WHERE id = $1 AND capture_generation = $2::text::numeric FOR UPDATE"
             ), &[&id, &generation])).await?.ok_or_else(|| lost("PostgreSQL transition event is absent or stale"))?;
+        let row_origin: &str = current.get(2);
+        let row_peer: &str = current.get(3);
+        if !is_valid_node_id(row_origin)
+            || row_origin != scope.source_node_id
+            || !is_valid_node_id(row_peer)
+            || row_peer != expected_peer
+        {
+            return Err(SyncError::InvalidEventOrigin(
+                "PostgreSQL outbox transition event has empty or mismatched node identity".into(),
+            ));
+        }
         let previous_attempts = current.get::<_, i32>(1);
         let current = current.get::<_, i16>(0);
         let expected = match transition {
@@ -444,9 +470,10 @@ async fn verify_cleanup_source(
         .map_err(|_| lost("cleanup retention exceeds the PostgreSQL interval range"))?;
     let rows = run_pg(deadline, "lock and recheck each PG ACK before MySQL deletion", tx.query(
         &format!("SELECT id FROM {outbox} WHERE id = ANY($1) AND capture_generation = $2::text::numeric
+             AND origin_node_id = $4 AND peer_node_id = $5
              AND status = 1 AND acked_at <= now() - make_interval(days => $3)
              AND id < (SELECT max(id) FROM {outbox}) ORDER BY id FOR SHARE"),
-        &[&ids, &context.scope.source_generation.to_string(), &retention],
+        &[&ids, &context.scope.source_generation.to_string(), &retention, &context.scope.source_node_id, &proof.target_node_id()],
     )).await?;
     if rows.len() != ids.len() {
         return Err(lost(
@@ -573,6 +600,7 @@ async fn source_ack_pending(
     timeout: Duration,
     outbox: &str,
     scope: &EventScope,
+    expected_peer_node_id: &str,
     ids: &[i64],
 ) -> SyncResult<Vec<i64>> {
     let rows = run_pg(
@@ -580,7 +608,7 @@ async fn source_ack_pending(
         "lock exact PostgreSQL ACK candidates",
         tx.query(
             &format!(
-                "SELECT id, status, origin_node_id FROM {outbox} WHERE id = ANY($1)
+                "SELECT id, status, origin_node_id, peer_node_id FROM {outbox} WHERE id = ANY($1)
             AND capture_generation = $2::text::numeric ORDER BY id FOR UPDATE"
             ),
             &[&ids, &scope.source_generation.to_string()],
@@ -592,9 +620,16 @@ async fn source_ack_pending(
     }
     let mut pending = Vec::new();
     for row in rows {
-        if row.get::<_, &str>(2) != scope.source_node_id {
+        let origin: &str = row.get(2);
+        let peer: &str = row.get(3);
+        if !is_valid_node_id(origin) || origin != scope.source_node_id {
             return Err(SyncError::InvalidEventOrigin(
-                "cannot ACK a PostgreSQL event of foreign origin".into(),
+                "cannot ACK a PostgreSQL event of empty or foreign origin".into(),
+            ));
+        }
+        if !is_valid_node_id(peer) || peer != expected_peer_node_id {
+            return Err(SyncError::InvalidEventOrigin(
+                "cannot ACK a PostgreSQL event with empty or mismatched peer_node_id".into(),
             ));
         }
         match row.get::<_, i16>(1) {

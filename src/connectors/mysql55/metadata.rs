@@ -20,7 +20,7 @@ use crate::core::metadata::{
 use crate::core::models::{EventScope, MAX_PK_COMPONENTS, OpType, SourceGeneration};
 use crate::core::traits::SchemaInspector;
 
-use super::{MySql55Connector, run};
+use super::{MySql55Connector, run, validate_node_id};
 
 /// Conservative room for the one-column prepared result's header and field framing.
 pub(crate) const EXTERNAL_PACKET_OVERHEAD: u64 = 64;
@@ -416,6 +416,16 @@ async fn resolve_preflight_scope(
             explicit_generation.unwrap_or(1)
         }
     };
+    validate_node_id(
+        &config.pipeline.id,
+        "pipeline_id",
+        SyncError::ConfigurationError,
+    )?;
+    validate_node_id(
+        &config.pipeline.source,
+        "source_node_id",
+        SyncError::ConfigurationError,
+    )?;
     Ok(EventScope {
         pipeline_id: config.pipeline.id.clone(),
         source_node_id: config.pipeline.source.clone(),
