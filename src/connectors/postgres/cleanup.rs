@@ -425,6 +425,9 @@ pub struct PgTargetCleanupReceipt {
     holder_id: String,
     source_fence_seq: i64,
     target_fence_seq: i64,
+    /// Generation stored in the target's fence row when the receipt was issued (the verified source
+    /// generation for PG targets; MySQL's own capture generation for MySQL targets).
+    target_fence_generation: u64,
     deleted_applied_rows: u64,
 }
 
@@ -449,6 +452,7 @@ impl PgTargetCleanupReceipt {
             holder_id: source_proof.holder_id.clone(),
             source_fence_seq: source_proof.source_fence_seq,
             target_fence_seq,
+            target_fence_generation: source_proof.acked().context().scope.source_generation,
             deleted_applied_rows,
         })
     }
@@ -460,14 +464,26 @@ impl PgTargetCleanupReceipt {
         source_proof: &PgSourceAckProof,
         target_endpoint: MySqlEndpointIdentity,
         target_fence_seq: i64,
+        target_fence_generation: u64,
         deleted_applied_rows: u64,
     ) -> SyncResult<Self> {
-        Self::from_committed_target_tx(
+        if target_fence_generation == 0 {
+            return Err(SyncError::LeaseLost(
+                "MySQL cleanup receipt requires an active MySQL fence generation".into(),
+            ));
+        }
+        let mut receipt = Self::from_committed_target_tx(
             source_proof,
             CleanupTargetEndpoint::MySql(target_endpoint),
             target_fence_seq,
             deleted_applied_rows,
-        )
+        )?;
+        receipt.target_fence_generation = target_fence_generation;
+        Ok(receipt)
+    }
+
+    pub fn target_fence_generation(&self) -> u64 {
+        self.target_fence_generation
     }
 
     pub fn cleaned(&self) -> &CleanedEvents {
@@ -998,7 +1014,7 @@ impl PgCoordinatedCleanup {
                 })?
                 .map_err(|e| SyncError::ConnectionError(format!("start MySQL cleanup tx: {e}")))?;
         let outcome = async {
-            let (live_ep, target_fence_seq) = verify_mysql_target_in_tx(
+            let (live_ep, target_fence_seq, target_generation) = verify_mysql_target_in_tx(
                 &mut tx,
                 deadline,
                 mysql_config,
@@ -1006,8 +1022,6 @@ impl PgCoordinatedCleanup {
                 mysql_lock_name,
                 context,
                 target_node_id,
-                None,
-                None,
             )
             .await?;
             if &live_ep != expected_mysql {
@@ -1023,10 +1037,10 @@ impl PgCoordinatedCleanup {
                 ack_proof.event_ids(),
             )
             .await?;
-            Ok((live_ep, target_fence_seq, deleted))
+            Ok((live_ep, target_fence_seq, target_generation, deleted))
         }
         .await;
-        let (live_ep, target_fence_seq, deleted_applied_rows) = match outcome {
+        let (live_ep, target_fence_seq, target_generation, deleted_applied_rows) = match outcome {
             Ok(v) => v,
             Err(error) => {
                 let _ = tokio::time::timeout(deadline, tx.rollback()).await;
@@ -1042,6 +1056,7 @@ impl PgCoordinatedCleanup {
             ack_proof,
             live_ep,
             target_fence_seq,
+            target_generation,
             deleted_applied_rows,
         )
     }
@@ -1095,7 +1110,7 @@ impl PgCoordinatedCleanup {
                 })?;
 
         let outcome = async {
-            let (live_mysql, live_mysql_fence_seq) = verify_mysql_target_in_tx(
+            let (live_mysql, live_mysql_fence_seq, live_mysql_gen) = verify_mysql_target_in_tx(
                 &mut mysql_tx,
                 deadline,
                 mysql_config,
@@ -1103,11 +1118,12 @@ impl PgCoordinatedCleanup {
                 mysql_lock_name,
                 context,
                 expected_mysql.node_id(),
-                Some(receipt.target_fence_seq()),
-                None,
             )
             .await?;
-            if &live_mysql != expected_mysql || live_mysql_fence_seq != receipt.target_fence_seq() {
+            if &live_mysql != expected_mysql
+                || live_mysql_fence_seq != receipt.target_fence_seq()
+                || live_mysql_gen != receipt.target_fence_generation()
+            {
                 return Err(SyncError::LeaseLost(format!(
                     "live MySQL endpoint/fence diverged before PG outbox purge (live={live_mysql:?}, live_fence_seq={live_mysql_fence_seq}, expected_seq={})",
                     receipt.target_fence_seq()
@@ -1302,9 +1318,7 @@ pub(crate) async fn verify_mysql_target_in_tx(
     mysql_lock_name: Option<&str>,
     context: &ApplyContext,
     target_node_id: &str,
-    expected_fence_seq: Option<i64>,
-    expected_mysql_generation: Option<u64>,
-) -> SyncResult<(MySqlEndpointIdentity, i64)> {
+) -> SyncResult<(MySqlEndpointIdentity, i64, u64)> {
     if mysql_config.driver != DbDriver::Mysql55 {
         return Err(SyncError::ConfigurationError(
             "MySQL target verification requires Mysql55 driver config".into(),
@@ -1382,28 +1396,21 @@ pub(crate) async fn verify_mysql_target_in_tx(
     let live_fence_i64 = i64::try_from(live_fence_u64).map_err(|_| {
         SyncError::LeaseLost("MySQL sync_pipeline_state fence_seq exceeds i64 range".into())
     })?;
+    // The MySQL fence row carries MySQL's OWN (target) capture generation; callers compare it.
     if live_epoch == 0
         || live_epoch != context.lease_epoch.0
         || live_fence_i64 <= 0
-        || expected_mysql_generation.is_some_and(|g| g != live_gen)
+        || live_gen == 0
     {
-        // The MySQL fence row carries MySQL's OWN (target) capture generation.
         return Err(SyncError::LeaseLost(format!(
-            "MySQL target fence mismatch (expected gen={expected_mysql_generation:?}, epoch={}; observed gen={live_gen}, epoch={live_epoch}, fence_seq={live_fence_i64})",
+            "MySQL target fence mismatch (expected epoch={}; observed gen={live_gen}, epoch={live_epoch}, fence_seq={live_fence_i64})",
             context.lease_epoch.0
         )));
     }
     // `FOR UPDATE` only locks on a transactional engine: the fence table must be InnoDB.
     verify_mysql_innodb_tables_in_tx(tx, deadline, managed_schema, &[MYSQL_PIPELINE_STATE_TABLE])
         .await?;
-    if let Some(exp_seq) = expected_fence_seq
-        && live_fence_i64 != exp_seq
-    {
-        return Err(SyncError::LeaseLost(format!(
-            "MySQL target fence_seq rotated mid-flight (expected {exp_seq}, observed {live_fence_i64})"
-        )));
-    }
-    Ok((live_ep, live_fence_i64))
+    Ok((live_ep, live_fence_i64, live_gen))
 }
 
 /// Deletes exact PG target dedup rows under lock, refusing the whole cleanup if ANY proven row is
@@ -1945,6 +1952,7 @@ mod tests {
                 &mysql_proof,
                 wrong_mysql_db,
                 7,
+                3,
                 2
             ),
             Err(SyncError::LeaseLost(_))
@@ -1953,6 +1961,7 @@ mod tests {
             &mysql_proof,
             mysql_target.clone(),
             7,
+            3,
             2,
         )
         .unwrap();

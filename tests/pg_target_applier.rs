@@ -2657,6 +2657,46 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
                 "UPDATE `{repair_mysql_db}`.`parents` SET `name` = 'mysql_wins_name', `score` = 88 WHERE `id` = 5"
             ))
             .await?;
+        // Checklist 1: the unified audit row is not in `Repairing` (inconsistent / not persisted as the
+        // decision) -> completion is refused, nothing converges, and the events stay un-ACK-ready.
+        pg_client
+            .execute(
+                &format!(
+                    "UPDATE {qaudit} SET \"audit_state\" = 'Pending' WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = 109"
+                ),
+                &[&pipeline_id],
+            )
+            .await?;
+        assert!(
+            applier
+                .complete_repair_with_live_mysql(
+                    &bidi_ctx,
+                    cand_109.resolution_id,
+                    &mut mconn,
+                    &mysql_node_cfg,
+                    &expected_mysql,
+                    &reverse_ctx,
+                )
+                .await
+                .is_err(),
+            "audit row not Repairing must block completion"
+        );
+        assert!(
+            applier
+                .inspect_pending_repairs(pipeline_id)
+                .await?
+                .iter()
+                .any(|c| c.resolution_id == cand_109.resolution_id),
+            "candidate must stay open when the audit row cannot be promoted"
+        );
+        pg_client
+            .execute(
+                &format!(
+                    "UPDATE {qaudit} SET \"audit_state\" = 'Repairing' WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = 109"
+                ),
+                &[&pipeline_id],
+            )
+            .await?;
         applier
             .complete_repair_with_live_mysql(
                 &bidi_ctx,
@@ -4447,6 +4487,43 @@ async fn r2_b2_held_contributors_cap_watermark_individually() -> Result<()> {
         "a superseded decision must not release ACK"
     );
     assert!(env.watermark().await? < 30);
+
+    // Checklist 5: only the early contributor (30) of the held key is redelivered -> still held,
+    // and the watermark still does not pass it.
+    let e30_only = r2_batch(
+        &env.scope,
+        vec![make_bidi_event(
+            &env.scope,
+            R2_PG,
+            R2_PG_GEN,
+            30,
+            71,
+            "m_v2",
+            20,
+            1,
+            2,
+            vec![1],
+        )?],
+        vec![mapping(
+            "parents",
+            single_pk(71),
+            parent_change(OpType::Update, 71, "m_v2", 20),
+            vec![30],
+        )],
+        "parents",
+        r2_policy(
+            ConflictDetectType::UseVersion,
+            ConflictResolveType::Manual,
+            R2_MYSQL,
+        ),
+    )?;
+    let r5 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &e30_only, None)
+        .await?;
+    assert_eq!(r5.held_conflict_event_ids(), &[30]);
+    assert!(env.watermark().await? < 30);
+    assert_eq!(env.parent(71).await?, Some(("pg_local_edit".into(), 11)));
     env.fixture.cleanup().await
 }
 
@@ -4863,5 +4940,121 @@ async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
     }
     root.disconnect().await?;
     outcome?;
+    env.fixture.cleanup().await
+}
+
+/// Checklist 2: a business UPDATE that a BEFORE ROW trigger silently skips (0 rows affected) rolls
+/// back the whole batch: no ledger row, no watermark advance, no receipt.
+#[tokio::test]
+async fn r2_c2_zero_row_update_rolls_back_batch() -> Result<()> {
+    let env = r2_env("r2c2", "pipe_r2c2").await?;
+    let qopt = quote_qualified_pg_table(&env.fixture.schema, "opt_items")?;
+    let schema_q = quote_pg_identifier(&env.fixture.schema)?;
+    env.client()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO {qopt} (\"id\", \"label\", \"note\") VALUES (1, 'before', 'n');
+             CREATE FUNCTION {schema_q}.\"skip_update\"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;
+             CREATE TRIGGER \"tr_skip_update\" BEFORE UPDATE ON {qopt} FOR EACH ROW EXECUTE FUNCTION {schema_q}.\"skip_update\"();"
+        ))
+        .await?;
+    let mut values = IndexMap::new();
+    values.insert("id".into(), SyncValue::I64(1));
+    values.insert("label".into(), SyncValue::String("after".into()));
+    values.insert("note".into(), SyncValue::String("n2".into()));
+    let change = ChangeRow {
+        table_name: "opt_items".into(),
+        op_type: OpType::Update,
+        pk_values: vec![SyncValue::I64(1)],
+        values,
+    };
+    let batch = ApplyBatch::new(
+        env.scope.clone(),
+        vec![make_one_way_event(
+            &env.scope,
+            81,
+            "opt_items",
+            OpType::Update,
+            Some(single_pk(1)),
+            Some(single_pk(1)),
+        )],
+        vec![mapping("opt_items", single_pk(1), change, vec![81])],
+    )?;
+    let ctx = env.ctx.apply_context().clone();
+    assert!(
+        env.applier
+            .apply_one_way_fenced(&ctx, &batch)
+            .await
+            .is_err()
+    );
+    assert!(
+        env.ledger().await?.is_empty(),
+        "skipped UPDATE must not record dedup"
+    );
+    assert_eq!(env.watermark().await?, 0);
+    let label: String = env
+        .client()
+        .await?
+        .query_one(
+            &format!("SELECT \"label\" FROM {qopt} WHERE \"id\" = 1"),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(label, "before");
+    env.fixture.cleanup().await
+}
+
+/// Checklist 4: absence is observed and written in ONE serializable transaction. A second real
+/// connection inserting the same key concurrently makes the apply wait on the key and then fail as
+/// a whole: no ledger row, the concurrent row survives.
+#[tokio::test]
+async fn r2_c4_concurrent_same_key_insert_during_first_touch_rolls_back() -> Result<()> {
+    let env = r2_env("r2c4", "pipe_r2c4").await?;
+    let qparents = quote_qualified_pg_table(&env.fixture.schema, "parents")?;
+    let policy = r2_policy(
+        ConflictDetectType::UseVersion,
+        ConflictResolveType::NodePriority,
+        R2_MYSQL,
+    );
+    let batch = r2_batch(
+        &env.scope,
+        vec![r2_first_touch_insert(&env.scope, 91, 97, "inbound", 1)?],
+        vec![mapping(
+            "parents",
+            single_pk(97),
+            parent_change(OpType::Insert, 97, "inbound", 1),
+            vec![91],
+        )],
+        "parents",
+        policy,
+    )?;
+    let mut other = env.fixture.pool.get_client_with_reconnect().await?;
+    let other_tx = other.transaction().await?;
+    other_tx
+        .execute(
+            &format!(
+                "INSERT INTO {qparents} (\"id\", \"name\", \"score\") VALUES (97, 'concurrent', 7)"
+            ),
+            &[],
+        )
+        .await?;
+
+    let applier = env.applier.clone();
+    let ctx = env.ctx.clone();
+    let apply = tokio::spawn(async move { applier.apply_bidirectional_batch(&ctx, &batch).await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !apply.is_finished(),
+        "inbound insert must wait on the concurrently inserted key"
+    );
+    other_tx.commit().await?;
+    let res = apply.await?;
+    assert!(
+        res.is_err(),
+        "apply must fail once the concurrent key commits: {res:?}"
+    );
+    assert!(env.ledger().await?.is_empty());
+    assert_eq!(env.parent(97).await?, Some(("concurrent".into(), 7)));
     env.fixture.cleanup().await
 }

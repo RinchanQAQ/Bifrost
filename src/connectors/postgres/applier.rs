@@ -879,7 +879,7 @@ impl PgTargetApplier {
         // Every MySQL lock is released explicitly on failure: a dropped transaction would otherwise keep
         // its row locks until the connection is reused.
         let outcome: SyncResult<()> = async {
-            let (live_mysql, _) = verify_mysql_target_in_tx(
+            let (live_mysql, _, live_mysql_gen) = verify_mysql_target_in_tx(
                 &mut mtx,
                 deadline,
                 mysql_config,
@@ -887,10 +887,13 @@ impl PgTargetApplier {
                 None,
                 reverse_context,
                 expected_mysql.node_id(),
-                None,
-                Some(src_gen),
             )
             .await?;
+            if live_mysql_gen != src_gen {
+                return Err(SyncError::LeaseLost(format!(
+                    "MySQL fence generation {live_mysql_gen} differs from the decision's MySQL generation {src_gen}"
+                )));
+            }
             if &live_mysql != expected_mysql {
                 return Err(SyncError::LeaseLost(format!(
                     "live MySQL endpoint {live_mysql:?} differs from expected {expected_mysql:?}"
