@@ -974,9 +974,18 @@ fn split_unquoted<'a>(input: &'a str, separator: &str) -> Option<(&'a str, &'a s
     None
 }
 
+/// A database or table name from a grant: backquoted (doubled backquotes unescaped) or a bare
+/// name. Bare names may not contain quotes, whitespace, or dots; anything else is unreadable.
 fn identifier(input: &str) -> Option<String> {
-    let quoted = input.strip_prefix('`')?.strip_suffix('`')?;
-    Some(quoted.replace("``", "`"))
+    if let Some(inner) = input.strip_prefix('`') {
+        let quoted = inner.strip_suffix('`')?;
+        return Some(quoted.replace("``", "`"));
+    }
+    let bare = !input.is_empty()
+        && !input
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '.'));
+    bare.then(|| input.to_owned())
 }
 
 fn matches_database_pattern(pattern: &str, schema: &str) -> bool {

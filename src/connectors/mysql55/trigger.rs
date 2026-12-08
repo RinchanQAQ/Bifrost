@@ -2288,7 +2288,9 @@ impl TriggerManager {
             SyncError::ConfigurationError("verify_capture requires a bidirectional capture".into())
         })?;
         let mut conn = capture.pools.writer().installation_conn().await?;
-        self.verify(&mut conn, table, scope).await?;
+        let empty = BTreeSet::new();
+        self.verify_with_extra_allowed(&mut conn, table, scope, &empty)
+            .await?;
         let trigger_names = self
             .generate(table, scope)?
             .iter()
@@ -2484,12 +2486,20 @@ impl TriggerManager {
             .await
     }
 
+    /// Verifies one-way capture through `conn`. A bidirectional manager refuses an external
+    /// connection; use [`Self::verify_capture`], which runs on the capture's write connector.
     pub async fn verify(
         &self,
         conn: &mut Conn,
         table: &TableSchema,
         scope: &EventScope,
     ) -> TriggerResult<()> {
+        if self.capture.is_some() {
+            return Err(SyncError::ConfigurationError(
+                "bidirectional capture is verified only through its CapturePools write connector (verify_capture); an external connection is refused".into(),
+            )
+            .into());
+        }
         let empty = BTreeSet::new();
         self.verify_with_extra_allowed(conn, table, scope, &empty)
             .await
@@ -3146,11 +3156,27 @@ async fn require_complete_trigger_visibility(conn: &mut Conn) -> TriggerResult<(
         .query("SHOW DATABASES")
         .await
         .map_err(|e| database("list schemas for trigger visibility", e))?;
-    check_trigger_visibility(&grants, &schemas).map_err(Into::into)
+    let lower_case_table_names: Option<u64> = conn
+        .query_first("SELECT @@lower_case_table_names")
+        .await
+        .map_err(|e| database("read lower_case_table_names for trigger visibility", e))?;
+    let lower_case_table_names = lower_case_table_names.ok_or_else(|| {
+        SyncError::SchemaMismatch("MySQL did not report lower_case_table_names".into())
+    })?;
+    check_trigger_visibility(&grants, &schemas, lower_case_table_names).map_err(Into::into)
 }
 
-fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult<()> {
-    let parsed: Vec<ParsedGrant> = grants.iter().filter_map(|g| parse_grant(g)).collect();
+fn check_trigger_visibility(
+    grants: &[String],
+    schemas: &[String],
+    lower_case_table_names: u64,
+) -> SyncResult<()> {
+    let mut parsed = Vec::with_capacity(grants.len());
+    for line in grants {
+        if let Some(grant) = parse_grant(line)? {
+            parsed.push(grant);
+        }
+    }
     // Global privileges come only from a grant structurally parsed as ON *.* — a database
     // pattern, even one matching every name, is never global.
     let global = |privilege: &str| {
@@ -3166,40 +3192,44 @@ fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult
             "the capture installer must see every trigger on the server: grant TRIGGER ON *.* (or SHOW DATABASES ON *.* plus TRIGGER on every schema)".into(),
         ));
     }
-    // MySQL 5.5 database-level ACL (mysql.db): entries are ordered most specific first and the
-    // FIRST matching entry alone decides the schema's database privileges; entries are never
-    // merged. Equally specific matches have no defined order, so all of them must carry TRIGGER.
-    let mut database_grants: Vec<(&ParsedGrant, &str, u32)> = parsed
-        .iter()
-        .filter_map(|grant| {
-            grant
-                .database
-                .as_deref()
-                .map(|pattern| (grant, pattern, grant_pattern_specificity(pattern)))
-        })
-        .collect();
+    // MySQL 5.5 database-level ACL (mysql.db): names are compared after lower_case_table_names
+    // normalization, entries are ordered by get_sort (most specific first), and the FIRST
+    // matching entry alone decides the schema's database privileges; entries are never merged.
+    // Equally specific matches have no defined order, so all of them must carry TRIGGER.
+    let mut database_grants = Vec::new();
+    for grant in &parsed {
+        if let Some(pattern) = grant.database.as_deref() {
+            let pattern = normalize_acl_name(pattern, lower_case_table_names)?;
+            let rank = grant_pattern_specificity(&pattern);
+            database_grants.push((grant, pattern, rank));
+        }
+    }
     database_grants.sort_by_key(|grant| std::cmp::Reverse(grant.2));
-    let hidden: Vec<&String> = schemas
-        .iter()
-        .filter(|schema| {
-            !matches!(
-                schema.as_str(),
-                "information_schema" | "performance_schema" | "mysql"
-            )
-        })
-        .filter(|schema| {
-            let mut matching = database_grants
-                .iter()
-                .filter(|(_, pattern, _)| grant_schema_pattern_matches(pattern, schema));
-            let Some((first, _, rank)) = matching.next() else {
-                return true;
-            };
-            !first.grants("TRIGGER")
-                || matching
-                    .take_while(|(_, _, other)| other == rank)
-                    .any(|(grant, _, _)| !grant.grants("TRIGGER"))
-        })
-        .collect();
+    let mut hidden = Vec::new();
+    for schema in schemas {
+        if matches!(
+            schema.as_str(),
+            "information_schema" | "performance_schema" | "mysql"
+        ) {
+            continue;
+        }
+        let normalized = normalize_acl_name(schema, lower_case_table_names)?;
+        let mut matching = database_grants
+            .iter()
+            .filter(|(_, pattern, _)| grant_schema_pattern_matches(pattern, &normalized));
+        let visible = match matching.next() {
+            None => false,
+            Some((first, _, rank)) => {
+                first.grants("TRIGGER")
+                    && matching
+                        .take_while(|(_, _, other)| other == rank)
+                        .all(|(grant, _, _)| grant.grants("TRIGGER"))
+            }
+        };
+        if !visible {
+            hidden.push(schema);
+        }
+    }
     if !hidden.is_empty() {
         return Err(SyncError::AuthenticationError(format!(
             "the capture installer cannot see triggers in {hidden:?}: grant TRIGGER ON *.* or TRIGGER on each of these schemas"
@@ -3208,24 +3238,44 @@ fn check_trigger_visibility(grants: &[String], schemas: &[String]) -> SyncResult
     Ok(())
 }
 
-/// Sort key MySQL 5.5 uses for a database pattern (`get_sort` in sql_acl.cc): a literal name
-/// ranks highest; otherwise the later the first unescaped wildcard, the more specific.
-fn grant_pattern_specificity(pattern: &str) -> u32 {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut seen = false;
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 2;
-        } else if chars[i] == '%' || chars[i] == '_' {
-            return u32::try_from(i + 1).unwrap_or(127).min(127);
-        } else {
-            i += 1;
-        }
-        seen = true;
+/// Database names in grants and schema names compare as MySQL does: case-sensitively when
+/// `lower_case_table_names` is 0, lowercased when it is 1 or 2. Any other value fails closed.
+fn normalize_acl_name(name: &str, lower_case_table_names: u64) -> SyncResult<String> {
+    match lower_case_table_names {
+        0 => Ok(name.to_owned()),
+        1 | 2 => Ok(name.to_lowercase()),
+        other => Err(SyncError::SchemaMismatch(format!(
+            "unsupported lower_case_table_names={other}; cannot evaluate grant visibility"
+        ))),
     }
-    if seen { 128 } else { 0 }
 }
+
+/// Sort key of a database pattern, exactly as MySQL 5.5.62 `get_sort` (sql/sql_acl.cc)
+/// computes it over bytes: a name without wildcards scores 128; a lone `%` scores 1; any other
+/// pattern scores the byte position of its first unescaped wildcard plus 2 (capped at 127).
+/// A backslash escapes the following byte.
+fn grant_pattern_specificity(pattern: &str) -> u32 {
+    let bytes = pattern.as_bytes();
+    let mut chars = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == BACKSLASH && i + 1 < bytes.len() {
+            i += 1;
+        } else if bytes[i] == b'%' || bytes[i] == b'_' {
+            let mut wild_pos = i + 1;
+            let lone_any = wild_pos == 1 && bytes[i] == b'%' && bytes.len() == 1;
+            if !lone_any {
+                wild_pos += 1;
+            }
+            return u32::try_from(wild_pos.min(127)).unwrap_or(127);
+        }
+        chars = 128;
+        i += 1;
+    }
+    chars
+}
+
+const BACKSLASH: u8 = 0x5c;
 
 /// One `SHOW GRANTS` line that applies to every table of a scope: `ON *.*` (database `None`)
 /// or `ON \`pattern\`.*`. Table- and column-level grants never prove schema-wide visibility.
@@ -3242,27 +3292,41 @@ impl ParsedGrant {
     }
 }
 
-fn parse_grant(line: &str) -> Option<ParsedGrant> {
+/// Parses one `SHOW GRANTS` line. Grants that cannot affect schema-wide visibility (table,
+/// column, routine, and PROXY grants) yield `None`; a line that cannot be understood fails
+/// closed instead of being dropped.
+fn parse_grant(line: &str) -> SyncResult<Option<ParsedGrant>> {
     use super::metadata::{grant_identifier, split_grant_unquoted};
-    let grant = line.strip_prefix("GRANT ")?;
-    let (privileges, target) = split_grant_unquoted(grant, " ON ")?;
-    let (scope, _) = split_grant_unquoted(target, " TO ")?;
-    let (database, object) = split_grant_unquoted(scope, ".")?;
+    let unreadable = || {
+        SyncError::AuthenticationError(
+            "cannot interpret a SHOW GRANTS line; refusing to assume trigger visibility".into(),
+        )
+    };
+    let grant = line.strip_prefix("GRANT ").ok_or_else(unreadable)?;
+    let (privileges, target) = split_grant_unquoted(grant, " ON ").ok_or_else(unreadable)?;
+    if privileges.trim() == "PROXY" {
+        return Ok(None);
+    }
+    let (scope, _) = split_grant_unquoted(target, " TO ").ok_or_else(unreadable)?;
+    if scope.starts_with("PROCEDURE ") || scope.starts_with("FUNCTION ") {
+        return Ok(None);
+    }
+    let (database, object) = split_grant_unquoted(scope, ".").ok_or_else(unreadable)?;
     if object != "*" {
-        return None;
+        return Ok(None);
     }
     let database = if database == "*" {
         None
     } else {
-        Some(grant_identifier(database)?)
+        Some(grant_identifier(database).ok_or_else(unreadable)?)
     };
-    Some(ParsedGrant {
+    Ok(Some(ParsedGrant {
         privileges: privileges
             .split(", ")
             .map(|name| name.trim().to_owned())
             .collect(),
         database,
-    })
+    }))
 }
 
 /// MySQL database-name grant patterns: `_` matches one character, `%` any run, and a backslash
@@ -4521,9 +4585,11 @@ mod tests {
         check_trigger_visibility(
             &grants(&["GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'"]),
             &schemas,
+            0,
         )
         .unwrap();
-        check_trigger_visibility(&grants(&["GRANT TRIGGER ON *.* TO 'i'@'%'"]), &schemas).unwrap();
+        check_trigger_visibility(&grants(&["GRANT TRIGGER ON *.* TO 'i'@'%'"]), &schemas, 0)
+            .unwrap();
         check_trigger_visibility(
             &grants(&[
                 "GRANT SHOW DATABASES ON *.* TO 'i'@'%'",
@@ -4531,6 +4597,7 @@ mod tests {
                 "GRANT ALL PRIVILEGES ON `other`.* TO 'i'@'%'",
             ]),
             &schemas,
+            0,
         )
         .unwrap();
         for lines in [
@@ -4552,7 +4619,7 @@ mod tests {
             ][..],
         ] {
             assert!(matches!(
-                check_trigger_visibility(&grants(lines), &schemas),
+                check_trigger_visibility(&grants(lines), &schemas, 0),
                 Err(SyncError::AuthenticationError(_))
             ));
         }
@@ -4567,7 +4634,8 @@ mod tests {
         assert!(
             check_trigger_visibility(
                 &grants(&["GRANT ALL PRIVILEGES ON `%`.* TO 'i'@'%'"]),
-                &schemas(&["app"])
+                &schemas(&["app"]),
+                0
             )
             .is_err()
         );
@@ -4575,18 +4643,21 @@ mod tests {
         check_trigger_visibility(
             &grants(&[show, "GRANT TRIGGER ON `%`.* TO 'i'@'%'"]),
             &schemas(&["app", "other"]),
+            0,
         )
         .unwrap();
         // `ap_` matches exactly one character.
         check_trigger_visibility(
             &grants(&[show, "GRANT TRIGGER ON `ap_`.* TO 'i'@'%'"]),
             &schemas(&["app", "apx"]),
+            0,
         )
         .unwrap();
         assert!(
             check_trigger_visibility(
                 &grants(&[show, "GRANT TRIGGER ON `ap_`.* TO 'i'@'%'"]),
-                &schemas(&["apps"])
+                &schemas(&["apps"]),
+                0
             )
             .is_err()
         );
@@ -4597,12 +4668,14 @@ mod tests {
         check_trigger_visibility(
             &grants(&[show, r"GRANT TRIGGER ON `db\_%`.* TO 'i'@'%'"]),
             &schemas(&["db_main"]),
+            0,
         )
         .unwrap();
         assert!(
             check_trigger_visibility(
                 &grants(&[show, r"GRANT TRIGGER ON `db\_%`.* TO 'i'@'%'"]),
-                &schemas(&["dbXmain"])
+                &schemas(&["dbXmain"]),
+                0
             )
             .is_err()
         );
@@ -4614,7 +4687,8 @@ mod tests {
                     "GRANT TRIGGER ON `a%`.* TO 'i'@'%'",
                     "GRANT SELECT ON `%b`.* TO 'i'@'%'",
                 ]),
-                &schemas(&["ab", "cb"])
+                &schemas(&["ab", "cb"]),
+                0
             )
             .is_err()
         );
@@ -4625,6 +4699,7 @@ mod tests {
                 "GRANT SELECT ON `%b`.* TO 'i'@'%'",
             ]),
             &schemas(&["ab"]),
+            0,
         )
         .unwrap();
         assert!(grant_schema_pattern_matches("%", ""));
@@ -4641,7 +4716,7 @@ mod tests {
         for pattern in ["%", "#bifrost%", "#bifrost no schema#"] {
             let line = format!("GRANT ALL PRIVILEGES ON `{pattern}`.* TO 'i'@'%'");
             assert!(matches!(
-                check_trigger_visibility(&grants(&[&line]), &schemas(&["app"])),
+                check_trigger_visibility(&grants(&[&line]), &schemas(&["app"]), 0),
                 Err(SyncError::AuthenticationError(_))
             ));
         }
@@ -4653,7 +4728,8 @@ mod tests {
                     "GRANT SELECT ON `app`.* TO 'i'@'%'",
                     "GRANT TRIGGER ON `ap%`.* TO 'i'@'%'",
                 ]),
-                &schemas(&["app"])
+                &schemas(&["app"]),
+                0
             )
             .is_err()
         );
@@ -4664,7 +4740,8 @@ mod tests {
                     "GRANT SELECT ON `ap%`.* TO 'i'@'%'",
                     "GRANT TRIGGER ON `%`.* TO 'i'@'%'",
                 ]),
-                &schemas(&["app"])
+                &schemas(&["app"]),
+                0
             )
             .is_err()
         );
@@ -4676,6 +4753,7 @@ mod tests {
                 "GRANT SELECT ON `%`.* TO 'i'@'%'",
             ]),
             &schemas(&["app"]),
+            0,
         )
         .unwrap();
         // Equally specific matches have no defined order: all must carry TRIGGER.
@@ -4686,16 +4764,158 @@ mod tests {
                     "GRANT TRIGGER ON `a_c`.* TO 'i'@'%'",
                     "GRANT SELECT ON `a%`.* TO 'i'@'%'",
                 ]),
-                &schemas(&["abc"])
+                &schemas(&["abc"]),
+                0
             )
             .is_err()
         );
-        // MySQL sort keys: literal > later wildcard > earlier wildcard; escapes are literal.
-        assert_eq!(grant_pattern_specificity("app"), 128);
-        assert_eq!(grant_pattern_specificity("ap%"), 3);
+    }
+
+    #[test]
+    fn grant_sort_keys_match_mysql_5_5_62_get_sort() {
+        // Byte-for-byte get_sort: lone % = 1, other patterns = first wildcard position + 2,
+        // literal names = 128, escaped wildcards are literal.
         assert_eq!(grant_pattern_specificity("%"), 1);
-        assert_eq!(grant_pattern_specificity(r"db\_%"), 5);
+        assert_eq!(grant_pattern_specificity("_%"), 2);
+        assert_eq!(grant_pattern_specificity("%x"), 2);
+        assert_eq!(grant_pattern_specificity("ap%"), 4);
+        assert_eq!(grant_pattern_specificity("db_%"), 4);
+        assert_eq!(grant_pattern_specificity(r"db\_%"), 6);
         assert_eq!(grant_pattern_specificity(r"db\_x"), 128);
+        assert_eq!(grant_pattern_specificity("app"), 128);
+        assert_eq!(grant_pattern_specificity(""), 0);
+        // Total order: % < _% < db_% < db\_% < exact name (`_` in a grant is a wildcard,
+        // so the exact name db_main is written db\_main).
+        let ranks: Vec<u32> = ["%", "_%", "db_%", r"db\_%", r"db\_main"]
+            .iter()
+            .map(|pattern| grant_pattern_specificity(pattern))
+            .collect();
+        assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]), "{ranks:?}");
+
+        let grants = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let schemas = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let show = "GRANT SHOW DATABASES ON *.* TO 'i'@'%'";
+        // `_%` outranks `%`: it decides alone, so they are not tied.
+        assert!(
+            check_trigger_visibility(
+                &grants(&[
+                    show,
+                    "GRANT TRIGGER ON `%`.* TO 'i'@'%'",
+                    "GRANT SELECT ON `_%`.* TO 'i'@'%'",
+                ]),
+                &schemas(&["x"]),
+                0
+            )
+            .is_err()
+        );
+        check_trigger_visibility(
+            &grants(&[
+                show,
+                "GRANT SELECT ON `%`.* TO 'i'@'%'",
+                "GRANT TRIGGER ON `_%`.* TO 'i'@'%'",
+            ]),
+            &schemas(&["x"]),
+            0,
+        )
+        .unwrap();
+        // `db\_%` outranks `db_%` for db_prod; the exact name `db\_prod` outranks both.
+        check_trigger_visibility(
+            &grants(&[
+                show,
+                "GRANT SELECT ON `db_%`.* TO 'i'@'%'",
+                r"GRANT TRIGGER ON `db\_%`.* TO 'i'@'%'",
+            ]),
+            &schemas(&["db_prod"]),
+            0,
+        )
+        .unwrap();
+        assert!(
+            check_trigger_visibility(
+                &grants(&[
+                    show,
+                    r"GRANT TRIGGER ON `db\_%`.* TO 'i'@'%'",
+                    r"GRANT SELECT ON `db\_prod`.* TO 'i'@'%'",
+                ]),
+                &schemas(&["db_prod"]),
+                0
+            )
+            .is_err()
+        );
+        // db\_% matches db_ and db_prod but not dbXprod; an escaped % is literal.
+        assert!(grant_schema_pattern_matches(r"db\_%", "db_"));
+        assert!(grant_schema_pattern_matches(r"db\_%", "db_prod"));
+        assert!(!grant_schema_pattern_matches(r"db\_%", "dbXprod"));
+        assert!(grant_schema_pattern_matches(r"a\%", "a%"));
+        assert!(!grant_schema_pattern_matches(r"a\%", "ab"));
+    }
+
+    #[test]
+    fn grant_visibility_follows_lower_case_table_names_and_unquoted_grants() {
+        let grants = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let schemas = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let show = "GRANT SHOW DATABASES ON *.* TO 'i'@'%'";
+        let mixed_case = grants(&[show, "GRANT TRIGGER ON `App`.* TO 'i'@'%'"]);
+        // 0: case-sensitive; 1 and 2: compared lowercased; anything else fails closed.
+        assert!(check_trigger_visibility(&mixed_case, &schemas(&["app"]), 0).is_err());
+        check_trigger_visibility(&mixed_case, &schemas(&["app"]), 1).unwrap();
+        check_trigger_visibility(&mixed_case, &schemas(&["APP"]), 2).unwrap();
+        assert!(matches!(
+            check_trigger_visibility(&mixed_case, &schemas(&["app"]), 3),
+            Err(SyncError::SchemaMismatch(_))
+        ));
+        check_trigger_visibility(
+            &grants(&[show, r"GRANT TRIGGER ON `DB\_%`.* TO 'i'@'%'"]),
+            &schemas(&["db_main"]),
+            1,
+        )
+        .unwrap();
+        // Unquoted database names are parsed, not dropped.
+        check_trigger_visibility(
+            &grants(&[show, "GRANT TRIGGER ON app.* TO 'i'@'%'"]),
+            &schemas(&["app"]),
+            0,
+        )
+        .unwrap();
+        check_trigger_visibility(
+            &grants(&[show, r"GRANT TRIGGER ON db\_%.* TO 'i'@'%'"]),
+            &schemas(&["db_main"]),
+            0,
+        )
+        .unwrap();
+        // An unquoted, more specific entry without TRIGGER still decides first.
+        assert!(
+            check_trigger_visibility(
+                &grants(&[
+                    show,
+                    "GRANT SELECT ON app.* TO 'i'@'%'",
+                    "GRANT TRIGGER ON `%`.* TO 'i'@'%'",
+                ]),
+                &schemas(&["app"]),
+                0
+            )
+            .is_err()
+        );
+        // PROXY and routine grants are irrelevant; unreadable lines fail closed.
+        check_trigger_visibility(
+            &grants(&[
+                "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION",
+                "GRANT PROXY ON ''@'' TO 'root'@'%' WITH GRANT OPTION",
+                "GRANT EXECUTE ON PROCEDURE `app`.`p` TO 'root'@'%'",
+            ]),
+            &schemas(&["app"]),
+            0,
+        )
+        .unwrap();
+        for unreadable in [
+            "GRANT TRIGGER ON app x.* TO 'i'@'%'",
+            "GRANT TRIGGER TO 'i'@'%'",
+            "REVOKE TRIGGER ON *.* FROM 'i'@'%'",
+        ] {
+            assert!(matches!(
+                check_trigger_visibility(&grants(&[show, unreadable]), &schemas(&["app"]), 0),
+                Err(SyncError::AuthenticationError(_))
+            ));
+        }
     }
 
     #[test]

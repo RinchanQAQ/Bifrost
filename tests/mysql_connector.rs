@@ -250,7 +250,7 @@ async fn exercise_bidirectional_fixture(
         let items_installed = manager.install_capture(&table, &scope).await?;
         ensure!(installed.len() == 3 && items_installed.trigger_names() == installed.as_slice());
         let incompatible = TriggerManager::new(schema)?.with_bidirectional_capture(BidirectionalCapture { peer_node_id: "other".into(), ..capture.clone() });
-        ensure!(matches!(incompatible.verify(&mut install, &table, &scope).await, Err(TriggerError::Conflict(_))));
+        ensure!(matches!(incompatible.verify_capture(&table, &scope).await, Err(TriggerError::Conflict(_))));
         install.query_drop("CREATE TABLE nested_items (id BIGINT PRIMARY KEY) ENGINE=InnoDB").await?;
         let nested_table = inspector.preflight_table(schema, "nested_items").await?;
         let nested_payload = PayloadConfig { max_inline_row_bytes: 64 * 1024 * 1024, ..PayloadConfig::default() };
@@ -2604,7 +2604,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 )
                 .await;
             ensure!(before_err.is_err());
-            ensure!(manager.verify(&mut install, &table, &scope).await.is_err());
+            ensure!(manager.verify_capture(&table, &scope).await.is_err());
 
             let after_err = manager
                 .install_capture_with_fault(
@@ -2623,13 +2623,13 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .await?;
             ensure!(pending_tags.iter().any(|tag| tag.as_deref() == Some(&[2u8])));
             ensure!(
-                manager.verify(&mut install, &table, &scope).await.is_err(),
+                manager.verify_capture(&table, &scope).await.is_err(),
                 "verify must reject unpromoted pending trigger registrations"
             );
 
             let installed = manager.install_capture(&table, &scope).await?;
             ensure!(installed.trigger_names().len() == 3);
-            manager.verify(&mut install, &table, &scope).await?;
+            manager.verify_capture(&table, &scope).await?;
             let active_tags: Vec<Option<Vec<u8>>> = install
                 .query(format!(
                     "SELECT SUBSTRING(fingerprint, 1, 1) FROM {TRIGGER_REGISTRY_TABLE} ORDER BY trigger_name"
@@ -2727,7 +2727,13 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                     .await?
                     == installed
             );
-            bi_mgr.verify(&mut install, &table, &plan.new_scope).await?;
+            // M6: a bidirectional verify through an external connection is refused; it runs
+            // only through the capture's write connector.
+            ensure!(matches!(
+                bi_mgr.verify(&mut install, &table, &plan.new_scope).await,
+                Err(TriggerError::Sync(SyncError::ConfigurationError(_)))
+            ));
+            bi_mgr.verify_capture(&table, &plan.new_scope).await?;
             let business_trigger: Option<u8> = install
                 .query_first("SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'fixture_preserve'")
                 .await?;
@@ -2825,7 +2831,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 .await?
                 == installed
         );
-        bi_mgr.verify(&mut install, &table, &new_scope).await?;
+        bi_mgr.verify_capture(&table, &new_scope).await?;
 
         let meta_gen: Option<u64> = install
             .query_first("SELECT source_generation FROM sync_outbox_meta WHERE id = 1")
@@ -3447,7 +3453,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
         let registered_mgr = default_mgr.with_allowed_side_effect_table(&db.schema, "unguarded_audit");
         let installed = registered_mgr.install_capture(&table, &scope).await?;
         ensure!(installed.trigger_names().len() == 3);
-        registered_mgr.verify(&mut install, &table, &scope).await?;
+        registered_mgr.verify_capture(&table, &scope).await?;
 
         // M3 (stored function + forged tag-only registry check):
         // 1. A forged active-tag registry row for a business trigger MUST NOT bypass inspection.
@@ -3520,7 +3526,7 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
             .check_trigger_side_effects(&db.schema, &table, &allowed, &allowed_fn_set, &scope)
             .await?;
         let fn_mgr = registered_mgr.with_allowed_routine(&db.schema, "side_effect_fn");
-        fn_mgr.verify(&mut install, &table, &scope).await?;
+        fn_mgr.verify_capture(&table, &scope).await?;
 
         // M3 (low-privilege account lacking TRIGGER privilege must fail closed instead of trusting empty INFORMATION_SCHEMA.TRIGGERS):
         let low_priv = format!("lp_{writer}");
