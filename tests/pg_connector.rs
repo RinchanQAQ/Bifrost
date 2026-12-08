@@ -2382,3 +2382,280 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
 
     fixture.finish(outcome).await
 }
+
+#[tokio::test]
+async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
+    let fixture = IsolatedPgFixture::new("pgmysql_gap04").await?;
+    let token = unique_token()?;
+    let mysql_db = format!("bifrost_m3_pgmysql_{token}");
+    let mysql_root = fixture.local.mysql_root_pool();
+    {
+        let mut mc = mysql_root.get_conn().await?;
+        mc.query_drop(format!("CREATE DATABASE `{mysql_db}`"))
+            .await?;
+    }
+
+    let outcome: Result<()> = async {
+        let mgr = fixture.admin.schema_manager();
+        mgr.ensure_system_tables().await?;
+
+        let pipeline_id = "pg_mysql_gap04";
+        let source_node = "pg";
+        let target_node = "mysql";
+        let holder_id = "pg-mysql-worker";
+        let active_gen = 3_u64;
+        let lease_epoch = 2_u64;
+
+        mgr.ensure_pipeline_state_row(
+            pipeline_id,
+            source_node,
+            target_node,
+            active_gen,
+            lease_epoch,
+            holder_id,
+        )
+        .await?;
+
+        let schema_q = quote_pg_identifier(&fixture.schema)?;
+        let outbox_q = quote_qualified_pg_table(&fixture.schema, OUTBOX_TABLE)?;
+        let meta_q = quote_qualified_pg_table(&fixture.schema, OUTBOX_META_TABLE)?;
+
+        {
+            let client = fixture.admin.get_client().await?;
+            client
+                .batch_execute(&format!(
+                    "INSERT INTO {meta_q} (\"id\", \"source_generation\", \"high_water_mark\")
+                     VALUES (1, {active_gen}, 0);
+                     INSERT INTO {outbox_q} (
+                        \"table_name\", \"op_type\", \"capture_generation\",
+                        \"status\", \"created_at\", \"acked_at\"
+                     ) VALUES
+                        ('items', 'I', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                        ('items', 'U', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days'),
+                        ('items', 'D', {active_gen}, 1, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days');"
+                ))
+                .await?;
+        }
+
+        let mysql_cfg = NodeConfig {
+            driver: DbDriver::Mysql55,
+            host: fixture.local.mysql_host.clone(),
+            port: fixture.local.mysql_port,
+            database: mysql_db.clone(),
+            username: "root".into(),
+            password: Some(SecretString::new(fixture.local.mysql_root_password.clone())),
+            password_env: None,
+            schema: None,
+            timezone: Some("+00:00".into()),
+            charset: Some("utf8mb4".into()),
+            pool: PoolConfig::default(),
+            tls: TlsConfig::default(),
+            timeouts: TimeoutConfig::default(),
+            install_credentials: None,
+        };
+        let mysql_target_ep =
+            PgCoordinatedCleanup::inspect_mysql_target_endpoint(&mysql_cfg, &mysql_db, target_node)
+                .await?;
+
+        // Seed MySQL sync_pipeline_state (fence_seq = 5) and sync_applied_events (events 1, 2).
+        let mut mysql_conn = mysql_root.get_conn().await?;
+        mysql_conn
+            .query_drop(format!("USE `{mysql_db}`"))
+            .await?;
+        mysql_conn
+            .query_drop(format!(
+                "CREATE TABLE `{mysql_db}`.`sync_pipeline_state` (
+                    `pipeline_id` VARCHAR(128) NOT NULL,
+                    `source_generation` BIGINT UNSIGNED NOT NULL,
+                    `lease_epoch` BIGINT UNSIGNED NOT NULL,
+                    `fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1,
+                    PRIMARY KEY (`pipeline_id`)
+                 ) ENGINE=InnoDB"
+            ))
+            .await?;
+        mysql_conn
+            .query_drop(format!(
+                "CREATE TABLE `{mysql_db}`.`sync_applied_events` (
+                    `pipeline_id` VARCHAR(128) NOT NULL,
+                    `source_node_id` VARCHAR(128) NOT NULL,
+                    `source_generation` BIGINT UNSIGNED NOT NULL,
+                    `event_id` BIGINT UNSIGNED NOT NULL,
+                    PRIMARY KEY (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`)
+                 ) ENGINE=InnoDB"
+            ))
+            .await?;
+        mysql_conn
+            .exec_drop(
+                format!(
+                    "INSERT INTO `{mysql_db}`.`sync_pipeline_state`
+                     (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`)
+                     VALUES (?, 1, ?, 5)"
+                ),
+                (pipeline_id, lease_epoch),
+            )
+            .await?;
+        mysql_conn
+            .exec_drop(
+                format!(
+                    "INSERT INTO `{mysql_db}`.`sync_applied_events`
+                     (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`)
+                     VALUES (?, ?, ?, 1), (?, ?, ?, 2)"
+                ),
+                (
+                    pipeline_id,
+                    source_node,
+                    active_gen,
+                    pipeline_id,
+                    source_node,
+                    active_gen,
+                ),
+            )
+            .await?;
+
+        let mysql_lock = format!("bifrost_gap04_{token}");
+        let lock_acquired: Option<u64> = mysql_conn
+            .exec_first("SELECT GET_LOCK(?, 5)", (&mysql_lock,))
+            .await?;
+        ensure!(lock_acquired == Some(1), "failed acquiring MySQL cleanup session lock");
+
+        // Acquire PG dedicated advisory lease connection.
+        let mut lease_conn = fixture.admin.connect_dedicated().await?;
+        let ctx = ApplyContext {
+            scope: EventScope {
+                pipeline_id: pipeline_id.into(),
+                source_node_id: source_node.into(),
+                source_generation: active_gen,
+            },
+            lease_epoch: LeaseEpoch(lease_epoch),
+        };
+        let lock_key = pg_pipeline_advisory_lock_key(pipeline_id, source_node);
+        let acquired: bool = lease_conn
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_key])
+            .await?
+            .get(0);
+        ensure!(acquired);
+
+        let cleanup = fixture.admin.cleanup();
+        let candidates = cleanup
+            .select_pg_outbox_purge_candidates(
+                &mut lease_conn,
+                &ctx,
+                &mysql_target_ep,
+                holder_id,
+                7,
+                100,
+            )
+            .await?;
+        ensure!(candidates.event_ids() == [1, 2]);
+
+        // Commit real MySQL target cleanup -> non-empty PgTargetCleanupReceipt bound to target_fence_seq = 5.
+        let mysql_receipt = cleanup
+            .purge_mysql_applied_with_proof(
+                &mut mysql_conn,
+                &mysql_cfg,
+                Some(&mysql_lock),
+                &ctx,
+                target_node,
+                holder_id,
+                candidates.proof(),
+            )
+            .await?;
+        ensure!(!mysql_receipt.event_ids().is_empty() && mysql_receipt.deleted_applied_rows() == 2);
+
+        // 1) PG-only purge_pg_outbox_acked MUST reject CleanupTargetEndpoint::MySql.
+        ensure!(matches!(
+            cleanup
+                .purge_pg_outbox_acked(&mut lease_conn, &ctx, &mysql_target_ep, holder_id, &mysql_receipt)
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        // 2) Rotate MySQL target fence_seq (5 -> 6): live MySQL cleanup verifier MUST reject stale receipt
+        //    and preserve ALL PG source outbox rows!
+        mysql_conn
+            .exec_drop(
+                format!(
+                    "UPDATE `{mysql_db}`.`sync_pipeline_state` SET `fence_seq` = 6 WHERE BINARY `pipeline_id` = BINARY ?"
+                ),
+                (pipeline_id,),
+            )
+            .await?;
+        ensure!(matches!(
+            cleanup
+                .purge_pg_outbox_acked_with_mysql_target(
+                    &mut lease_conn,
+                    &mut mysql_conn,
+                    &mysql_cfg,
+                    Some(&mysql_lock),
+                    &ctx,
+                    &mysql_target_ep,
+                    holder_id,
+                    &mysql_receipt,
+                )
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+
+        let outbox_rows_before: Vec<i64> = fixture
+            .admin
+            .get_client()
+            .await?
+            .query(&format!("SELECT \"id\" FROM {outbox_q} ORDER BY \"id\""), &[])
+            .await?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        ensure!(outbox_rows_before == vec![1, 2, 3]);
+
+        // 3) Re-issue receipt under fresh MySQL fence_seq=6 -> purge_pg_outbox_acked_with_mysql_target succeeds
+        //    and removes only [1, 2], preserving sentinel id=3!
+        let fresh_receipt = cleanup
+            .purge_mysql_applied_with_proof(
+                &mut mysql_conn,
+                &mysql_cfg,
+                Some(&mysql_lock),
+                &ctx,
+                target_node,
+                holder_id,
+                candidates.proof(),
+            )
+            .await?;
+        let deleted_pg = cleanup
+            .purge_pg_outbox_acked_with_mysql_target(
+                &mut lease_conn,
+                &mut mysql_conn,
+                &mysql_cfg,
+                Some(&mysql_lock),
+                &ctx,
+                &mysql_target_ep,
+                holder_id,
+                &fresh_receipt,
+            )
+            .await?;
+        ensure!(deleted_pg == 2);
+
+        let outbox_rows_after: Vec<i64> = fixture
+            .admin
+            .get_client()
+            .await?
+            .query(&format!("SELECT \"id\" FROM {outbox_q} ORDER BY \"id\""), &[])
+            .await?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        ensure!(outbox_rows_after == vec![3]);
+
+        let _ = schema_q;
+        drop(mysql_conn);
+        Ok(())
+    }
+    .await;
+
+    {
+        let mut mc = mysql_root.get_conn().await?;
+        mc.query_drop(format!("DROP DATABASE IF EXISTS `{mysql_db}`"))
+            .await?;
+    }
+    mysql_root.disconnect().await?;
+    fixture.finish(outcome).await
+}

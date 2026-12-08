@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::Transaction;
 
 use crate::config::{DbDriver, NodeConfig};
+use crate::connectors::mysql55::dialect::{
+    MySql55Dialect, PIPELINE_STATE_TABLE as MYSQL_PIPELINE_STATE_TABLE,
+};
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::models::{AckedEvents, ApplyContext, CleanedEvents};
 use crate::core::traits::DbConnector;
@@ -819,11 +822,14 @@ impl PgCoordinatedCleanup {
         Ok(PgPurgeCandidates { proof })
     }
 
-    /// Removes only the exact IDs proven by [`PgTargetCleanupReceipt`] from `sync_outbox`, strictly
-    /// executing on the dedicated lease connection (`&mut PgDedicatedConnection`), proving exclusive
-    /// advisory lock ownership (`mode = 'ExclusiveLock'`) in `pg_locks`, re-verifying BOTH live
-    /// source identity and full `expected_target` [`CleanupTargetEndpoint`] against `receipt`,
-    /// locking `sync_pipeline_state` + `sync_outbox_meta`, and enforcing retention + `id < MAX(id)` sentinel.
+    /// Removes only the exact IDs proven by [`PgTargetCleanupReceipt`] from `sync_outbox` for a
+    /// PostgreSQL target endpoint (`CleanupTargetEndpoint::Postgres`), verifying the dedicated lease
+    /// advisory lock (`ExclusiveLock`), live PG source identity, `sync_pipeline_state`,
+    /// `sync_outbox_meta`, retention, and `id < MAX(id)` sentinel.
+    ///
+    /// Rejects `CleanupTargetEndpoint::MySql`: cross-engine PG→MySQL cleanup MUST run through
+    /// [`Self::purge_pg_outbox_acked_with_mysql_target`] while holding a live MySQL transaction
+    /// and target fence lock.
     pub async fn purge_pg_outbox_acked(
         &self,
         lease_conn: &mut PgDedicatedConnection,
@@ -833,6 +839,343 @@ impl PgCoordinatedCleanup {
         receipt: &PgTargetCleanupReceipt,
     ) -> SyncResult<u64> {
         validate_context_and_holder(context, holder_id)?;
+        if matches!(expected_target, CleanupTargetEndpoint::MySql(_))
+            || matches!(receipt.target_endpoint(), CleanupTargetEndpoint::MySql(_))
+        {
+            return Err(SyncError::LeaseLost(
+                "PG-only purge_pg_outbox_acked rejects CleanupTargetEndpoint::MySql; use purge_pg_outbox_acked_with_mysql_target with live MySQL target fence verification"
+                    .into(),
+            ));
+        }
+        let CleanupTargetEndpoint::Postgres(expected_pg_target) = expected_target else {
+            unreachable!("MySql variant rejected above");
+        };
+        if receipt.target_endpoint() != expected_target {
+            return Err(SyncError::LeaseLost(format!(
+                "target endpoint identity mismatch on cleanup receipt (expected={expected_target:?}, receipt_target={:?})",
+                receipt.target_endpoint()
+            )));
+        }
+        if expected_pg_target.database_name() != self.pool.node_config().database {
+            return Err(SyncError::LeaseLost(
+                "cross-database PG target requires purge_pg_outbox_acked_with_pg_target to verify remote target fence_seq"
+                    .into(),
+            ));
+        }
+
+        self.execute_pg_outbox_purge_on_lease(
+            lease_conn,
+            context,
+            expected_pg_target.node_id(),
+            Some(expected_pg_target),
+            holder_id,
+            receipt,
+        )
+        .await
+    }
+
+    /// Consumes a PG→PG [`PgTargetCleanupReceipt`] against an independent remote PG target pool,
+    /// locking the target's `sync_pipeline_state FOR UPDATE` and verifying live identity and
+    /// `target_fence_seq` alongside the dedicated source lease transaction.
+    pub async fn purge_pg_outbox_acked_with_pg_target(
+        &self,
+        lease_conn: &mut PgDedicatedConnection,
+        target_pool: &PgPoolManager,
+        context: &ApplyContext,
+        expected_target: &CleanupTargetEndpoint,
+        holder_id: &str,
+        receipt: &PgTargetCleanupReceipt,
+    ) -> SyncResult<u64> {
+        validate_context_and_holder(context, holder_id)?;
+        let CleanupTargetEndpoint::Postgres(expected_pg_target) = expected_target else {
+            return Err(SyncError::LeaseLost(
+                "purge_pg_outbox_acked_with_pg_target requires CleanupTargetEndpoint::Postgres"
+                    .into(),
+            ));
+        };
+        if receipt.target_endpoint() != expected_target {
+            return Err(SyncError::LeaseLost(format!(
+                "PG target endpoint mismatch on cleanup receipt (expected={expected_target:?}, receipt={:?})",
+                receipt.target_endpoint()
+            )));
+        }
+
+        let target_deadline = target_pool.query_timeout();
+        let target_schema = target_pool.managed_schema();
+        let target_state_table = quote_qualified_pg_table(target_schema, PIPELINE_STATE_TABLE)?;
+        let mut target_client = target_pool.get_client_with_reconnect().await?;
+        let target_tx = run_pg(
+            target_deadline,
+            "begin remote PG target fence verification tx",
+            target_client.transaction(),
+        )
+        .await?;
+        let live_target_ep = read_live_endpoint_identity_in_tx(
+            &target_tx,
+            target_deadline,
+            target_schema,
+            expected_pg_target.node_id(),
+        )
+        .await?;
+        if &live_target_ep != expected_pg_target
+            || live_target_ep.database_name() != target_pool.node_config().database
+        {
+            return Err(SyncError::LeaseLost(format!(
+                "remote PG target endpoint mismatch (live={live_target_ep:?}, expected={expected_pg_target:?})"
+            )));
+        }
+        let (_seq, live_target_node) = lock_and_verify_pipeline_fence(
+            &target_tx,
+            target_deadline,
+            &target_state_table,
+            context,
+            holder_id,
+            Some(receipt.target_fence_seq()),
+        )
+        .await?;
+        if live_target_node != expected_pg_target.node_id() {
+            return Err(SyncError::LeaseLost(format!(
+                "remote PG target node mismatch (expected {:?}, observed {live_target_node:?})",
+                expected_pg_target.node_id()
+            )));
+        }
+
+        let deleted = self
+            .execute_pg_outbox_purge_on_lease(
+                lease_conn,
+                context,
+                expected_pg_target.node_id(),
+                None,
+                holder_id,
+                receipt,
+            )
+            .await?;
+        run_pg(
+            target_deadline,
+            "commit remote PG target fence verification tx",
+            target_tx.commit(),
+        )
+        .await?;
+        Ok(deleted)
+    }
+
+    /// Consumes a PG source ACK proof inside a live repeatable-read MySQL target transaction:
+    /// verifies live `DATABASE()`, `@@GLOBAL.server_id`, optional MySQL `IS_USED_LOCK`, and locks
+    /// MySQL `sync_pipeline_state FOR UPDATE`, deletes the proven applied IDs from MySQL
+    /// `sync_applied_events`, commits, and issues an unforgeable [`PgTargetCleanupReceipt`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn purge_mysql_applied_with_proof(
+        &self,
+        mysql_conn: &mut mysql_async::Conn,
+        mysql_config: &NodeConfig,
+        mysql_lock_name: Option<&str>,
+        context: &ApplyContext,
+        target_node_id: &str,
+        holder_id: &str,
+        ack_proof: &PgSourceAckProof,
+    ) -> SyncResult<PgTargetCleanupReceipt> {
+        validate_context_and_holder(context, holder_id)?;
+        if target_node_id.trim().is_empty() || target_node_id == context.scope.source_node_id {
+            return Err(SyncError::LeaseLost(
+                "MySQL target cleanup requires a distinct non-empty target_node_id".into(),
+            ));
+        }
+        if ack_proof.context() != context
+            || ack_proof.holder_id() != holder_id
+            || ack_proof.target_node_id() != target_node_id
+        {
+            return Err(SyncError::LeaseLost(
+                "source ACK proof scope, target node, or lease holder does not match MySQL target cleanup context"
+                    .into(),
+            ));
+        }
+        let CleanupTargetEndpoint::MySql(expected_mysql) = ack_proof.target_endpoint() else {
+            return Err(SyncError::LeaseLost(format!(
+                "MySQL purge_mysql_applied_with_proof requires CleanupTargetEndpoint::MySql proof, got {:?}",
+                ack_proof.target_endpoint()
+            )));
+        };
+
+        let deadline = self.pool.query_timeout();
+        let (live_ep, target_fence_seq, deleted_applied_rows) = async {
+            tokio::time::timeout(
+                deadline,
+                mysql_conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+            )
+            .await
+            .map_err(|_| SyncError::ConnectionError("timed out setting MySQL isolation".into()))?
+            .map_err(|e| SyncError::ConnectionError(format!("set MySQL isolation: {e}")))?;
+            let mut tx = tokio::time::timeout(deadline, mysql_conn.start_transaction(TxOpts::default()))
+                .await
+                .map_err(|_| SyncError::ConnectionError("timed out starting MySQL cleanup tx".into()))?
+                .map_err(|e| SyncError::ConnectionError(format!("start MySQL cleanup tx: {e}")))?;
+
+            let (live_ep, target_fence_seq) = verify_mysql_target_in_tx(
+                &mut tx,
+                deadline,
+                mysql_config,
+                expected_mysql.managed_schema(),
+                mysql_lock_name,
+                context,
+                target_node_id,
+                None,
+            )
+            .await?;
+            if &live_ep != expected_mysql {
+                return Err(SyncError::LeaseLost(format!(
+                    "live MySQL endpoint mismatch during cleanup (live={live_ep:?}, expected={expected_mysql:?})"
+                )));
+            }
+
+            let deleted_applied_rows = if ack_proof.event_ids().is_empty() {
+                0
+            } else {
+                let applied_table = MySql55Dialect
+                    .qualified_name(live_ep.managed_schema(), APPLIED_EVENTS_TABLE)?;
+                let mut total_deleted: u64 = 0;
+                for chunk in ack_proof.event_ids().chunks(256) {
+                    let placeholders = vec!["?"; chunk.len()].join(", ");
+                    let sql = format!(
+                        "DELETE FROM {applied_table}
+                         WHERE BINARY `pipeline_id` = BINARY ?
+                           AND BINARY `source_node_id` = BINARY ?
+                           AND `source_generation` = ?
+                           AND `event_id` IN ({placeholders})"
+                    );
+                    let mut params: Vec<mysql_async::Value> = Vec::with_capacity(3 + chunk.len());
+                    params.push(mysql_async::Value::from(context.scope.pipeline_id.as_str()));
+                    params.push(mysql_async::Value::from(context.scope.source_node_id.as_str()));
+                    params.push(mysql_async::Value::UInt(context.scope.source_generation));
+                    for eid in chunk {
+                        params.push(mysql_async::Value::UInt(*eid));
+                    }
+                    tokio::time::timeout(
+                        deadline,
+                        tx.exec_drop(&sql, mysql_async::Params::Positional(params)),
+                    )
+                    .await
+                    .map_err(|_| {
+                        SyncError::ConnectionError("timed out deleting MySQL sync_applied_events".into())
+                    })?
+                    .map_err(|e| {
+                        SyncError::ConnectionError(format!("delete MySQL sync_applied_events: {e}"))
+                    })?;
+                    total_deleted = total_deleted.saturating_add(tx.affected_rows());
+                }
+                total_deleted
+            };
+
+            tokio::time::timeout(deadline, tx.commit())
+                .await
+                .map_err(|_| SyncError::ConnectionError("timed out committing MySQL cleanup".into()))?
+                .map_err(|e| SyncError::ConnectionError(format!("commit MySQL cleanup: {e}")))?;
+
+            Ok((live_ep, target_fence_seq, deleted_applied_rows))
+        }
+        .await?;
+
+        PgTargetCleanupReceipt::from_committed_mysql_target_tx(
+            ack_proof,
+            live_ep,
+            target_fence_seq,
+            deleted_applied_rows,
+        )
+    }
+
+    /// Consumes a PG→MySQL [`PgTargetCleanupReceipt`] strictly while holding BOTH the PG dedicated
+    /// advisory lease lock AND a live MySQL repeatable-read fence transaction locking MySQL
+    /// `sync_pipeline_state FOR UPDATE`, re-verifying live MySQL identity, optional MySQL session
+    /// lock (`IS_USED_LOCK`), and `live_mysql_fence_seq == receipt.target_fence_seq()`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn purge_pg_outbox_acked_with_mysql_target(
+        &self,
+        lease_conn: &mut PgDedicatedConnection,
+        mysql_conn: &mut mysql_async::Conn,
+        mysql_config: &NodeConfig,
+        mysql_lock_name: Option<&str>,
+        context: &ApplyContext,
+        expected_target: &CleanupTargetEndpoint,
+        holder_id: &str,
+        receipt: &PgTargetCleanupReceipt,
+    ) -> SyncResult<u64> {
+        validate_context_and_holder(context, holder_id)?;
+        let CleanupTargetEndpoint::MySql(expected_mysql) = expected_target else {
+            return Err(SyncError::LeaseLost(
+                "purge_pg_outbox_acked_with_mysql_target requires CleanupTargetEndpoint::MySql"
+                    .into(),
+            ));
+        };
+        if receipt.target_endpoint() != expected_target {
+            return Err(SyncError::LeaseLost(format!(
+                "MySQL target endpoint mismatch on cleanup receipt (expected={expected_target:?}, receipt={:?})",
+                receipt.target_endpoint()
+            )));
+        }
+
+        let deadline = self.pool.query_timeout().min(lease_conn.query_timeout());
+        tokio::time::timeout(
+            deadline,
+            mysql_conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+        )
+        .await
+        .map_err(|_| SyncError::ConnectionError("timed out setting MySQL isolation".into()))?
+        .map_err(|e| SyncError::ConnectionError(format!("set MySQL isolation: {e}")))?;
+        let mut mysql_tx =
+            tokio::time::timeout(deadline, mysql_conn.start_transaction(TxOpts::default()))
+                .await
+                .map_err(|_| {
+                    SyncError::ConnectionError("timed out starting MySQL target fence tx".into())
+                })?
+                .map_err(|e| {
+                    SyncError::ConnectionError(format!("start MySQL target fence tx: {e}"))
+                })?;
+
+        let (live_mysql, live_mysql_fence_seq) = verify_mysql_target_in_tx(
+            &mut mysql_tx,
+            deadline,
+            mysql_config,
+            expected_mysql.managed_schema(),
+            mysql_lock_name,
+            context,
+            expected_mysql.node_id(),
+            Some(receipt.target_fence_seq()),
+        )
+        .await?;
+        if &live_mysql != expected_mysql || live_mysql_fence_seq != receipt.target_fence_seq() {
+            return Err(SyncError::LeaseLost(format!(
+                "live MySQL endpoint/fence diverged before PG outbox purge (live={live_mysql:?}, live_fence_seq={live_mysql_fence_seq}, expected_seq={})",
+                receipt.target_fence_seq()
+            )));
+        }
+
+        let deleted = self
+            .execute_pg_outbox_purge_on_lease(
+                lease_conn,
+                context,
+                expected_mysql.node_id(),
+                None,
+                holder_id,
+                receipt,
+            )
+            .await?;
+
+        tokio::time::timeout(deadline, mysql_tx.commit())
+            .await
+            .map_err(|_| SyncError::ConnectionError("timed out committing MySQL fence tx".into()))?
+            .map_err(|e| SyncError::ConnectionError(format!("commit MySQL fence tx: {e}")))?;
+
+        Ok(deleted)
+    }
+
+    async fn execute_pg_outbox_purge_on_lease(
+        &self,
+        lease_conn: &mut PgDedicatedConnection,
+        context: &ApplyContext,
+        expected_target_node_id: &str,
+        expected_local_pg_target: Option<&PgEndpointIdentity>,
+        holder_id: &str,
+        receipt: &PgTargetCleanupReceipt,
+    ) -> SyncResult<u64> {
         if lease_conn.is_closed() {
             return Err(SyncError::ConnectionError(
                 "PostgreSQL lease connection is closed".into(),
@@ -844,9 +1187,9 @@ impl PgCoordinatedCleanup {
                     .into(),
             ));
         }
-        if receipt.target_endpoint() != expected_target {
+        if receipt.target_endpoint().node_id() != expected_target_node_id {
             return Err(SyncError::LeaseLost(format!(
-                "target endpoint identity mismatch on cleanup receipt (expected={expected_target:?}, receipt_target={:?})",
+                "target node_id mismatch on cleanup receipt (expected={expected_target_node_id:?}, receipt_target={:?})",
                 receipt.target_endpoint()
             )));
         }
@@ -886,16 +1229,32 @@ impl PgCoordinatedCleanup {
             Some(receipt.source_fence_seq()),
         )
         .await?;
-        if live_target_node != expected_target.node_id()
-            || receipt.target_endpoint() != expected_target
-        {
+        if live_target_node != expected_target_node_id {
             return Err(SyncError::LeaseLost(format!(
-                "receipt target endpoint {:?} does not match sync_pipeline_state target {:?} / expected {:?}",
+                "receipt target endpoint {:?} does not match sync_pipeline_state target {:?}",
                 receipt.target_endpoint(),
                 live_target_node,
-                expected_target
             )));
         }
+
+        // If target is a PG schema inside the same database/cluster, also verify target fence_seq did not rotate.
+        if let Some(pg_tgt) = expected_local_pg_target
+            && pg_tgt.system_identifier() == live_source_endpoint.system_identifier()
+            && pg_tgt.database_name() == live_source_endpoint.database_name()
+        {
+            let tgt_state_table =
+                quote_qualified_pg_table(pg_tgt.managed_schema(), PIPELINE_STATE_TABLE)?;
+            let _ = lock_and_verify_pipeline_fence(
+                &tx,
+                deadline,
+                &tgt_state_table,
+                context,
+                holder_id,
+                Some(receipt.target_fence_seq()),
+            )
+            .await?;
+        }
+
         lock_and_verify_outbox_meta_fence(
             &tx,
             deadline,
@@ -958,6 +1317,110 @@ impl PgCoordinatedCleanup {
         run_pg(deadline, "commit PG outbox purge", tx.commit()).await?;
         Ok(deleted)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_mysql_target_in_tx(
+    tx: &mut mysql_async::Transaction<'_>,
+    deadline: std::time::Duration,
+    mysql_config: &NodeConfig,
+    managed_schema: &str,
+    mysql_lock_name: Option<&str>,
+    context: &ApplyContext,
+    target_node_id: &str,
+    expected_fence_seq: Option<i64>,
+) -> SyncResult<(MySqlEndpointIdentity, i64)> {
+    if mysql_config.driver != DbDriver::Mysql55 {
+        return Err(SyncError::ConfigurationError(
+            "MySQL target verification requires Mysql55 driver config".into(),
+        ));
+    }
+    if let Some(lock_name) = mysql_lock_name {
+        let held_opt: Option<u64> = tokio::time::timeout(
+            deadline,
+            tx.exec_first("SELECT IS_USED_LOCK(?) = CONNECTION_ID()", (lock_name,)),
+        )
+        .await
+        .map_err(|_| SyncError::ConnectionError("timed out checking MySQL target lock".into()))?
+        .map_err(|e| SyncError::ConnectionError(format!("check MySQL target lock: {e}")))?;
+        if held_opt != Some(1) {
+            return Err(SyncError::LeaseLost(format!(
+                "MySQL cleanup connection does not hold expected session lock {lock_name:?}"
+            )));
+        }
+    }
+
+    let id_row: Option<(Option<String>, u64)> = tokio::time::timeout(
+        deadline,
+        tx.query_first("SELECT DATABASE(), CAST(@@GLOBAL.server_id AS UNSIGNED)"),
+    )
+    .await
+    .map_err(|_| SyncError::ConnectionError("timed out reading MySQL DATABASE()/server_id".into()))?
+    .map_err(|e| SyncError::ConnectionError(format!("read MySQL DATABASE()/server_id: {e}")))?;
+    let Some((live_db_opt, server_id)) = id_row else {
+        return Err(SyncError::LeaseLost(
+            "MySQL endpoint query returned empty result".into(),
+        ));
+    };
+    let Some(live_db) = live_db_opt.filter(|s| !s.is_empty()) else {
+        return Err(SyncError::LeaseLost(
+            "MySQL connection has no active DATABASE()".into(),
+        ));
+    };
+    if live_db != mysql_config.database {
+        return Err(SyncError::LeaseLost(format!(
+            "live MySQL DATABASE() {live_db:?} differs from configured database {:?}",
+            mysql_config.database
+        )));
+    }
+    let live_ep = MySqlEndpointIdentity::from_live_tx(
+        server_id,
+        mysql_config.host.clone(),
+        mysql_config.port,
+        live_db,
+        managed_schema.to_owned(),
+        target_node_id.to_owned(),
+    )?;
+
+    let state_table = MySql55Dialect.qualified_name(managed_schema, MYSQL_PIPELINE_STATE_TABLE)?;
+    let row: Option<(u64, u64, u64)> = tokio::time::timeout(
+        deadline,
+        tx.exec_first(
+            format!(
+                "SELECT `source_generation`, `lease_epoch`, `fence_seq`
+                 FROM {state_table}
+                 WHERE BINARY `pipeline_id` = BINARY ?
+                 FOR UPDATE"
+            ),
+            (context.scope.pipeline_id.as_str(),),
+        ),
+    )
+    .await
+    .map_err(|_| SyncError::ConnectionError("timed out locking MySQL sync_pipeline_state".into()))?
+    .map_err(|e| SyncError::ConnectionError(format!("lock MySQL sync_pipeline_state: {e}")))?;
+    let Some((_mysql_gen, live_epoch, live_fence_u64)) = row else {
+        return Err(SyncError::LeaseLost(format!(
+            "missing MySQL sync_pipeline_state row for pipeline {:?}",
+            context.scope.pipeline_id
+        )));
+    };
+    let live_fence_i64 = i64::try_from(live_fence_u64).map_err(|_| {
+        SyncError::LeaseLost("MySQL sync_pipeline_state fence_seq exceeds i64 range".into())
+    })?;
+    if live_epoch == 0 || live_epoch != context.lease_epoch.0 || live_fence_i64 <= 0 {
+        return Err(SyncError::LeaseLost(format!(
+            "MySQL target fence mismatch (expected epoch={}, observed epoch={live_epoch}, fence_seq={live_fence_i64})",
+            context.lease_epoch.0
+        )));
+    }
+    if let Some(exp_seq) = expected_fence_seq
+        && live_fence_i64 != exp_seq
+    {
+        return Err(SyncError::LeaseLost(format!(
+            "MySQL target fence_seq rotated mid-flight (expected {exp_seq}, observed {live_fence_i64})"
+        )));
+    }
+    Ok((live_ep, live_fence_i64))
 }
 
 fn validate_context_and_holder(context: &ApplyContext, holder_id: &str) -> SyncResult<()> {

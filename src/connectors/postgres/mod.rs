@@ -15,9 +15,10 @@ use crate::core::models::ApplyContext;
 use crate::core::traits::DbConnector;
 
 pub use self::applier::{
-    PEER_BASELINE_BYTES, PgApplierColumnSpec, PgApplierTableSpec, PgApplyReceipt, PgTargetApplier,
-    ROW_STATE_TABLE, decode_peer_baseline, encode_peer_baseline, encode_pk_hex,
-    sync_pg_row_state_ddl,
+    CONFLICT_CANDIDATES_TABLE, PEER_BASELINE_BYTES, PgApplierColumnSpec, PgApplierTableSpec,
+    PgApplyReceipt, PgConflictCandidate, PgTargetApplier, ROW_STATE_TABLE, decode_peer_baseline,
+    encode_peer_baseline, encode_pk_hex, ensure_applier_tables_ddl,
+    sync_pg_conflict_candidates_ddl, sync_pg_row_state_ddl,
 };
 pub use self::cleanup::{
     CleanupTargetEndpoint, MySqlEndpointIdentity, PgCoordinatedCleanup, PgEndpointIdentity,
