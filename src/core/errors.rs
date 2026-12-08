@@ -50,6 +50,8 @@ pub enum RetryDisposition {
     PausePipeline,
     /// Keep the event pending and block only the affected keys.
     PauseAffectedKeys,
+    /// Pause synchronization for the unrouted table, keep the event pending, and alert.
+    PauseTable,
     /// Refresh the source evidence within a bounded retry budget.
     RetryAfterEvidenceRefresh,
     DeadLetter,
@@ -95,6 +97,8 @@ pub enum SyncError {
     ConflictDetected(String),
     #[error("conflict pending: {0}")]
     ConflictPending(String),
+    #[error("table not routed: {0}")]
+    TableNotRouted(String),
 }
 
 impl From<PkCodecError> for SyncError {
@@ -129,6 +133,7 @@ impl SyncError {
             Self::ConflictDetected(_) | Self::ConflictPending(_) => {
                 RetryDisposition::PauseAffectedKeys
             }
+            Self::TableNotRouted(_) => RetryDisposition::PauseTable,
             Self::PayloadVerificationFailed(_) => RetryDisposition::RetryAfterEvidenceRefresh,
             Self::DataConversionError(_)
             | Self::SerializationError(_)
@@ -141,6 +146,7 @@ impl SyncError {
             self.retry_disposition(),
             RetryDisposition::PausePipeline
                 | RetryDisposition::PauseAffectedKeys
+                | RetryDisposition::PauseTable
                 | RetryDisposition::DeadLetter
         )
     }
@@ -244,6 +250,11 @@ mod tests {
             (
                 SyncError::ConflictDetected(String::new()),
                 PauseAffectedKeys,
+                false,
+            ),
+            (
+                SyncError::TableNotRouted("audit_log".into()),
+                PauseTable,
                 false,
             ),
             (

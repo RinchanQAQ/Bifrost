@@ -10,7 +10,7 @@
 //! - Reports GAP-01 `OutboxWatermark` from `sync_outbox`, `sync_outbox_meta` (`WHERE id = 1`),
 //!   and `INFORMATION_SCHEMA.TABLES.AUTO_INCREMENT`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::sync::{
     Arc,
@@ -38,7 +38,9 @@ use crate::core::row_payload::{ExternalColumnRead, RowColumnValue};
 use super::dialect::{
     CAPTURE_VERSIONS_TABLE, MySql55RowLayout, canonical_row_bytes, is_external_column,
 };
-use super::{MySql55Connector, validate_link_node_ids, validate_node_id};
+use super::{
+    MySql55Connector, validate_link_node_ids, validate_node_id, validate_outbox_meta_binding,
+};
 
 /// Default MySQL 5.5 Outbox table name (`SPEC.md` Section 7.1).
 pub const DEFAULT_OUTBOX_TABLE: &str = "sync_outbox";
@@ -83,6 +85,9 @@ pub struct MySql55ReaderConfig {
     /// Installed captures this reader consumes, keyed by source table. Every bidirectional layout
     /// must come from one of them.
     installed: HashMap<String, super::trigger::InstalledCapture>,
+    /// Optional directed link scope `(pipeline_id, source_node_id, target_node_id)` for N-1
+    /// `sync_outbox_meta` validation.
+    link_scope: Option<(String, String, String)>,
 }
 
 impl MySql55ReaderConfig {
@@ -99,13 +104,43 @@ impl MySql55ReaderConfig {
             session_offset: FixedOffset::east_opt(0).expect("UTC offset +00:00 is always valid"),
             verified_packet_budget: None,
             installed: HashMap::new(),
+            link_scope: None,
         }
+    }
+
+    /// Binds the active link scope `(pipeline_id, source_node_id, target_node_id)` for N-1
+    /// `sync_outbox_meta` validation.
+    pub fn with_link_scope(
+        mut self,
+        pipeline_id: impl Into<String>,
+        source_node_id: impl Into<String>,
+        target_node_id: impl Into<String>,
+    ) -> Self {
+        self.link_scope = Some((
+            pipeline_id.into(),
+            source_node_id.into(),
+            target_node_id.into(),
+        ));
+        self
+    }
+
+    pub(crate) fn link_scope(&self) -> Option<(&str, &str, &str)> {
+        self.link_scope
+            .as_ref()
+            .map(|(p, s, t)| (p.as_str(), s.as_str(), t.as_str()))
     }
 
     /// Consumes an installed (or verified) capture: its layout, budget, and actual read/write
     /// connectors come from the same handle the live triggers were installed with.
     pub fn with_installed_capture(mut self, installed: &super::trigger::InstalledCapture) -> Self {
         self = self.with_row_layout(installed.capture().layout.clone());
+        if self.link_scope.is_none() {
+            self.link_scope = Some((
+                installed.scope().pipeline_id.clone(),
+                installed.scope().source_node_id.clone(),
+                installed.capture().peer_node_id.clone(),
+            ));
+        }
         self.installed
             .insert(installed.table().table_name.clone(), installed.clone());
         self
@@ -174,7 +209,7 @@ impl MySql55ReaderConfig {
                 mapping.tinyint_as_bool.unwrap_or(false) || target_is_bool || table_tinyint_as_bool;
             if explicit_bool {
                 self.bool_columns
-                    .entry(config.source.clone())
+                    .entry(config.mysql_table().to_owned())
                     .or_default()
                     .insert(source_col.clone());
             }
@@ -202,8 +237,11 @@ impl MySql55ReaderConfig {
 }
 
 /// Singleton metadata record stored in `sync_outbox_meta` (`WHERE id = 1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxMetaRecord {
+    pub pipeline_id: String,
+    pub source_node_id: String,
+    pub target_node_id: String,
     pub source_generation: SourceGeneration,
     pub high_water_mark: u64,
 }
@@ -253,10 +291,12 @@ pub struct MySql55Reader {
     outbox_meta_table: String,
     table_schemas: HashMap<String, TableSchema>,
     row_layouts: HashMap<String, MySql55RowLayout>,
+    one_way_tables: BTreeSet<String>,
     bool_columns: HashMap<String, HashSet<String>>,
     session_offset: FixedOffset,
     verified_packet_budget: Option<crate::core::metadata::VerifiedMysqlPacketBudget>,
     reconnect_state: Arc<ReconnectPacketState>,
+    link_scope: Option<(String, String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,6 +387,25 @@ impl MySql55Reader {
                 }
             }
         }
+        if let Some((pipeline_id, source_node_id, target_node_id)) = &config.link_scope {
+            validate_node_id(pipeline_id, "pipeline_id", SyncError::ConfigurationError)?;
+            validate_link_node_ids(
+                source_node_id,
+                target_node_id,
+                SyncError::ConfigurationError,
+            )?;
+            for installed in config.installed.values() {
+                if &installed.scope().pipeline_id != pipeline_id
+                    || &installed.scope().source_node_id != source_node_id
+                    || &installed.capture().peer_node_id != target_node_id
+                {
+                    return Err(SyncError::ConfigurationError(
+                        "installed capture link scope disagrees with MySql55ReaderConfig link_scope"
+                            .into(),
+                    ));
+                }
+            }
+        }
         // Recompute from the layouts: a budget can never come from anywhere else.
         let derived_budget = config
             .row_layouts
@@ -354,17 +413,23 @@ impl MySql55Reader {
             .map(MySql55RowLayout::verified_packet_budget)
             .min_by_key(|budget| budget.shared_max_allowed_packet());
         if !config.row_layouts.is_empty()
-            && (config.row_layouts.len() != config.table_schemas.len()
-                || config
-                    .row_layouts
-                    .iter()
-                    .any(|(name, layout)| config.table_schemas.get(name) != Some(&layout.table))
+            && (config
+                .row_layouts
+                .iter()
+                .any(|(name, layout)| config.table_schemas.get(name) != Some(&layout.table))
                 || config.verified_packet_budget.is_none()
                 || config.outbox_table != DEFAULT_OUTBOX_TABLE
                 || config.outbox_meta_table != DEFAULT_OUTBOX_META_TABLE)
         {
-            return Err(SyncError::ConfigurationError("bidirectional reader requires a capture layout with preflight-verified packet budget for each mapped table and the standard Outbox tables".into()));
+            return Err(SyncError::ConfigurationError("bidirectional reader requires a capture layout with preflight-verified packet budget for each bidirectional table and the standard Outbox tables".into()));
         }
+
+        let one_way_tables: BTreeSet<String> = config
+            .table_schemas
+            .keys()
+            .filter(|name| !config.row_layouts.contains_key(*name))
+            .cloned()
+            .collect();
 
         let initial_epoch = match &connection {
             ReaderConnection::Connector(connector) => connector.pool_epoch(),
@@ -378,10 +443,12 @@ impl MySql55Reader {
             outbox_meta_table: config.outbox_meta_table,
             table_schemas: config.table_schemas,
             row_layouts: config.row_layouts,
+            one_way_tables,
             bool_columns: config.bool_columns,
             session_offset: config.session_offset,
             verified_packet_budget: derived_budget,
             reconnect_state: Arc::new(ReconnectPacketState::new(initial_epoch)),
+            link_scope: config.link_scope,
         })
     }
 
@@ -410,6 +477,11 @@ impl MySql55Reader {
         self.table_schemas.get(table_name)
     }
 
+    /// Physical source tables operating in `OneWay` mode on this reader (T-2).
+    pub fn one_way_tables(&self) -> &BTreeSet<String> {
+        &self.one_way_tables
+    }
+
     async fn get_conn(&self) -> SyncResult<Conn> {
         match &self.connection {
             ReaderConnection::Pool(pool) => pool.get_conn().await.map_err(map_mysql_error),
@@ -422,22 +494,73 @@ impl MySql55Reader {
     /// Strictly scans `status = 0 AND next_attempt_at <= NOW() ORDER BY next_attempt_at, id LIMIT ?`
     /// without any `id > last_id` or `MAX(id)` checkpoint skipping.
     pub async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>> {
-        if self.is_bidirectional() {
-            return Err(SyncError::UnsupportedOperation(
-                "bidirectional readers require scoped polling".into(),
-            ));
-        }
-        if limit == 0 {
-            return Ok(Vec::new());
+        self.poll_pending_filtered(limit, None).await
+    }
+
+    /// Polls pending events optionally restricted to `allowed_tables` (`SPEC.md` §§3.3, 9.7, 20 T-1).
+    ///
+    /// Filtered-out rows remain `status = 0` with `attempts` unchanged and no watermark/cursor
+    /// advancement. Any pending event outside this reader's routed tables fails closed with
+    /// [`SyncError::TableNotRouted`].
+    pub async fn poll_pending_filtered(
+        &self,
+        limit: usize,
+        allowed_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        if let Some(tables) = allowed_tables {
+            for table in tables {
+                if !self.table_schemas.contains_key(table) {
+                    return Err(SyncError::TableNotRouted(format!(
+                        "filtered poll table `{table}` is not in the routed effective set"
+                    )));
+                }
+                if self.row_layouts.contains_key(table) {
+                    return Err(SyncError::UnsupportedOperation(
+                        "bidirectional readers require scoped polling".into(),
+                    ));
+                }
+            }
+            if tables.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+        } else {
+            if self.is_bidirectional() {
+                return Err(SyncError::UnsupportedOperation(
+                    "bidirectional readers require scoped polling".into(),
+                ));
+            }
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
         }
         let limit_u64 = u64::try_from(limit).map_err(|_| {
             SyncError::ConfigurationError(format!("poll_pending limit {limit} exceeds u64::MAX"))
         })?;
-        let sql = build_poll_pending_sql(&self.schema_name, &self.outbox_table)?;
+        let (sql, mut params) = match allowed_tables {
+            None => (
+                build_poll_pending_sql(&self.schema_name, &self.outbox_table)?,
+                Vec::with_capacity(1),
+            ),
+            Some(tables) => (
+                build_poll_pending_filtered_sql(
+                    &self.schema_name,
+                    &self.outbox_table,
+                    Some(tables.len()),
+                )?,
+                tables
+                    .iter()
+                    .map(|t| Value::Bytes(t.as_bytes().to_vec()))
+                    .collect(),
+            ),
+        };
+        params.push(Value::UInt(limit_u64));
 
         let mut conn = self.get_conn().await?;
+        if self.link_scope.is_some() {
+            self.require_generation(&mut conn).await?;
+        }
         let rows: Vec<Row> = conn
-            .exec(&sql, Params::Positional(vec![Value::UInt(limit_u64)]))
+            .exec(&sql, Params::Positional(params))
             .await
             .map_err(map_mysql_error)?;
 
@@ -445,21 +568,97 @@ impl MySql55Reader {
         for row in rows {
             let raw = extract_raw_outbox_row(row)?;
             let event = decode_outbox_row(raw, self.source_generation, self.session_offset)?;
+            if !self.table_schemas.contains_key(&event.table_name) {
+                return Err(SyncError::TableNotRouted(format!(
+                    "outbox event {} references unrouted table `{}`",
+                    event.event_id, event.table_name
+                )));
+            }
             events.push(event);
         }
         Ok(events)
+    }
+
+    /// Routed polling with explicit unrouted-table detection (`SPEC.md` §9.7, §20 T-1):
+    /// detects any pending event whose table is outside `routed_tables` (returning
+    /// [`SyncError::TableNotRouted`] without mutating or ACKing the event), then polls
+    /// `consumable_tables` via [`Self::poll_pending_filtered`].
+    pub async fn poll_routed(
+        &self,
+        limit: usize,
+        routed_tables: &BTreeSet<String>,
+        consumable_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        self.check_unrouted_pending_events(routed_tables).await?;
+        self.poll_pending_filtered(limit, consumable_tables).await
+    }
+
+    async fn check_unrouted_pending_events(
+        &self,
+        routed_tables: &BTreeSet<String>,
+    ) -> SyncResult<()> {
+        let mut conn = self.get_conn().await?;
+        let outbox = quote_qualified_table(&self.schema_name, &self.outbox_table)?;
+        let (sql, params) = if routed_tables.is_empty() {
+            (
+                format!(
+                    "SELECT `id`, `table_name` FROM {outbox} \
+                     WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= NOW() \
+                     ORDER BY `next_attempt_at`, `id` LIMIT 1"
+                ),
+                Vec::new(),
+            )
+        } else {
+            let placeholders = vec!["?"; routed_tables.len()].join(", ");
+            (
+                format!(
+                    "SELECT `id`, `table_name` FROM {outbox} \
+                     WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= NOW() \
+                       AND BINARY `table_name` NOT IN ({placeholders}) \
+                     ORDER BY `next_attempt_at`, `id` LIMIT 1"
+                ),
+                routed_tables
+                    .iter()
+                    .map(|t| Value::Bytes(t.as_bytes().to_vec()))
+                    .collect(),
+            )
+        };
+        let found: Option<(u64, String)> = conn
+            .exec_first(sql, Params::Positional(params))
+            .await
+            .map_err(map_mysql_error)?;
+        if let Some((event_id, table_name)) = found {
+            return Err(SyncError::TableNotRouted(format!(
+                "outbox event {event_id} references unrouted table `{table_name}`"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn is_bidirectional(&self) -> bool {
         !self.row_layouts.is_empty()
     }
 
-    /// Read captured images and immutable per-key baseline evidence together.
+    /// Read captured images and immutable per-key baseline evidence together, supporting mixed
+    /// bidirectional and one-way tables in the same Outbox (T-2).
     pub async fn poll_bidirectional(
         &self,
         scope: &EventScope,
         peer_node_id: &str,
         limit: usize,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        self.poll_bidirectional_filtered(scope, peer_node_id, limit, None)
+            .await
+    }
+
+    /// Filtered variant of [`Self::poll_bidirectional`] for mixed Outboxes and deferred-table
+    /// lifecycle gating (T-1, T-2).
+    pub async fn poll_bidirectional_filtered(
+        &self,
+        scope: &EventScope,
+        peer_node_id: &str,
+        limit: usize,
+        allowed_tables: Option<&BTreeSet<String>>,
     ) -> SyncResult<Vec<OutboxEvent>> {
         let max_row = self
             .row_layouts
@@ -471,6 +670,15 @@ impl MySql55Reader {
             })?;
         validate_node_id(&scope.pipeline_id, "pipeline_id", SyncError::LeaseLost)?;
         validate_link_node_ids(&scope.source_node_id, peer_node_id, SyncError::LeaseLost)?;
+        if let Some((exp_p, exp_s, exp_t)) = &self.link_scope
+            && (exp_p != &scope.pipeline_id
+                || exp_s != &scope.source_node_id
+                || exp_t != peer_node_id)
+        {
+            return Err(SyncError::LeaseLost(
+                "poll link scope differs from configured MySql55Reader link_scope".into(),
+            ));
+        }
         if scope.source_generation != self.source_generation {
             return Err(SyncError::LeaseLost(
                 "poll scope differs from the active MySQL source".into(),
@@ -482,7 +690,18 @@ impl MySql55Reader {
                 .binding()
                 .require_pipeline(&scope.pipeline_id)?;
         }
-        if limit == 0 {
+        if let Some(tables) = allowed_tables {
+            for table in tables {
+                if !self.table_schemas.contains_key(table) {
+                    return Err(SyncError::TableNotRouted(format!(
+                        "filtered bidirectional poll table `{table}` is not in the routed effective set"
+                    )));
+                }
+            }
+            if tables.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+        } else if limit == 0 {
             return Ok(Vec::new());
         }
         let outbox = quote_qualified_table(&self.schema_name, &self.outbox_table)?;
@@ -501,12 +720,19 @@ impl MySql55Reader {
         let bounded_images = images
             .map(|image| format!("IF({fits}, `{image}`, NULL)"))
             .join(", ");
+        let table_filter = match allowed_tables {
+            Some(tables) => {
+                let placeholders = vec!["?"; tables.len()].join(", ");
+                format!(" AND BINARY `table_name` IN ({placeholders})")
+            }
+            None => String::new(),
+        };
         let sql = format!(
             "SELECT `id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at`, \
              `origin_node_id`, `peer_node_id`, `capture_generation`, {bounded_images}, \
              `old_base_version`, `new_base_version`, `old_peer_baseline`, `new_peer_baseline`, \
              NOT ({fits}) \
-             FROM {outbox} WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= UTC_TIMESTAMP() \
+             FROM {outbox} WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= UTC_TIMESTAMP(){table_filter} \
              ORDER BY `next_attempt_at`, `id` LIMIT ?"
         );
         let mut conn = self.get_conn().await?;
@@ -514,7 +740,11 @@ impl MySql55Reader {
             .start_transaction(consistent_read())
             .await
             .map_err(map_mysql_error)?;
-        self.require_generation(&mut tx).await?;
+        self.require_generation_for_scope(
+            &mut tx,
+            (&scope.pipeline_id, &scope.source_node_id, peer_node_id),
+        )
+        .await?;
         let packet_limit = self.effective_packet_limit(&mut tx).await?;
         // Check every image before sending any LONGBLOB in the prepared result row.
         let image_budget = packet_limit
@@ -524,18 +754,19 @@ impl MySql55Reader {
                     "MySQL max_allowed_packet is too small for the Outbox row envelope".into(),
                 )
             })?;
+        let mut params = vec![
+            Value::UInt(image_budget),
+            Value::UInt(image_budget),
+            Value::UInt(image_budget),
+            Value::UInt(image_budget),
+            Value::UInt(image_budget),
+        ];
+        if let Some(tables) = allowed_tables {
+            params.extend(tables.iter().map(|t| Value::Bytes(t.as_bytes().to_vec())));
+        }
+        params.push(Value::UInt(limit as u64));
         let rows: Vec<Row> = tx
-            .exec(
-                sql,
-                (
-                    image_budget,
-                    image_budget,
-                    image_budget,
-                    image_budget,
-                    image_budget,
-                    limit,
-                ),
-            )
+            .exec(sql, Params::Positional(params))
             .await
             .map_err(map_mysql_error)?;
         tx.commit().await.map_err(map_mysql_error)?;
@@ -577,6 +808,77 @@ impl MySql55Reader {
                 "MySQL Outbox images exceed the configured row limit or max_allowed_packet; recapture via external digests or increase the packet limit before retrying".into(),
             ));
         }
+        let mut event = decode_outbox_row(
+            RawOutboxRow {
+                id,
+                table_name,
+                op_type,
+                old_pk_payload,
+                new_pk_payload,
+                created_at,
+            },
+            scope.source_generation,
+            Utc.fix(),
+        )?;
+        let Some(layout) = self.row_layouts.get(&event.table_name) else {
+            if !self.table_schemas.contains_key(&event.table_name) {
+                return Err(SyncError::TableNotRouted(format!(
+                    "outbox event {} references unrouted table `{}`",
+                    event.event_id, event.table_name
+                )));
+            }
+            // T-2: One-way table event inside a mixed Outbox. Row images and version/baseline
+            // evidence must remain NULL; route columns may be default-empty or link-bound.
+            if old != Value::NULL
+                || new != Value::NULL
+                || old_peer_row != Value::NULL
+                || new_peer_row != Value::NULL
+                || old_base != Value::NULL
+                || new_base != Value::NULL
+                || old_peer != Value::NULL
+                || new_peer != Value::NULL
+            {
+                return Err(SyncError::PayloadVerificationFailed(format!(
+                    "one-way table `{}` event {} unexpectedly carries bidirectional row images or version evidence",
+                    event.table_name, event.event_id
+                )));
+            }
+            let origin_str =
+                parse_required_utf8_string(origin, "sync_outbox.origin_node_id").map_err(|_| {
+                    SyncError::InvalidEventOrigin("invalid MySQL Outbox origin".into())
+                })?;
+            let peer_str =
+                parse_required_utf8_string(captured_peer, "sync_outbox.peer_node_id").map_err(
+                    |_| SyncError::InvalidEventOrigin("invalid MySQL Outbox peer".into()),
+                )?;
+            let gen_val = parse_required_u64(generation, "sync_outbox.capture_generation")?;
+            if origin_str.is_empty() && peer_str.is_empty() && gen_val == 0 {
+                event.origin_node_id = None;
+            } else {
+                validate_node_id(
+                    &origin_str,
+                    "sync_outbox.origin_node_id",
+                    SyncError::InvalidEventOrigin,
+                )?;
+                validate_node_id(
+                    &peer_str,
+                    "sync_outbox.peer_node_id",
+                    SyncError::InvalidEventOrigin,
+                )?;
+                if peer_str != peer_node_id {
+                    return Err(SyncError::InvalidEventOrigin(
+                        "MySQL Outbox peer does not match the configured direction".into(),
+                    ));
+                }
+                if gen_val != scope.source_generation {
+                    return Err(SyncError::LeaseLost(
+                        "MySQL Outbox event was captured in a different generation".into(),
+                    ));
+                }
+                event.origin_node_id = Some(origin_str);
+            }
+            return Ok(event);
+        };
         let captured_peer = parse_required_utf8_string(captured_peer, "sync_outbox.peer_node_id")?;
         validate_node_id(
             &captured_peer,
@@ -595,21 +897,6 @@ impl MySql55Reader {
                 "MySQL Outbox event was captured in a different generation".into(),
             ));
         }
-        let mut event = decode_outbox_row(
-            RawOutboxRow {
-                id,
-                table_name,
-                op_type,
-                old_pk_payload,
-                new_pk_payload,
-                created_at,
-            },
-            scope.source_generation,
-            Utc.fix(),
-        )?;
-        let layout = self.row_layouts.get(&event.table_name).ok_or_else(|| {
-            SyncError::SchemaMismatch("missing capture layout for the Outbox table mapping".into())
-        })?;
         let origin = parse_required_utf8_string(origin, "sync_outbox.origin_node_id")
             .map_err(|_| SyncError::InvalidEventOrigin("invalid MySQL Outbox origin".into()))?;
         validate_node_id(
@@ -823,14 +1110,45 @@ impl MySql55Reader {
     }
 
     async fn require_generation(&self, conn: &mut impl Queryable) -> SyncResult<()> {
-        let meta =
-            read_outbox_meta_on_conn(conn, &self.schema_name, &self.outbox_meta_table).await?;
+        let meta = read_outbox_meta_on_conn(
+            conn,
+            &self.schema_name,
+            &self.outbox_meta_table,
+            self.link_scope(),
+        )
+        .await?;
         if meta.source_generation != self.source_generation {
             return Err(SyncError::LeaseLost(
                 "MySQL Outbox generation changed".into(),
             ));
         }
         Ok(())
+    }
+
+    async fn require_generation_for_scope(
+        &self,
+        conn: &mut impl Queryable,
+        scope: (&str, &str, &str),
+    ) -> SyncResult<()> {
+        let meta = read_outbox_meta_on_conn(
+            conn,
+            &self.schema_name,
+            &self.outbox_meta_table,
+            Some(scope),
+        )
+        .await?;
+        if meta.source_generation != self.source_generation {
+            return Err(SyncError::LeaseLost(
+                "MySQL Outbox generation changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn link_scope(&self) -> Option<(&str, &str, &str)> {
+        self.link_scope
+            .as_ref()
+            .map(|(p, s, t)| (p.as_str(), s.as_str(), t.as_str()))
     }
 
     /// Re-queries live `@@SESSION.max_allowed_packet` and `@@GLOBAL.max_allowed_packet` against
@@ -1013,10 +1331,29 @@ impl MySql55Reader {
     /// - Existing source rows produce `OpType::Update` (UPSERT); missing rows produce `OpType::Delete`.
     /// - Guarantees a non-empty `Vec<EventChangeMapping>` whose keys match `event.affected_keys()`.
     pub async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>> {
-        if event.origin_node_id.is_some() || self.is_bidirectional() {
+        if self.row_layouts.contains_key(&event.table_name)
+            || event.old_row_payload.is_some()
+            || event.new_row_payload.is_some()
+            || event.causality.is_some()
+        {
             return Err(SyncError::UnsupportedOperation(
                 "bidirectional row images cannot use one-way current-row resolution".into(),
             ));
+        }
+        if let Some(origin) = event.origin_node_id.as_deref() {
+            validate_node_id(
+                origin,
+                "event.origin_node_id",
+                SyncError::InvalidEventOrigin,
+            )?;
+            if let Some((_, expected_source, _)) = self.link_scope()
+                && origin != expected_source
+            {
+                return Err(SyncError::InvalidEventOrigin(format!(
+                    "one-way event {} origin {:?} does not match source node {:?}",
+                    event.event_id, origin, expected_source
+                )));
+            }
         }
         validate_event_for_resolution(event, self.source_generation)?;
 
@@ -1073,7 +1410,13 @@ impl MySql55Reader {
     /// Reads the singleton metadata row (`WHERE id = 1`) from `sync_outbox_meta`.
     pub async fn read_outbox_meta(&self) -> SyncResult<OutboxMetaRecord> {
         let mut conn = self.get_conn().await?;
-        read_outbox_meta_on_conn(&mut conn, &self.schema_name, &self.outbox_meta_table).await
+        read_outbox_meta_on_conn(
+            &mut conn,
+            &self.schema_name,
+            &self.outbox_meta_table,
+            self.link_scope(),
+        )
+        .await
     }
 
     /// Reads GAP-01 watermark state from `sync_outbox`, `sync_outbox_meta` (`WHERE id = 1`),
@@ -1084,8 +1427,13 @@ impl MySql55Reader {
 
         let mut conn = self.get_conn().await?;
 
-        let meta =
-            read_outbox_meta_on_conn(&mut conn, &self.schema_name, &self.outbox_meta_table).await?;
+        let meta = read_outbox_meta_on_conn(
+            &mut conn,
+            &self.schema_name,
+            &self.outbox_meta_table,
+            self.link_scope(),
+        )
+        .await?;
 
         let max_id_row: Option<Row> = conn
             .query_first(&max_id_sql)
@@ -1134,6 +1482,7 @@ async fn read_outbox_meta_on_conn(
     conn: &mut impl Queryable,
     schema_name: &str,
     meta_table: &str,
+    expected_scope: Option<(&str, &str, &str)>,
 ) -> SyncResult<OutboxMetaRecord> {
     let meta_sql = build_outbox_meta_sql(schema_name, meta_table)?;
     let meta_row: Option<Row> = conn.query_first(&meta_sql).await.map_err(map_mysql_error)?;
@@ -1142,11 +1491,26 @@ async fn read_outbox_meta_on_conn(
             "singleton control row (id = 1) missing from `{schema_name}`.`{meta_table}`"
         ))
     })?;
-    let mut values = extract_row_values(meta_row, 2)?;
+    let mut values = extract_row_values(meta_row, 5)?;
+    let pipeline_id = parse_required_utf8_string(values.remove(0), "sync_outbox_meta.pipeline_id")?;
+    let source_node_id =
+        parse_required_utf8_string(values.remove(0), "sync_outbox_meta.source_node_id")?;
+    let target_node_id =
+        parse_required_utf8_string(values.remove(0), "sync_outbox_meta.target_node_id")?;
+    validate_outbox_meta_binding(
+        &pipeline_id,
+        &source_node_id,
+        &target_node_id,
+        expected_scope,
+        SyncError::LeaseLost,
+    )?;
     let source_generation =
         parse_required_u64(values.remove(0), "sync_outbox_meta.source_generation")?;
     let high_water_mark = parse_required_u64(values.remove(0), "sync_outbox_meta.high_water_mark")?;
     Ok(OutboxMetaRecord {
+        pipeline_id,
+        source_node_id,
+        target_node_id,
         source_generation,
         high_water_mark,
     })
@@ -1164,6 +1528,9 @@ pub(crate) const POLL_PACKET_OVERHEAD: u64 =
     2 * MAX_PK_PAYLOAD_BYTES as u64 + 3 * 512 + 2 * 80 + 256;
 pub(crate) const POLL_IMAGE_COUNT: u64 = 4;
 
+// SPEC §20 N-4 (D-5): Decodes the frozen V1 80-byte `peer_baseline` layout
+// (`peer_generation(8B BE) || peer_version(8B BE) || mapping_fingerprint(32B) || peer_image_digest(32B)`),
+// implicitly bound to the single peer of the active link; V2 migrates to multi-peer vectors on generation switch.
 fn decode_peer_baseline(
     value: Value,
     peer_row: Value,
@@ -1171,7 +1538,9 @@ fn decode_peer_baseline(
 ) -> SyncResult<Option<(RowVersion, PeerImageEvidence)>> {
     let bytes = match value {
         Value::NULL if peer_row == Value::NULL => return Ok(None),
-        Value::Bytes(bytes) if bytes.len() == 80 => bytes,
+        Value::Bytes(bytes) if bytes.len() == super::apply_guard::PEER_BASELINE_WIRE_BYTES => {
+            bytes
+        }
         _ => {
             return Err(SyncError::PayloadVerificationFailed(
                 "invalid captured peer baseline length".into(),
@@ -1300,11 +1669,33 @@ pub fn quote_qualified_table(schema_name: &str, table_name: &str) -> SyncResult<
 /// Strictly scans `status = 0 AND next_attempt_at <= NOW() ORDER BY next_attempt_at, id LIMIT ?`
 /// without any `id > last_id` or `MAX(id)` checkpoint predicate.
 pub fn build_poll_pending_sql(schema_name: &str, outbox_table: &str) -> SyncResult<String> {
+    build_poll_pending_filtered_sql(schema_name, outbox_table, None)
+}
+
+/// Builds the parameterized `SPEC.md` §3.3 & §9.7 pending outbox poll query with an optional
+/// `AND BINARY table_name IN (?, ...)` filter (`T-1`).
+pub fn build_poll_pending_filtered_sql(
+    schema_name: &str,
+    outbox_table: &str,
+    table_filter_count: Option<usize>,
+) -> SyncResult<String> {
     let qualified = quote_qualified_table(schema_name, outbox_table)?;
+    let filter_clause = match table_filter_count {
+        Some(0) => {
+            return Err(SyncError::ConfigurationError(
+                "filtered poll SQL requires at least one table when Some".into(),
+            ));
+        }
+        Some(n) => {
+            let placeholders = vec!["?"; n].join(", ");
+            format!(" AND BINARY `table_name` IN ({placeholders})")
+        }
+        None => String::new(),
+    };
     Ok(format!(
         "SELECT `id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at` \
          FROM {qualified} \
-         WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= NOW() \
+         WHERE `status` = {OUTBOX_STATUS_PENDING} AND `next_attempt_at` <= NOW(){filter_clause} \
          ORDER BY `next_attempt_at`, `id` \
          LIMIT ?"
     ))
@@ -1322,7 +1713,8 @@ pub fn build_outbox_max_id_sql(schema_name: &str, outbox_table: &str) -> SyncRes
 pub fn build_outbox_meta_sql(schema_name: &str, meta_table: &str) -> SyncResult<String> {
     let qualified = quote_qualified_table(schema_name, meta_table)?;
     Ok(format!(
-        "SELECT `source_generation`, `high_water_mark` FROM {qualified} WHERE `id` = 1"
+        "SELECT `pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, `high_water_mark` \
+         FROM {qualified} WHERE `id` = 1"
     ))
 }
 
@@ -2724,7 +3116,18 @@ mod tests {
         let meta_sql = build_outbox_meta_sql("bifrost_src", "sync_outbox_meta").unwrap();
         assert_eq!(
             meta_sql,
-            "SELECT `source_generation`, `high_water_mark` FROM `bifrost_src`.`sync_outbox_meta` WHERE `id` = 1"
+            "SELECT `pipeline_id`, `source_node_id`, `target_node_id`, `source_generation`, `high_water_mark` FROM `bifrost_src`.`sync_outbox_meta` WHERE `id` = 1"
+        );
+
+        let filtered_sql =
+            build_poll_pending_filtered_sql("bifrost_src", "sync_outbox", Some(2)).unwrap();
+        assert_eq!(
+            filtered_sql,
+            "SELECT `id`, `table_name`, `op_type`, `old_pk_payload`, `new_pk_payload`, `created_at` \
+             FROM `bifrost_src`.`sync_outbox` \
+             WHERE `status` = 0 AND `next_attempt_at` <= NOW() AND BINARY `table_name` IN (?, ?) \
+             ORDER BY `next_attempt_at`, `id` \
+             LIMIT ?"
         );
 
         let auto_inc_sql = build_auto_increment_sql();
@@ -3581,5 +3984,105 @@ mod tests {
             reader.resolve_event(&unknown_table_event).await,
             Err(SyncError::SchemaMismatch(_))
         ));
+        // poll_pending_filtered with empty allowed_tables returns empty without DB I/O.
+        let empty = BTreeSet::new();
+        assert!(
+            reader
+                .poll_pending_filtered(10, Some(&empty))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // poll_pending_filtered with unrouted table rejects with TableNotRouted before DB I/O.
+        let unrouted = BTreeSet::from(["unrouted_tbl".to_owned()]);
+        assert!(matches!(
+            reader.poll_pending_filtered(10, Some(&unrouted)).await,
+            Err(SyncError::TableNotRouted(_))
+        ));
+    }
+
+    #[test]
+    fn decode_peer_baseline_roundtrips_frozen_80_byte_n4_layout() {
+        let table = single_pk_table();
+        let fp = MappingFingerprint([0x3C; 32]);
+        let budget = crate::core::metadata::VerifiedMysqlPacketBudget::new_for_test(
+            crate::core::metadata::MysqlPacketLimits {
+                source_max_allowed_packet: 4_194_304,
+                target_max_allowed_packet: 4_194_304,
+            },
+            crate::core::metadata::MysqlPayloadBudget {
+                encoded_row_bytes: 256,
+                trigger_intermediate_bytes: 4096,
+                outbox_packet_bytes: 8192,
+                external_read_packet_bytes: None,
+                target_write_packet_bytes: 4096,
+            },
+        )
+        .unwrap();
+        let layout = MySql55RowLayout::new(
+            &table,
+            &["id"],
+            fp,
+            crate::config::PayloadConfig::default(),
+            budget,
+        )
+        .unwrap();
+        let row = RowPayload::new(
+            fp,
+            vec![crate::core::row_payload::RowColumn {
+                type_tag: crate::core::row_payload::RowTypeTag::U64,
+                value: crate::core::row_payload::RowColumnValue::Inline(b"42".to_vec()),
+            }],
+        );
+        let row_bytes = row.encode(RowPayloadLimits::UNBOUNDED).unwrap();
+        let digest: [u8; 32] = Sha256::digest(&row_bytes).into();
+        let encoded = super::super::apply_guard::encode_peer_baseline(
+            RowVersion {
+                generation: 9,
+                version: 123,
+            },
+            fp,
+            digest,
+        );
+        let (ver, evidence) =
+            decode_peer_baseline(Value::Bytes(encoded.to_vec()), Value::Bytes(row_bytes), &layout)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            ver,
+            RowVersion {
+                generation: 9,
+                version: 123
+            }
+        );
+        assert_eq!(evidence.mapping_fingerprint, fp);
+        assert_eq!(evidence.image_digest, digest);
+        // Wrong length fails closed.
+        assert!(matches!(
+            decode_peer_baseline(Value::Bytes(vec![0; 79]), Value::NULL, &layout),
+            Err(SyncError::PayloadVerificationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn reader_config_with_table_config_uses_v2_mysql_table() {
+        let cfg: TableConfig = toml::from_str(
+            r#"
+            mysql_table = "orders_v2"
+            pg_table = "orders_pg"
+            primary_key = ["id"]
+            [columns.is_active]
+            target_type = "boolean"
+            tinyint_as_bool = true
+            "#,
+        )
+        .unwrap();
+        let reader_cfg = MySql55ReaderConfig::new("app", 1).with_table_config(&cfg);
+        assert!(
+            reader_cfg
+                .bool_columns
+                .get("orders_v2")
+                .is_some_and(|cols| cols.contains("is_active"))
+        );
     }
 }

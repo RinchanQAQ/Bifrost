@@ -2,6 +2,8 @@
 
 use std::fmt::Write;
 
+use mysql_async::{Conn, prelude::Queryable};
+
 use crate::config::{LargeColumns, PayloadConfig};
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::{
@@ -14,11 +16,18 @@ use crate::core::row_payload::{
 };
 use crate::core::traits::DdlDialect;
 
+use super::{is_valid_node_id, run, validate_link_node_ids, validate_node_id};
+
 pub const OUTBOX_TABLE: &str = "sync_outbox";
 pub const OUTBOX_META_TABLE: &str = "sync_outbox_meta";
 pub const TRIGGER_REGISTRY_TABLE: &str = "sync_trigger_registry";
 pub const CAPTURE_VERSIONS_TABLE: &str = "sync_capture_versions";
 pub const PIPELINE_STATE_TABLE: &str = "sync_pipeline_state";
+pub const OUTBOX_META_LINK_COLUMNS: &[(&str, &str)] = &[
+    ("pipeline_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+    ("source_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+    ("target_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+];
 pub const BIDIRECTIONAL_OUTBOX_COLUMNS: &[(&str, &str)] = &[
     ("origin_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
     ("peer_node_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
@@ -27,6 +36,8 @@ pub const BIDIRECTIONAL_OUTBOX_COLUMNS: &[(&str, &str)] = &[
     ("new_row_payload", "LONGBLOB NULL"),
     ("old_base_version", "BIGINT UNSIGNED NULL"),
     ("new_base_version", "BIGINT UNSIGNED NULL"),
+    // SPEC §20 N-4 (D-5): frozen 80-byte big-endian layout:
+    // peer_generation(8B BE) || peer_version(8B BE) || mapping_fingerprint(32B) || peer_image_digest(32B).
     ("old_peer_baseline", "VARBINARY(80) NULL"),
     ("new_peer_baseline", "VARBINARY(80) NULL"),
     ("old_peer_row_payload", "LONGBLOB NULL"),
@@ -206,10 +217,13 @@ impl MySql55Dialect {
             format!(
                 "CREATE TABLE IF NOT EXISTS {meta} (
    `id` TINYINT UNSIGNED NOT NULL,
+   `pipeline_id` VARCHAR(128) NOT NULL DEFAULT '',
+   `source_node_id` VARCHAR(128) NOT NULL DEFAULT '',
+   `target_node_id` VARCHAR(128) NOT NULL DEFAULT '',
    `source_generation` BIGINT UNSIGNED NOT NULL,
    `high_water_mark` BIGINT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (`id`)
-) ENGINE=InnoDB"
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
             ),
             // Each identifier key part occupies at most 256 bytes (512 bytes combined).
             format!(
@@ -232,6 +246,7 @@ impl MySql55Dialect {
    `source_generation` BIGINT UNSIGNED NOT NULL,
    `local_version` BIGINT UNSIGNED NOT NULL,
    `current_image` TINYINT UNSIGNED NOT NULL,
+   -- SPEC §20 N-4 (D-5): frozen 80-byte peer_baseline layout for V1 single-peer link.
    `peer_baseline` VARBINARY(80) NULL,
    `peer_row_payload` LONGBLOB NULL,
    PRIMARY KEY (`table_name`, `key_digest`)
@@ -250,6 +265,155 @@ impl MySql55Dialect {
             self.quote_identifier(schema)?,
             self.quote_identifier(name)?
         ))
+    }
+
+    /// Idempotently adds the N-1 link-binding columns (`pipeline_id`, `source_node_id`,
+    /// `target_node_id`) to an existing `sync_outbox_meta` table when any of them is missing.
+    pub async fn ensure_outbox_meta_link_columns(
+        &self,
+        conn: &mut Conn,
+        schema_name: &str,
+        meta_table: &str,
+    ) -> SyncResult<bool> {
+        let qualified_meta = self.qualified_name(schema_name, meta_table)?;
+        let deadline = std::time::Duration::from_secs(10);
+        let table_exists: Option<u8> = run(
+            deadline,
+            "check sync_outbox_meta existence",
+            conn.exec_first(
+                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?",
+                (schema_name, meta_table),
+            ),
+        )
+        .await?;
+        if table_exists.is_none() {
+            return Err(SyncError::SchemaMismatch(format!(
+                "missing MySQL outbox metadata table `{schema_name}`.`{meta_table}`"
+            )));
+        }
+        let existing: Vec<String> = run(
+            deadline,
+            "inspect sync_outbox_meta columns",
+            conn.exec(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?",
+                (schema_name, meta_table),
+            ),
+        )
+        .await?;
+        let missing: Vec<String> = OUTBOX_META_LINK_COLUMNS
+            .iter()
+            .filter(|(col, _)| !existing.iter().any(|found| found == col))
+            .map(|(col, ty)| format!("ADD COLUMN `{col}` {ty}"))
+            .collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        run(
+            deadline,
+            "alter sync_outbox_meta link columns",
+            conn.query_drop(format!("ALTER TABLE {qualified_meta} {}", missing.join(", "))),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Safely migrates an existing `sync_outbox_meta` table to N-1 by adding any missing
+    /// link-binding columns and backfilling an uninitialized singleton row (`id = 1`) whose
+    /// `pipeline_id`, `source_node_id`, and `target_node_id` are all empty.
+    ///
+    /// Already-canonical rows matching the supplied binding are a no-op; any partially filled or
+    /// mismatched binding fails closed with [`SyncError::ConfigurationError`].
+    pub async fn backfill_outbox_meta_binding(
+        &self,
+        conn: &mut Conn,
+        schema_name: &str,
+        meta_table: &str,
+        pipeline_id: &str,
+        source_node_id: &str,
+        target_node_id: &str,
+    ) -> SyncResult<()> {
+        validate_node_id(pipeline_id, "pipeline_id", SyncError::ConfigurationError)?;
+        validate_link_node_ids(source_node_id, target_node_id, SyncError::ConfigurationError)?;
+        self.ensure_outbox_meta_link_columns(conn, schema_name, meta_table)
+            .await?;
+
+        let qualified_meta = self.qualified_name(schema_name, meta_table)?;
+        let deadline = std::time::Duration::from_secs(10);
+        run(
+            deadline,
+            "start sync_outbox_meta backfill tx",
+            conn.query_drop("START TRANSACTION"),
+        )
+        .await?;
+
+        let tx_res: SyncResult<()> = async {
+            let row: Option<(String, String, String)> = run(
+                deadline,
+                "lock sync_outbox_meta for N-1 backfill",
+                conn.query_first(format!(
+                    "SELECT `pipeline_id`, `source_node_id`, `target_node_id` \
+                     FROM {qualified_meta} WHERE `id` = 1 FOR UPDATE"
+                )),
+            )
+            .await?;
+            let Some((existing_pipeline, existing_source, existing_target)) = row else {
+                return Ok(());
+            };
+            if existing_pipeline.is_empty()
+                && existing_source.is_empty()
+                && existing_target.is_empty()
+            {
+                run(
+                    deadline,
+                    "backfill sync_outbox_meta link binding",
+                    conn.exec_drop(
+                        format!(
+                            "UPDATE {qualified_meta} \
+                             SET `pipeline_id` = ?, `source_node_id` = ?, `target_node_id` = ? \
+                             WHERE `id` = 1"
+                        ),
+                        (pipeline_id, source_node_id, target_node_id),
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+            if is_valid_node_id(&existing_pipeline)
+                && is_valid_node_id(&existing_source)
+                && is_valid_node_id(&existing_target)
+                && existing_pipeline == pipeline_id
+                && existing_source == source_node_id
+                && existing_target == target_node_id
+            {
+                return Ok(());
+            }
+            Err(SyncError::ConfigurationError(format!(
+                "sync_outbox_meta singleton binding mismatch: expected ({pipeline_id:?}, {source_node_id:?}, {target_node_id:?}), found ({existing_pipeline:?}, {existing_source:?}, {existing_target:?})"
+            )))
+        }
+        .await;
+
+        match tx_res {
+            Ok(()) => {
+                run(
+                    deadline,
+                    "commit sync_outbox_meta backfill tx",
+                    conn.query_drop("COMMIT"),
+                )
+                .await
+            }
+            Err(err) => {
+                let _ = run(
+                    deadline,
+                    "rollback sync_outbox_meta backfill tx",
+                    conn.query_drop("ROLLBACK"),
+                )
+                .await;
+                Err(err)
+            }
+        }
     }
 
     /// SQL expression for a single or composite primary key, supplied in key order.
@@ -453,6 +617,9 @@ mod tests {
         assert!(ddl[0].contains("`new_pk_payload` MEDIUMBLOB NULL"));
         assert!(ddl[0].contains("(`status`, `next_attempt_at`, `id`)"));
         assert!(ddl[0].contains("(`status`, `acked_at`)"));
+        assert!(ddl[1].contains("`pipeline_id` VARCHAR(128) NOT NULL DEFAULT ''"));
+        assert!(ddl[1].contains("`source_node_id` VARCHAR(128) NOT NULL DEFAULT ''"));
+        assert!(ddl[1].contains("`target_node_id` VARCHAR(128) NOT NULL DEFAULT ''"));
         assert!(ddl[1].contains("`source_generation` BIGINT UNSIGNED NOT NULL"));
         assert!(ddl[1].contains("`high_water_mark` BIGINT UNSIGNED NOT NULL DEFAULT 0"));
         assert_eq!(ddl[2].matches("VARBINARY(256)").count(), 2);

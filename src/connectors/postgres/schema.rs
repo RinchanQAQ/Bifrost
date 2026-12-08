@@ -52,6 +52,26 @@ pub(crate) fn validate_node_id_lease(node_id: &str, field: &str) -> SyncResult<(
     Ok(())
 }
 
+/// Validates a SPEC §4.2 / §20 N-1 scope identifier (`pipeline_id`, `source_node_id`, `target_node_id`):
+/// non-empty trimmed UTF-8 <= 128 bytes without NUL bytes.
+pub(crate) fn validate_scope_id_lease(id: &str, field: &str) -> SyncResult<()> {
+    if !is_valid_node_id(id) {
+        return Err(SyncError::LeaseLost(format!(
+            "invalid {field}: identifier must be non-empty UTF-8 <= {MAX_NODE_ID_BYTES} bytes without NUL or surrounding whitespace (got {id:?})"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_scope_id_config(id: &str, field: &str) -> SyncResult<()> {
+    if !is_valid_node_id(id) {
+        return Err(SyncError::ConfigurationError(format!(
+            "invalid {field}: identifier must be non-empty UTF-8 <= {MAX_NODE_ID_BYTES} bytes without NUL or surrounding whitespace (got {id:?})"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_node_id_origin(node_id: &str, field: &str) -> SyncResult<()> {
     if !is_valid_node_id(node_id) {
         return Err(SyncError::InvalidEventOrigin(format!(
@@ -239,14 +259,19 @@ impl PostgresSystemSchema {
                 "CREATE INDEX IF NOT EXISTS \"idx_sync_outbox_acked\" \
                  ON {outbox} (\"status\", \"acked_at\")"
             ),
-            // 6. PostgreSQL outbox singleton generation & high-water-mark metadata.
+            // 6. PostgreSQL outbox singleton generation, N-1 link binding, & high-water-mark metadata.
             format!(
                 "CREATE TABLE IF NOT EXISTS {outbox_meta} (
                     \"id\" SMALLINT PRIMARY KEY CHECK (\"id\" = 1),
                     \"source_generation\" NUMERIC(20, 0) NOT NULL CHECK (\"source_generation\" > 0 AND \"source_generation\" <= {U64_MAX_STR}),
-                    \"high_water_mark\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"high_water_mark\" >= 0 AND \"high_water_mark\" <= {U64_MAX_STR})
+                    \"high_water_mark\" NUMERIC(20, 0) NOT NULL DEFAULT 0 CHECK (\"high_water_mark\" >= 0 AND \"high_water_mark\" <= {U64_MAX_STR}),
+                    \"pipeline_id\" TEXT NOT NULL DEFAULT '',
+                    \"source_node_id\" TEXT NOT NULL DEFAULT '',
+                    \"target_node_id\" TEXT NOT NULL DEFAULT ''
                 )"
             ),
+            // Safe idempotent migration for pre-existing sync_outbox_meta tables missing N-1 binding columns.
+            self.migrate_outbox_meta_columns_sql(schema_name)?,
             // 7. PostgreSQL trigger ownership fingerprint registry.
             format!(
                 "CREATE TABLE IF NOT EXISTS {trigger_registry} (
@@ -292,6 +317,18 @@ impl PostgresSystemSchema {
                  ON {conflict_audit} (\"pipeline_id\", \"audit_state\", \"updated_at\")"
             ),
         ])
+    }
+
+    /// Generates safe idempotent `ALTER TABLE` SQL adding the SPEC §20 N-1 binding columns
+    /// (`pipeline_id`, `source_node_id`, `target_node_id`) to a pre-existing `sync_outbox_meta` table.
+    pub fn migrate_outbox_meta_columns_sql(&self, schema_name: &str) -> SyncResult<String> {
+        let outbox_meta = quote_qualified_pg_table(schema_name, OUTBOX_META_TABLE)?;
+        Ok(format!(
+            "ALTER TABLE IF EXISTS {outbox_meta}
+                ADD COLUMN IF NOT EXISTS \"pipeline_id\" TEXT NOT NULL DEFAULT '',
+                ADD COLUMN IF NOT EXISTS \"source_node_id\" TEXT NOT NULL DEFAULT '',
+                ADD COLUMN IF NOT EXISTS \"target_node_id\" TEXT NOT NULL DEFAULT ''"
+        ))
     }
 
     /// Generates target-only base DDL statements (`sync_applied_events`, `sync_pipeline_state`,
@@ -547,6 +584,9 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
             col("id", "smallint", true),
             col("source_generation", "numeric(20,0)", true),
             col("high_water_mark", "numeric(20,0)", true),
+            col("pipeline_id", "text", true),
+            col("source_node_id", "text", true),
+            col("target_node_id", "text", true),
         ],
         primary_key: &["id"],
         required_checks: &[
@@ -655,6 +695,90 @@ impl PgSchemaManager {
         )
         .await?;
         verify_system_tables_on_client(&conn, deadline, self.managed_schema()).await
+    }
+
+    /// Safely adds N-1 `sync_outbox_meta` binding columns (`pipeline_id`, `source_node_id`,
+    /// `target_node_id`) on a pre-existing managed schema (idempotent).
+    pub async fn ensure_outbox_meta_columns(&self) -> SyncResult<()> {
+        let sql = PostgresSystemSchema.migrate_outbox_meta_columns_sql(self.managed_schema())?;
+        let conn = self.pool.connect_install().await?;
+        let deadline = conn.query_timeout();
+        run_pg(
+            deadline,
+            "migrate PostgreSQL sync_outbox_meta binding columns",
+            conn.batch_execute(&sql),
+        )
+        .await
+    }
+
+    /// Seeds or verifies the singleton `sync_outbox_meta` (`id = 1`) binding row.
+    /// Inserts the row if absent; fails closed if an existing row has empty or mismatched
+    /// `(pipeline_id, source_node_id, target_node_id, source_generation)`.
+    pub async fn ensure_outbox_meta_row(
+        &self,
+        pipeline_id: &str,
+        source_node_id: &str,
+        target_node_id: &str,
+        source_generation: u64,
+    ) -> SyncResult<()> {
+        validate_scope_id_config(pipeline_id, "sync_outbox_meta.pipeline_id")?;
+        validate_node_id_config(source_node_id, "sync_outbox_meta.source_node_id")?;
+        validate_node_id_config(target_node_id, "sync_outbox_meta.target_node_id")?;
+        if source_node_id == target_node_id || source_generation == 0 {
+            return Err(SyncError::ConfigurationError(
+                "sync_outbox_meta requires distinct source/target node IDs and active generation > 0"
+                    .into(),
+            ));
+        }
+        let meta = quote_qualified_pg_table(self.managed_schema(), OUTBOX_META_TABLE)?;
+        let client = self.pool.get_client_with_reconnect().await?;
+        let deadline = self.pool.query_timeout();
+        let gen_dec = rust_decimal::Decimal::from(source_generation);
+        run_pg(
+            deadline,
+            "seed PostgreSQL sync_outbox_meta binding row",
+            client.execute(
+                &format!(
+                    "INSERT INTO {meta} (\"id\", \"source_generation\", \"high_water_mark\", \"pipeline_id\", \"source_node_id\", \"target_node_id\")
+                     VALUES (1, $1, 0, $2, $3, $4)
+                     ON CONFLICT (\"id\") DO NOTHING"
+                ),
+                &[&gen_dec, &pipeline_id, &source_node_id, &target_node_id],
+            ),
+        )
+        .await?;
+        let row = run_pg(
+            deadline,
+            "verify PostgreSQL sync_outbox_meta binding row",
+            client.query_opt(
+                &format!(
+                    "SELECT \"source_generation\"::text, \"pipeline_id\", \"source_node_id\", \"target_node_id\"
+                     FROM {meta} WHERE \"id\" = 1"
+                ),
+                &[],
+            ),
+        )
+        .await?
+        .ok_or_else(|| {
+            SyncError::LeaseLost("sync_outbox_meta singleton row (id = 1) is missing".into())
+        })?;
+        let live_gen = parse_u64_numeric(row.get::<_, String>(0).as_str(), "source_generation")?;
+        let live_pipe: &str = row.get(1);
+        let live_src: &str = row.get(2);
+        let live_tgt: &str = row.get(3);
+        validate_scope_id_lease(live_pipe, "sync_outbox_meta.pipeline_id")?;
+        validate_node_id_lease(live_src, "sync_outbox_meta.source_node_id")?;
+        validate_node_id_lease(live_tgt, "sync_outbox_meta.target_node_id")?;
+        if live_gen != source_generation
+            || live_pipe != pipeline_id
+            || live_src != source_node_id
+            || live_tgt != target_node_id
+        {
+            return Err(SyncError::LeaseLost(format!(
+                "sync_outbox_meta binding mismatch: expected ({pipeline_id:?}, {source_node_id:?} -> {target_node_id:?}, gen={source_generation}), observed ({live_pipe:?}, {live_src:?} -> {live_tgt:?}, gen={live_gen})"
+            )));
+        }
+        Ok(())
     }
 
     /// Verifies that all 8 managed system tables already match exact expected columns, types,
@@ -1158,7 +1282,27 @@ mod tests {
         assert!(joined.contains("\"lease_epoch\" BIGINT NOT NULL DEFAULT 0"));
         assert!(joined.contains("\"resolution_id\" BYTEA NOT NULL"));
         assert!(joined.contains("\"redacted_pk_id\" BYTEA NOT NULL"));
+        assert!(joined.contains("\"pipeline_id\" TEXT NOT NULL DEFAULT ''"));
+        assert!(joined.contains("\"source_node_id\" TEXT NOT NULL DEFAULT ''"));
+        assert!(joined.contains("\"target_node_id\" TEXT NOT NULL DEFAULT ''"));
+        assert!(joined.contains("ALTER TABLE IF EXISTS \"mirror\".\"sync_outbox_meta\""));
         assert!(!joined.contains("BIGSERIAL"));
+        let outbox_meta_spec = EXPECTED_SYSTEM_TABLES
+            .iter()
+            .find(|s| s.name == OUTBOX_META_TABLE)
+            .expect("sync_outbox_meta spec");
+        let meta_cols: Vec<&str> = outbox_meta_spec.columns.iter().map(|c| c.name).collect();
+        assert_eq!(
+            meta_cols,
+            [
+                "id",
+                "source_generation",
+                "high_water_mark",
+                "pipeline_id",
+                "source_node_id",
+                "target_node_id"
+            ]
+        );
         let pipeline_spec = EXPECTED_SYSTEM_TABLES
             .iter()
             .find(|s| s.name == PIPELINE_STATE_TABLE)

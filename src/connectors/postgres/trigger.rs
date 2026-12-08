@@ -1,5 +1,6 @@
 //! Transactional PostgreSQL row capture and trigger ownership verification.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use tokio_postgres::Transaction;
 
 use crate::core::conflict::PeerImageEvidence;
 use crate::core::errors::{SyncError, SyncResult};
-use crate::core::models::{MAX_PK_CONTENT_BYTES, PK_PAYLOAD_VERSION};
+use crate::core::models::{MAX_PK_CONTENT_BYTES, PK_PAYLOAD_VERSION, TableCaptureMode};
 use crate::core::row_payload::{EXTERNAL_DIGEST_BYTES, ROW_PAYLOAD_VERSION, RowTypeTag};
 
 use super::PostgresConnector;
@@ -18,7 +19,7 @@ use super::outbox::{
 use super::pool::run_pg;
 use super::schema::{
     OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, TRIGGER_REGISTRY_TABLE,
-    quote_pg_identifier, quote_qualified_pg_table,
+    quote_pg_identifier, quote_qualified_pg_table, validate_node_id_lease, validate_scope_id_lease,
 };
 
 const TRIGGER_NAME: &str = "bifrost_capture_v1";
@@ -30,6 +31,42 @@ pub enum PgTriggerStatus {
     Absent,
     Installed,
     Conflict(String),
+}
+
+/// A managed capture trigger entry observed in `sync_trigger_registry` and/or `pg_trigger`
+/// (`SPEC.md` §7.3, §8.5, §20 T-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgManagedTriggerEntry {
+    pub trigger_schema: String,
+    pub table_schema: String,
+    pub table_name: String,
+    pub trigger_name: String,
+    pub function_schema: String,
+    pub function_name: String,
+    pub in_registry: bool,
+    pub in_catalog: bool,
+}
+
+/// Capture-set inspection report detailing expected table statuses, missing expected triggers,
+/// conflicts, and any residual managed triggers on unselected tables (`SPEC.md` §9.7, §20 T-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgCaptureSetInspection {
+    pub expected: BTreeMap<(String, String), PgTriggerStatus>,
+    pub missing_expected: Vec<(String, String)>,
+    pub conflicts: BTreeMap<(String, String), String>,
+    pub residual_managed: Vec<PgManagedTriggerEntry>,
+}
+
+impl PgCaptureSetInspection {
+    pub fn is_clean(&self) -> bool {
+        self.missing_expected.is_empty()
+            && self.conflicts.is_empty()
+            && self.residual_managed.is_empty()
+            && self
+                .expected
+                .values()
+                .all(|status| *status == PgTriggerStatus::Installed)
+    }
 }
 
 #[derive(Clone)]
@@ -112,6 +149,309 @@ impl PgTriggerManager {
         }
     }
 
+    /// Inspects the expected capture set alongside `sync_trigger_registry` and `pg_trigger`,
+    /// reporting missing expected triggers, conflicts, and residual managed triggers on unselected
+    /// tables (`SPEC.md` §7.3, §8.5, §9.7, §20 T-3).
+    pub async fn inspect_capture_set(
+        &self,
+        tables: &[PgCaptureTable],
+    ) -> SyncResult<PgCaptureSetInspection> {
+        validate_capture_set_tables(tables)?;
+        let mut connection = self.connector.connect_install().await?;
+        let timeout = connection.query_timeout();
+        let tx = run_pg(
+            timeout,
+            "start capture-set inspection",
+            connection.transaction(),
+        )
+        .await?;
+        let inspection = self.inspect_capture_set_in_tx(&tx, timeout, tables).await?;
+        run_pg(timeout, "finish capture-set inspection", tx.commit()).await?;
+        Ok(inspection)
+    }
+
+    /// Verifies that every expected table has an owned, matching capture trigger and NO residual
+    /// managed triggers remain on unselected tables (`SPEC.md` §2.4 #6, §7.3, §20 T-3).
+    /// Never auto-drops residual triggers.
+    pub async fn verify_capture_set(
+        &self,
+        tables: &[PgCaptureTable],
+    ) -> SyncResult<Vec<PgVerifiedCapture>> {
+        validate_capture_set_tables(tables)?;
+        let mut connection = self.connector.connect_install().await?;
+        let timeout = connection.query_timeout();
+        let tx = run_pg(
+            timeout,
+            "start capture-set verification",
+            connection.transaction(),
+        )
+        .await?;
+        let inspection = self.inspect_capture_set_in_tx(&tx, timeout, tables).await?;
+        ensure_capture_set_clean(&inspection)?;
+        let managed_schema = self.connector.pool().managed_schema();
+        for table in tables {
+            let spec = CaptureSpec::load(
+                &tx,
+                timeout,
+                managed_schema,
+                &self.scope,
+                table,
+                &self.apply_role,
+                CaptureLock::Read,
+            )
+            .await?;
+            spec.verify_existing_rows(&tx, timeout).await?;
+        }
+        run_pg(timeout, "commit capture-set verification", tx.commit()).await?;
+        Ok(tables
+            .iter()
+            .map(|table| PgVerifiedCapture {
+                table: table.clone(),
+                scope: self.scope.clone(),
+                managed_schema: managed_schema.to_owned(),
+                apply_role: self.apply_role.clone(),
+            })
+            .collect())
+    }
+
+    /// Installs capture triggers strictly for the selected `tables` (each with its own
+    /// `TableCaptureMode`), preserving business trigger conflict protection and NEVER
+    /// auto-dropping residual managed triggers on unselected tables (`SPEC.md` §7.3, §20 T-3).
+    pub async fn install_capture_set(
+        &self,
+        tables: &[PgCaptureTable],
+    ) -> SyncResult<Vec<PgVerifiedCapture>> {
+        validate_capture_set_tables(tables)?;
+        if tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut connection = self.connector.connect_install().await?;
+        let timeout = connection.query_timeout();
+        let tx = run_pg(
+            timeout,
+            "start capture-set installation",
+            connection.transaction(),
+        )
+        .await?;
+        let managed_schema = self.connector.pool().managed_schema();
+        let mut verified = Vec::with_capacity(tables.len());
+        for table in tables {
+            let spec = CaptureSpec::load(
+                &tx,
+                timeout,
+                managed_schema,
+                &self.scope,
+                table,
+                &self.apply_role,
+                CaptureLock::Maintenance,
+            )
+            .await?;
+            let state = spec.inspect(&tx, timeout).await?;
+            match &state {
+                PgTriggerStatus::Absent => {
+                    spec.verify_existing_rows(&tx, timeout).await?;
+                    spec.install(&tx, timeout).await?;
+                    let post = spec.inspect(&tx, timeout).await?;
+                    require_installed(post)?;
+                    spec.verify_owner(&tx, timeout).await?;
+                }
+                PgTriggerStatus::Installed => {
+                    spec.verify_existing_rows(&tx, timeout).await?;
+                    spec.verify_owner(&tx, timeout).await?;
+                }
+                PgTriggerStatus::Conflict(reason) => {
+                    return Err(SyncError::SchemaMismatch(reason.clone()));
+                }
+            }
+            verified.push(PgVerifiedCapture {
+                table: table.clone(),
+                scope: self.scope.clone(),
+                managed_schema: managed_schema.to_owned(),
+                apply_role: self.apply_role.clone(),
+            });
+        }
+        run_pg(timeout, "commit capture-set installation", tx.commit()).await?;
+        Ok(verified)
+    }
+
+    /// Uninstalls verified managed capture triggers strictly for the specified `tables`
+    /// (`SPEC.md` §7.3, §9.7, §20 T-3). Never drops unverified or business triggers.
+    pub async fn uninstall_capture_set(&self, tables: &[PgCaptureTable]) -> SyncResult<()> {
+        validate_capture_set_tables(tables)?;
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connector.connect_install().await?;
+        let timeout = connection.query_timeout();
+        let tx = run_pg(
+            timeout,
+            "start capture-set uninstallation",
+            connection.transaction(),
+        )
+        .await?;
+        let managed_schema = self.connector.pool().managed_schema();
+        for table in tables {
+            let spec = CaptureSpec::load(
+                &tx,
+                timeout,
+                managed_schema,
+                &self.scope,
+                table,
+                &self.apply_role,
+                CaptureLock::Maintenance,
+            )
+            .await?;
+            match spec.inspect(&tx, timeout).await? {
+                PgTriggerStatus::Absent => {}
+                PgTriggerStatus::Installed => {
+                    spec.uninstall(&tx, timeout).await?;
+                }
+                PgTriggerStatus::Conflict(reason) => {
+                    return Err(SyncError::SchemaMismatch(reason));
+                }
+            }
+        }
+        run_pg(timeout, "commit capture-set uninstallation", tx.commit()).await?;
+        Ok(())
+    }
+
+    async fn inspect_capture_set_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        timeout: Duration,
+        tables: &[PgCaptureTable],
+    ) -> SyncResult<PgCaptureSetInspection> {
+        let managed_schema = self.connector.pool().managed_schema();
+        let registry = quote_qualified_pg_table(managed_schema, TRIGGER_REGISTRY_TABLE)?;
+        run_pg(
+            timeout,
+            "lock trigger registry for capture-set inspection",
+            tx.batch_execute(&format!(
+                "SET LOCAL search_path = pg_catalog, pg_temp;
+                 LOCK TABLE ONLY {registry} IN ACCESS SHARE MODE"
+            )),
+        )
+        .await?;
+
+        let mut expected = BTreeMap::new();
+        let mut missing_expected = Vec::new();
+        let mut conflicts = BTreeMap::new();
+        let mut expected_keys = BTreeSet::new();
+        for table in tables {
+            let key = (table.schema.clone(), table.table.clone());
+            expected_keys.insert(key.clone());
+            let spec = CaptureSpec::load(
+                tx,
+                timeout,
+                managed_schema,
+                &self.scope,
+                table,
+                &self.apply_role,
+                CaptureLock::Read,
+            )
+            .await?;
+            let status = spec.inspect(tx, timeout).await?;
+            match &status {
+                PgTriggerStatus::Absent => missing_expected.push(key.clone()),
+                PgTriggerStatus::Conflict(reason) => {
+                    conflicts.insert(key.clone(), reason.clone());
+                }
+                PgTriggerStatus::Installed => {}
+            }
+            expected.insert(key, status);
+        }
+
+        let reg_rows = run_pg(
+            timeout,
+            "list registered PostgreSQL managed capture triggers",
+            tx.query(
+                &format!(
+                    "SELECT trigger_schema, table_schema, table_name, trigger_name, function_schema, function_name
+                     FROM {registry}
+                     ORDER BY table_schema, table_name, trigger_name"
+                ),
+                &[],
+            ),
+        )
+        .await?;
+        let cat_rows = run_pg(
+            timeout,
+            "list catalog PostgreSQL managed capture triggers",
+            tx.query(
+                "SELECT n.nspname AS table_schema, c.relname AS table_name, t.tgname,
+                        pn.nspname AS function_schema, p.proname AS function_name
+                 FROM pg_trigger t
+                 JOIN pg_class c ON c.oid = t.tgrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_proc p ON p.oid = t.tgfoid
+                 JOIN pg_namespace pn ON pn.oid = p.pronamespace
+                 WHERE NOT t.tgisinternal
+                   AND (t.tgname = $1 OR (pn.nspname = $2 AND p.proname LIKE 'bifrost\\_capture\\_%' ESCAPE '\\'))
+                 ORDER BY n.nspname, c.relname, t.tgname",
+                &[&TRIGGER_NAME, &managed_schema],
+            ),
+        )
+        .await?;
+
+        let mut merged: BTreeMap<(String, String, String), PgManagedTriggerEntry> = BTreeMap::new();
+        for row in reg_rows {
+            let trigger_schema: String = row.get(0);
+            let table_schema: String = row.get(1);
+            let table_name: String = row.get(2);
+            let trigger_name: String = row.get(3);
+            let function_schema: String = row.get(4);
+            let function_name: String = row.get(5);
+            if expected_keys.contains(&(table_schema.clone(), table_name.clone())) {
+                continue;
+            }
+            merged.insert(
+                (table_schema.clone(), table_name.clone(), trigger_name.clone()),
+                PgManagedTriggerEntry {
+                    trigger_schema,
+                    table_schema,
+                    table_name,
+                    trigger_name,
+                    function_schema,
+                    function_name,
+                    in_registry: true,
+                    in_catalog: false,
+                },
+            );
+        }
+        for row in cat_rows {
+            let table_schema: String = row.get(0);
+            let table_name: String = row.get(1);
+            let trigger_name: String = row.get(2);
+            let function_schema: String = row.get(3);
+            let function_name: String = row.get(4);
+            if expected_keys.contains(&(table_schema.clone(), table_name.clone())) {
+                continue;
+            }
+            merged
+                .entry((table_schema.clone(), table_name.clone(), trigger_name.clone()))
+                .and_modify(|entry| {
+                    entry.in_catalog = true;
+                })
+                .or_insert_with(|| PgManagedTriggerEntry {
+                    trigger_schema: table_schema.clone(),
+                    table_schema,
+                    table_name,
+                    trigger_name,
+                    function_schema,
+                    function_name,
+                    in_registry: false,
+                    in_catalog: true,
+                });
+        }
+
+        Ok(PgCaptureSetInspection {
+            expected,
+            missing_expected,
+            conflicts,
+            residual_managed: merged.into_values().collect(),
+        })
+    }
+
     fn verified_capture(
         &self,
         table: &PgCaptureTable,
@@ -188,6 +528,58 @@ fn require_installed(status: PgTriggerStatus) -> SyncResult<()> {
         )),
         PgTriggerStatus::Conflict(reason) => Err(SyncError::SchemaMismatch(reason)),
     }
+}
+
+fn validate_capture_set_tables(tables: &[PgCaptureTable]) -> SyncResult<()> {
+    let mut physical = BTreeSet::new();
+    let mut mappings = BTreeSet::new();
+    for table in tables {
+        table.validate()?;
+        if !physical.insert((table.schema.as_str(), table.table.as_str())) {
+            return Err(SyncError::ConfigurationError(format!(
+                "duplicate table {}.{} in capture set",
+                table.schema, table.table
+            )));
+        }
+        if !mappings.insert(table.mapping_name.as_str()) {
+            return Err(SyncError::ConfigurationError(format!(
+                "duplicate mapping_name {:?} in capture set",
+                table.mapping_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_capture_set_clean(inspection: &PgCaptureSetInspection) -> SyncResult<()> {
+    if !inspection.residual_managed.is_empty() {
+        let residual: Vec<String> = inspection
+            .residual_managed
+            .iter()
+            .map(|r| format!("{}.{} ({})", r.table_schema, r.table_name, r.trigger_name))
+            .collect();
+        return Err(SyncError::SchemaMismatch(format!(
+            "residual managed PostgreSQL capture trigger(s) found for unselected table(s): {}",
+            residual.join(", ")
+        )));
+    }
+    if !inspection.missing_expected.is_empty() {
+        let missing: Vec<String> = inspection
+            .missing_expected
+            .iter()
+            .map(|(s, t)| format!("{s}.{t}"))
+            .collect();
+        return Err(SyncError::SchemaMismatch(format!(
+            "missing expected PostgreSQL capture trigger(s): {}",
+            missing.join(", ")
+        )));
+    }
+    if let Some(((s, t), reason)) = inspection.conflicts.iter().next() {
+        return Err(SyncError::SchemaMismatch(format!(
+            "capture trigger conflict on {s}.{t}: {reason}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +822,10 @@ impl<'a> CaptureSpec<'a> {
             .iter()
             .map(|column| (&column.name, column.wire_type as u8))
             .collect::<Vec<_>>();
+        let capture_mode_tag = match self.table.capture_mode {
+            TableCaptureMode::OneWay => 0_u8,
+            TableCaptureMode::Bidirectional => 1_u8,
+        };
         let layout = serde_json::to_vec(&(
             &self.table.schema,
             &self.table.table,
@@ -437,6 +833,7 @@ impl<'a> CaptureSpec<'a> {
             columns,
             self.table.fingerprint.0,
             self.table.external_threshold,
+            capture_mode_tag,
         ))
         .map_err(|error| SyncError::SerializationError(error.into()))?;
         Ok(Sha256::digest(layout).into())
@@ -584,8 +981,6 @@ impl<'a> CaptureSpec<'a> {
 
     fn body(&self) -> SyncResult<String> {
         self.scope.validate()?;
-        let old = encode_row(self.table, "OLD", "before")?;
-        let new = encode_row(self.table, "NEW", "after")?;
         let outbox = quote_qualified_pg_table(self.managed_schema, OUTBOX_TABLE)?;
         let meta = quote_qualified_pg_table(self.managed_schema, OUTBOX_META_TABLE)?;
         let state = quote_qualified_pg_table(self.managed_schema, ROW_STATE_TABLE)?;
@@ -594,127 +989,219 @@ impl<'a> CaptureSpec<'a> {
         let local = text_literal(&self.scope.source_node_id);
         let peer = text_literal(&self.scope.peer_node_id);
         let pipeline = text_literal(&self.scope.pipeline_id);
+        // Align OutboxEvent.table_name with RoutedTableSpec::physical_source_table (SPEC §9.7, §20 T-1/T-2),
+        // while keeping mapping_name as the logical state key for sync_pg_row_state.
+        let outbox_table_name = text_literal(&self.table.table);
         let table_name = text_literal(&self.table.mapping_name);
         let role = text_literal(self.apply_role);
         let role_oid = self.apply_role_oid;
         let relation_oid = self.relation_oid;
         let generation = self.scope.source_generation;
-        let fingerprint = byte_literal(&self.table.fingerprint.0);
-        let absent = byte_literal(&PeerImageEvidence::absent_digest());
-        Ok(format!(
-            r#"DECLARE
-                before_pk bytea; after_pk bytea; before_row bytea; after_row bytea;
-                before_base bigint; after_base bigint;
-                before_peer bytea; after_peer bytea;
-                before_peer_row bytea; after_peer_row bytea;
-                encoded_value bytea; row_piece bytea; key_bytes bytea;
-                previous_version bigint; snapshot_baseline bytea; snapshot_row bytea;
-                event_id bigint; active_generation numeric; captured_at timestamptz;
-                capture_origin text := {local};
-                should_capture boolean := true;
-                login_oid oid := to_regrole(quote_ident(session_user))::oid;
-                apply_login boolean := false;
-            BEGIN
-                IF TG_RELID <> {relation_oid}::oid OR TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' THEN
-                    RAISE EXCEPTION 'Bifrost trigger invoked outside its registered relation';
-                END IF;
-                SELECT m.source_generation INTO active_generation
-                FROM {meta} m JOIN {owner} o ON o.id = m.id
-                WHERE m.id = 1 AND m.source_generation = o.source_generation
-                  AND o.pipeline_id = {pipeline} AND o.source_node_id = {local} AND o.peer_node_id = {peer}
-                FOR SHARE OF m, o;
-                IF active_generation IS DISTINCT FROM {generation}::numeric THEN
-                    RAISE EXCEPTION 'Bifrost capture generation changed';
-                END IF;
-                IF login_oid = {role_oid}::oid OR session_user::text COLLATE "C" = ({role}) COLLATE "C" THEN
-                    apply_login := true;
-                    IF login_oid IS DISTINCT FROM {role_oid}::oid
-                       OR session_user::text COLLATE "C" IS DISTINCT FROM ({role}) COLLATE "C"
-                       OR current_setting('bifrost.origin_node_id', true) COLLATE "C"
-                          IS DISTINCT FROM ({peer}) COLLATE "C"
-                       OR current_setting('bifrost.apply_txid', true)
-                          IS DISTINCT FROM pg_current_xact_id_if_assigned()::text
-                       OR pg_current_xact_id_if_assigned() IS NULL OR pg_trigger_depth() <> 1
-                       OR current_setting('bifrost.apply_relation_oid', true) IS DISTINCT FROM TG_RELID::text
-                       OR current_setting('bifrost.apply_op', true) IS DISTINCT FROM TG_OP THEN
-                        RAISE EXCEPTION 'Bifrost sync login lacks valid transaction origin';
-                    END IF;
-                    PERFORM 1 FROM {inbound} f
-                    WHERE f.pipeline_id = {pipeline} AND f.source_node_id = {peer}
-                      AND f.target_node_id = {local} AND f.source_generation > 0
-                      AND f.source_generation::text = current_setting('bifrost.apply_generation', true)
-                      AND f.lease_epoch > 0 AND f.lease_epoch::text = current_setting('bifrost.apply_epoch', true)
-                      AND f.holder_id <> '' AND f.holder_id = current_setting('bifrost.apply_holder_id', true)
-                    FOR SHARE;
-                    IF NOT FOUND THEN
-                        RAISE EXCEPTION 'Bifrost sync login lacks the current incoming fence';
-                    END IF;
-                    IF EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = TG_RELID
-                               AND NOT t.tgisinternal AND t.tgtype::int & 1 = 0) THEN
-                        RAISE EXCEPTION 'Bifrost inbound apply found an unmanaged statement trigger';
-                    END IF;
-                    capture_origin := {peer};
-                    should_capture := current_setting('bifrost.applying', true) IS DISTINCT FROM 'on';
-                END IF;
-                IF TG_OP <> 'INSERT' THEN {old} END IF;
-                IF TG_OP <> 'DELETE' THEN {new} END IF;
 
-                IF apply_login AND (
-                    current_setting('bifrost.apply_old_pk', true) IS DISTINCT FROM coalesce(encode(before_pk, 'hex'), '')
-                    OR current_setting('bifrost.apply_new_pk', true) IS DISTINCT FROM coalesce(encode(after_pk, 'hex'), '')
-                ) THEN
-                    RAISE EXCEPTION 'Bifrost sync login statement keys do not match the authorised event';
-                END IF;
+        match self.table.capture_mode {
+            TableCaptureMode::OneWay => {
+                let old_pk = encode_pk_only(self.table, "OLD", "before")?;
+                let new_pk = encode_pk_only(self.table, "NEW", "after")?;
+                Ok(format!(
+                    r#"DECLARE
+                        before_pk bytea; after_pk bytea;
+                        encoded_value bytea;
+                        active_generation numeric; captured_at timestamptz;
+                        capture_origin text := {local};
+                        should_capture boolean := true;
+                        login_oid oid := to_regrole(quote_ident(session_user))::oid;
+                        apply_login boolean := false;
+                    BEGIN
+                        IF TG_RELID <> {relation_oid}::oid OR TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' THEN
+                            RAISE EXCEPTION 'Bifrost trigger invoked outside its registered relation';
+                        END IF;
+                        SELECT m.source_generation INTO active_generation
+                        FROM {meta} m JOIN {owner} o ON o.id = m.id
+                        WHERE m.id = 1 AND m.source_generation = o.source_generation
+                          AND m.pipeline_id = {pipeline} AND m.source_node_id = {local} AND m.target_node_id = {peer}
+                          AND o.pipeline_id = {pipeline} AND o.source_node_id = {local} AND o.peer_node_id = {peer}
+                        FOR SHARE OF m, o;
+                        IF active_generation IS DISTINCT FROM {generation}::numeric THEN
+                            RAISE EXCEPTION 'Bifrost capture generation changed';
+                        END IF;
+                        IF login_oid = {role_oid}::oid OR session_user::text COLLATE "C" = ({role}) COLLATE "C" THEN
+                            apply_login := true;
+                            IF login_oid IS DISTINCT FROM {role_oid}::oid
+                               OR session_user::text COLLATE "C" IS DISTINCT FROM ({role}) COLLATE "C"
+                               OR current_setting('bifrost.origin_node_id', true) COLLATE "C"
+                                  IS DISTINCT FROM ({peer}) COLLATE "C"
+                               OR current_setting('bifrost.apply_txid', true)
+                                  IS DISTINCT FROM pg_current_xact_id_if_assigned()::text
+                               OR pg_current_xact_id_if_assigned() IS NULL OR pg_trigger_depth() <> 1
+                               OR current_setting('bifrost.apply_relation_oid', true) IS DISTINCT FROM TG_RELID::text
+                               OR current_setting('bifrost.apply_op', true) IS DISTINCT FROM TG_OP THEN
+                                RAISE EXCEPTION 'Bifrost sync login lacks valid transaction origin';
+                            END IF;
+                            PERFORM 1 FROM {inbound} f
+                            WHERE f.pipeline_id = {pipeline} AND f.source_node_id = {peer}
+                              AND f.target_node_id = {local} AND f.source_generation > 0
+                              AND f.source_generation::text = current_setting('bifrost.apply_generation', true)
+                              AND f.lease_epoch > 0 AND f.lease_epoch::text = current_setting('bifrost.apply_epoch', true)
+                              AND f.holder_id <> '' AND f.holder_id = current_setting('bifrost.apply_holder_id', true)
+                            FOR SHARE;
+                            IF NOT FOUND THEN
+                                RAISE EXCEPTION 'Bifrost sync login lacks the current incoming fence';
+                            END IF;
+                            IF EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = TG_RELID
+                                       AND NOT t.tgisinternal AND t.tgtype::int & 1 = 0) THEN
+                                RAISE EXCEPTION 'Bifrost inbound apply found an unmanaged statement trigger';
+                            END IF;
+                            capture_origin := {peer};
+                            should_capture := current_setting('bifrost.applying', true) IS DISTINCT FROM 'on';
+                        END IF;
+                        IF TG_OP <> 'INSERT' THEN {old_pk} END IF;
+                        IF TG_OP <> 'DELETE' THEN {new_pk} END IF;
 
-                IF NOT should_capture THEN
-                    -- A local version refers to the original local image. An inbound
-                    -- write can invalidate that image even when a large column is unchanged.
-                    UPDATE {state} s SET current_digest = NULL
-                    WHERE s.pipeline_id = {pipeline} AND s.table_name = {table_name}
-                      AND s.source_generation = active_generation AND s.key_payload IN (before_pk, after_pk);
-                    RETURN NULL;
-                END IF;
+                        IF apply_login AND (
+                            current_setting('bifrost.apply_old_pk', true) IS DISTINCT FROM coalesce(encode(before_pk, 'hex'), '')
+                            OR current_setting('bifrost.apply_new_pk', true) IS DISTINCT FROM coalesce(encode(after_pk, 'hex'), '')
+                        ) THEN
+                            RAISE EXCEPTION 'Bifrost sync login statement keys do not match the authorised event';
+                        END IF;
 
-                FOR key_bytes IN SELECT DISTINCT k FROM unnest(ARRAY[before_pk, after_pk]) AS keys(k)
-                    WHERE k IS NOT NULL ORDER BY k
-                LOOP
-                    INSERT INTO {state} (pipeline_id, table_name, key_payload, source_generation, peer_baseline)
-                    VALUES ({pipeline}, {table_name}, key_bytes, active_generation,
-                            int8send(0) || int8send(0) || {fingerprint} || {absent})
-                    ON CONFLICT (pipeline_id, table_name, key_payload) DO NOTHING;
-                    SELECT s.local_version, s.peer_baseline, s.peer_row_payload
-                    INTO STRICT previous_version, snapshot_baseline, snapshot_row
-                    FROM {state} s
-                    WHERE s.pipeline_id = {pipeline} AND s.table_name = {table_name}
-                      AND s.key_payload = key_bytes AND s.source_generation = active_generation
-                    FOR UPDATE;
-                    IF key_bytes = before_pk THEN
-                        before_base := previous_version;
-                        before_peer := snapshot_baseline;
-                        before_peer_row := snapshot_row;
-                    END IF;
-                    IF key_bytes = after_pk THEN
-                        after_base := previous_version;
-                        after_peer := snapshot_baseline;
-                        after_peer_row := snapshot_row;
-                    END IF;
-                END LOOP;
-                captured_at := clock_timestamp();
-                INSERT INTO {outbox} (table_name, op_type, origin_node_id, peer_node_id,
-                    capture_generation, old_pk_payload, new_pk_payload, old_row_payload, new_row_payload,
-                    old_base_version, new_base_version, old_peer_baseline, new_peer_baseline,
-                    old_peer_row_payload, new_peer_row_payload, created_at, next_attempt_at)
-                VALUES ({table_name}, left(TG_OP, 1), capture_origin, {peer}, active_generation,
-                    before_pk, after_pk, before_row, after_row, before_base, after_base,
-                    before_peer, after_peer, before_peer_row, after_peer_row, captured_at, captured_at)
-                RETURNING id INTO event_id;
-                UPDATE {state} s SET local_version = event_id,
-                    current_digest = CASE WHEN s.key_payload = after_pk THEN sha256(after_row) END
-                WHERE s.pipeline_id = {pipeline} AND s.table_name = {table_name}
-                    AND s.key_payload IN (before_pk, after_pk);
-                RETURN NULL;
-            END"#
-        ))
+                        IF NOT should_capture THEN
+                            RETURN NULL;
+                        END IF;
+
+                        captured_at := clock_timestamp();
+                        INSERT INTO {outbox} (table_name, op_type, origin_node_id, peer_node_id,
+                            capture_generation, old_pk_payload, new_pk_payload, created_at, next_attempt_at)
+                        VALUES ({outbox_table_name}, left(TG_OP, 1), capture_origin, {peer}, active_generation,
+                            before_pk, after_pk, captured_at, captured_at);
+                        RETURN NULL;
+                    END"#
+                ))
+            }
+            TableCaptureMode::Bidirectional => {
+                let old = encode_row(self.table, "OLD", "before")?;
+                let new = encode_row(self.table, "NEW", "after")?;
+                let fingerprint = byte_literal(&self.table.fingerprint.0);
+                let absent = byte_literal(&PeerImageEvidence::absent_digest());
+                Ok(format!(
+                    r#"DECLARE
+                        before_pk bytea; after_pk bytea; before_row bytea; after_row bytea;
+                        before_base bigint; after_base bigint;
+                        before_peer bytea; after_peer bytea;
+                        before_peer_row bytea; after_peer_row bytea;
+                        encoded_value bytea; row_piece bytea; key_bytes bytea;
+                        previous_version bigint; snapshot_baseline bytea; snapshot_row bytea;
+                        event_id bigint; active_generation numeric; captured_at timestamptz;
+                        capture_origin text := {local};
+                        should_capture boolean := true;
+                        login_oid oid := to_regrole(quote_ident(session_user))::oid;
+                        apply_login boolean := false;
+                    BEGIN
+                        IF TG_RELID <> {relation_oid}::oid OR TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' THEN
+                            RAISE EXCEPTION 'Bifrost trigger invoked outside its registered relation';
+                        END IF;
+                        SELECT m.source_generation INTO active_generation
+                        FROM {meta} m JOIN {owner} o ON o.id = m.id
+                        WHERE m.id = 1 AND m.source_generation = o.source_generation
+                          AND m.pipeline_id = {pipeline} AND m.source_node_id = {local} AND m.target_node_id = {peer}
+                          AND o.pipeline_id = {pipeline} AND o.source_node_id = {local} AND o.peer_node_id = {peer}
+                        FOR SHARE OF m, o;
+                        IF active_generation IS DISTINCT FROM {generation}::numeric THEN
+                            RAISE EXCEPTION 'Bifrost capture generation changed';
+                        END IF;
+                        IF login_oid = {role_oid}::oid OR session_user::text COLLATE "C" = ({role}) COLLATE "C" THEN
+                            apply_login := true;
+                            IF login_oid IS DISTINCT FROM {role_oid}::oid
+                               OR session_user::text COLLATE "C" IS DISTINCT FROM ({role}) COLLATE "C"
+                               OR current_setting('bifrost.origin_node_id', true) COLLATE "C"
+                                  IS DISTINCT FROM ({peer}) COLLATE "C"
+                               OR current_setting('bifrost.apply_txid', true)
+                                  IS DISTINCT FROM pg_current_xact_id_if_assigned()::text
+                               OR pg_current_xact_id_if_assigned() IS NULL OR pg_trigger_depth() <> 1
+                               OR current_setting('bifrost.apply_relation_oid', true) IS DISTINCT FROM TG_RELID::text
+                               OR current_setting('bifrost.apply_op', true) IS DISTINCT FROM TG_OP THEN
+                                RAISE EXCEPTION 'Bifrost sync login lacks valid transaction origin';
+                            END IF;
+                            PERFORM 1 FROM {inbound} f
+                            WHERE f.pipeline_id = {pipeline} AND f.source_node_id = {peer}
+                              AND f.target_node_id = {local} AND f.source_generation > 0
+                              AND f.source_generation::text = current_setting('bifrost.apply_generation', true)
+                              AND f.lease_epoch > 0 AND f.lease_epoch::text = current_setting('bifrost.apply_epoch', true)
+                              AND f.holder_id <> '' AND f.holder_id = current_setting('bifrost.apply_holder_id', true)
+                            FOR SHARE;
+                            IF NOT FOUND THEN
+                                RAISE EXCEPTION 'Bifrost sync login lacks the current incoming fence';
+                            END IF;
+                            IF EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = TG_RELID
+                                       AND NOT t.tgisinternal AND t.tgtype::int & 1 = 0) THEN
+                                RAISE EXCEPTION 'Bifrost inbound apply found an unmanaged statement trigger';
+                            END IF;
+                            capture_origin := {peer};
+                            should_capture := current_setting('bifrost.applying', true) IS DISTINCT FROM 'on';
+                        END IF;
+                        IF TG_OP <> 'INSERT' THEN {old} END IF;
+                        IF TG_OP <> 'DELETE' THEN {new} END IF;
+
+                        IF apply_login AND (
+                            current_setting('bifrost.apply_old_pk', true) IS DISTINCT FROM coalesce(encode(before_pk, 'hex'), '')
+                            OR current_setting('bifrost.apply_new_pk', true) IS DISTINCT FROM coalesce(encode(after_pk, 'hex'), '')
+                        ) THEN
+                            RAISE EXCEPTION 'Bifrost sync login statement keys do not match the authorised event';
+                        END IF;
+
+                        IF NOT should_capture THEN
+                            -- A local version refers to the original local image. An inbound
+                            -- write can invalidate that image even when a large column is unchanged.
+                            UPDATE {state} s SET current_digest = NULL
+                            WHERE s.pipeline_id = {pipeline} AND s.table_name = {table_name}
+                              AND s.source_generation = active_generation AND s.key_payload IN (before_pk, after_pk);
+                            RETURN NULL;
+                        END IF;
+
+                        FOR key_bytes IN SELECT DISTINCT k FROM unnest(ARRAY[before_pk, after_pk]) AS keys(k)
+                            WHERE k IS NOT NULL ORDER BY k
+                        LOOP
+                            -- SPEC §20 N-4 (D-5): Frozen V1 80-byte peer_baseline layout:
+                            -- peer_generation(8B BE) || peer_version(8B BE) || mapping_fingerprint(32B) || peer_image_digest(32B).
+                            -- Peer identity is bound by the single outbound link scope; V2 migrates via generation switch.
+                            INSERT INTO {state} (pipeline_id, table_name, key_payload, source_generation, peer_baseline)
+                            VALUES ({pipeline}, {table_name}, key_bytes, active_generation,
+                                    int8send(0) || int8send(0) || {fingerprint} || {absent})
+                            ON CONFLICT (pipeline_id, table_name, key_payload) DO NOTHING;
+                            SELECT s.local_version, s.peer_baseline, s.peer_row_payload
+                            INTO STRICT previous_version, snapshot_baseline, snapshot_row
+                            FROM {state} s
+                            WHERE s.pipeline_id = {pipeline} AND s.table_name = {table_name}
+                              AND s.key_payload = key_bytes AND s.source_generation = active_generation
+                            FOR UPDATE;
+                            IF key_bytes = before_pk THEN
+                                before_base := previous_version;
+                                before_peer := snapshot_baseline;
+                                before_peer_row := snapshot_row;
+                            END IF;
+                            IF key_bytes = after_pk THEN
+                                after_base := previous_version;
+                                after_peer := snapshot_baseline;
+                                after_peer_row := snapshot_row;
+                            END IF;
+                        END LOOP;
+                        captured_at := clock_timestamp();
+                        INSERT INTO {outbox} (table_name, op_type, origin_node_id, peer_node_id,
+                            capture_generation, old_pk_payload, new_pk_payload, old_row_payload, new_row_payload,
+                            old_base_version, new_base_version, old_peer_baseline, new_peer_baseline,
+                            old_peer_row_payload, new_peer_row_payload, created_at, next_attempt_at)
+                        VALUES ({outbox_table_name}, left(TG_OP, 1), capture_origin, {peer}, active_generation,
+                            before_pk, after_pk, before_row, after_row, before_base, after_base,
+                            before_peer, after_peer, before_peer_row, after_peer_row, captured_at, captured_at)
+                        RETURNING id INTO event_id;
+                        UPDATE {state} s SET local_version = event_id,
+                            current_digest = CASE WHEN s.key_payload = after_pk THEN sha256(after_row) END
+                        WHERE s.pipeline_id = {pipeline} AND s.table_name = {table_name}
+                            AND s.key_payload IN (before_pk, after_pk);
+                        RETURN NULL;
+                    END"#
+                ))
+            }
+        }
     }
 }
 
@@ -732,7 +1219,8 @@ pub(crate) async fn verify_outbox_owner(
         "lock and validate PostgreSQL outbox identity",
         tx.query_opt(
             &format!(
-                "SELECT 1 FROM {owner} o JOIN {meta} m ON m.id = o.id
+                "SELECT m.pipeline_id, m.source_node_id, m.target_node_id
+                 FROM {owner} o JOIN {meta} m ON m.id = o.id
                  WHERE o.id = 1 AND o.pipeline_id = $1 AND o.source_node_id = $2
                    AND o.peer_node_id = $3 AND o.source_generation = $4::text::numeric
                    AND o.source_generation = m.source_generation FOR SHARE OF o, m"
@@ -746,10 +1234,25 @@ pub(crate) async fn verify_outbox_owner(
         ),
     )
     .await?;
-    if row.is_none() {
+    let Some(row) = row else {
         return Err(SyncError::LeaseLost(
             "PostgreSQL outbox owner or generation does not match this direction".into(),
         ));
+    };
+    let meta_pipeline: &str = row.get(0);
+    let meta_source: &str = row.get(1);
+    let meta_target: &str = row.get(2);
+    validate_scope_id_lease(meta_pipeline, "sync_outbox_meta.pipeline_id")?;
+    validate_node_id_lease(meta_source, "sync_outbox_meta.source_node_id")?;
+    validate_node_id_lease(meta_target, "sync_outbox_meta.target_node_id")?;
+    if meta_pipeline != scope.pipeline_id
+        || meta_source != scope.source_node_id
+        || meta_target != scope.peer_node_id
+    {
+        return Err(SyncError::LeaseLost(format!(
+            "PostgreSQL sync_outbox_meta link binding ({meta_pipeline:?}, {meta_source:?} -> {meta_target:?}) does not match active scope ({:?}, {:?} -> {:?})",
+            scope.pipeline_id, scope.source_node_id, scope.peer_node_id
+        )));
     }
     Ok(())
 }
@@ -882,6 +1385,34 @@ async fn has_whole_second_check(
     )
     .await?;
     Ok(verified.get(0))
+}
+
+fn encode_pk_only(table: &PgCaptureTable, record: &str, variable: &str) -> SyncResult<String> {
+    let key_header = byte_literal(&[PK_PAYLOAD_VERSION, table.primary_key.len() as u8]);
+    let mut sql = format!("{variable}_pk := {key_header};\n");
+    let max_pk_bytes = MAX_PK_CONTENT_BYTES + 2 + table.primary_key.len() * 5;
+    for column in table.key_columns()? {
+        let value = format!("{record}.{}", quote_pg_identifier(&column.name)?);
+        let raw = column.canonical_bytes(&value);
+        let tag = byte_literal(&[column.wire_type as u8]);
+        if let Some(invalid) = column.invalid_value(&value) {
+            writeln!(
+                sql,
+                "IF {invalid} THEN RAISE EXCEPTION 'primary key cannot be represented in Bifrost PkPayload v1'; END IF;"
+            )
+            .expect("writing to a String cannot fail");
+        }
+        writeln!(
+            sql,
+            "encoded_value := {raw};
+             IF encoded_value IS NULL OR octet_length({variable}_pk) + octet_length(encoded_value) + 5 > {max_pk_bytes} THEN
+                 RAISE EXCEPTION 'invalid Bifrost primary key byte length';
+             END IF;
+             {variable}_pk := {variable}_pk || {tag} || int4send(octet_length(encoded_value)) || encoded_value;"
+        )
+        .expect("writing to a String cannot fail");
+    }
+    Ok(sql)
 }
 
 fn encode_row(table: &PgCaptureTable, record: &str, variable: &str) -> SyncResult<String> {

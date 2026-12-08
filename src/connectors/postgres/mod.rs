@@ -29,9 +29,15 @@ pub use self::cleanup::{
     CleanupTargetEndpoint, MySqlEndpointIdentity, PgCoordinatedCleanup, PgEndpointIdentity,
     PgPurgeCandidates, PgSourceAckProof, PgTargetCleanupReceipt, pg_pipeline_advisory_lock_key,
 };
-pub use self::metadata::{PgMetadataInspector, VerifiedSourceTableSchema};
+pub use self::metadata::{
+    PgMetadataInspector, VerifiedSourceTableSchema, validate_pg_link_fk_closure,
+};
 pub use self::pool::{PgDedicatedConnection, PgPoolManager, PgServerInfo};
 use self::schema::PgSchemaManager;
+pub use self::trigger::{
+    PgCaptureSetInspection, PgManagedTriggerEntry, PgTriggerManager, PgTriggerStatus,
+    PgVerifiedCapture,
+};
 
 /// Primary PostgreSQL 18.7 connector entrypoint providing pool management, metadata inspection,
 /// system-table initialization, and GAP-04 coordinated cleanup.

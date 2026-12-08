@@ -5414,6 +5414,7 @@ fn error_class_name(error: &SyncError) -> &'static str {
         SyncError::PayloadVerificationFailed(_) => "PayloadVerificationFailed",
         SyncError::ConflictDetected(_) => "ConflictDetected",
         SyncError::ConflictPending(_) => "ConflictPending",
+        SyncError::TableNotRouted(_) => "TableNotRouted",
     }
 }
 

@@ -1,7 +1,11 @@
-# Bifrost V1 Configuration Example (MySQL 5.5 and PostgreSQL 18.7)
+# Bifrost V1 Configuration Example (`version = 2`, MySQL 5.5 <-> PostgreSQL 18.7)
 #
-# Compatible with SPEC.md §13 and covers:
-# - One-way pipeline scheduling, single-consumer lease, and exponential retry
+# Compatible with SPEC.md §13.1 and covers:
+# - Node groups (`[nodes.<id>].group`) and directed links (`[links.<id>]`)
+# - Per-link table selection (`include_tables`, `exclude_tables`) and per-table sync shapes:
+#     * `users`, `order_items` -> bidirectional
+#     * `price_list`           -> one-way (`mysql_source` -> `pg_target`)
+#     * `audit_log`            -> excluded / not routed (no capture triggers installed)
 # - Consistent snapshot bootstrap and resource protection limits (SPEC.md §9.5)
 # - Connection pool, TLS, timeouts, and optional separated install credentials (SPEC.md §16)
 # - Explicit type conversion policies (SPEC.md §10)
@@ -11,15 +15,12 @@
 # Production note:
 # Restrict file permissions (e.g. chmod 600) and prefer `password_env` over
 # plaintext `password` values in production deployments.
+# V1 operational constraint (SPEC.md §20 N-9): one database participates in at most one Pipeline.
 
-version = 1
+version = 2
 
 [pipeline]
-id = "mysql-to-pg"
-# Set mode = "bidirectional" to configure both directions on the same mapping.
-mode = "one_way"
-source = "mysql_source"
-target = "pg_target"
+id = "erp-sync"
 batch_size = 300
 poll_interval_ms = 500
 retry_max_attempts = 10
@@ -27,9 +28,11 @@ retention_days = 7
 # Local heartbeat failure budget. MySQL GET_LOCK remains connection-scoped.
 lease_ttl_secs = 30
 purge_batch_size = 1000
-# Set true if preflight detects generated primary keys on both endpoints and
-# the operator has accepted responsibility for allocating collision-free keys.
+# Set true if preflight detects generated primary keys on both endpoints for a
+# bidirectional table and the operator accepts responsibility for collision-free keys.
 acknowledge_shared_pk_collision_risk = false
+# V1 requires a PostgreSQL node for unified conflict audit (defaults to PG node when omitted).
+audit_node = "pg_target"
 
 [pipeline.retry]
 initial_delay_ms = 1000
@@ -40,7 +43,7 @@ jitter_ratio = 0.1
 [bootstrap]
 enabled = true
 strategy = "empty_target" # empty_target | reconcile_from_authoritative | skip
-# Required with reconcile_from_authoritative. Empty-target defaults to MySQL.
+# Required with reconcile_from_authoritative:
 # authoritative_node = "mysql_source"
 # reconcile_policy = "audit_only_on_pg_diff" # authoritative_wins | audit_only_on_pg_diff
 snapshot_batch_size = 500
@@ -80,6 +83,7 @@ enum_policy = "varchar"
 
 [nodes.mysql_source]
 driver = "mysql55"
+group = "erp_mysql"
 host = "127.0.0.1"
 port = 3306
 database = "source_db"
@@ -114,6 +118,7 @@ statement_timeout_ms = 30000
 
 [nodes.pg_target]
 driver = "postgres"
+group = "erp_pg"
 host = "127.0.0.1"
 port = 5432
 database = "target_db"
@@ -139,20 +144,36 @@ connect_timeout_ms = 10000
 query_timeout_ms = 30000
 statement_timeout_ms = 30000
 
-# Example 1: Single primary key table with SPEC.md §13 shorthand + detailed column mappings
+# Directed links (SPEC.md §2.3, §13.1):
+# Set enabled = false (or omit pg_to_mysql) for one-way replication.
+[links.mysql_to_pg]
+source_node = "mysql_source"
+target_node = "pg_target"
+enabled = true
+include_tables = ["*"]
+exclude_tables = ["audit_log"]
+
+[links.pg_to_mysql]
+source_node = "pg_target"
+target_node = "mysql_source"
+enabled = true
+include_tables = ["users", "order_items"]
+
+# Example 1: Bidirectional table with SPEC.md §13 shorthand + detailed column mappings
 [tables.users]
-source = "users"
-target = "users"
+enabled = true
+mysql_table = "users"
+pg_table = "users"
 primary_key = ["id"]
 conflict_key = ["id"]
 ignore_columns = ["legacy_temp_flag"]
 
-# Optional per-field conflict override, shared by both directions.
-# [tables.users.conflict]
-# resolve_type = "manual"
+# Optional per-field conflict override for bidirectional tables.
+[tables.users.conflict]
+resolve_type = "manual"
 
 [tables.users.columns]
-# SPEC.md §13 shorthand form: source column name -> target PostgreSQL type
+# SPEC.md §13 shorthand form: MySQL column name -> PostgreSQL type
 is_active = "boolean"
 
 [tables.users.columns.id]
@@ -177,10 +198,11 @@ target_type = "timestamptz"
 nullable = false
 timezone = "+08:00"
 
-# Example 2: Child table with composite primary key, column rename, and FK dependency
+# Example 2: Bidirectional child table with composite primary key, column rename, and FK dependency
 [tables.order_items]
-source = "order_items"
-target = "order_items"
+enabled = true
+mysql_table = "order_items"
+pg_table = "order_items"
 primary_key = ["order_id", "item_seq"]
 conflict_key = ["order_id", "item_seq"]
 depends_on = ["users"]
@@ -217,3 +239,17 @@ target = "payload_bytes"
 source_type = "blob"
 target_type = "bytea"
 nullable = true
+
+# Example 3: One-way table (only included on links.mysql_to_pg)
+[tables.price_list]
+enabled = true
+mysql_table = "price_list"
+pg_table = "price_list"
+primary_key = ["sku"]
+
+# Example 4: Declared table excluded from sync (disabled shape; no capture triggers)
+[tables.audit_log]
+enabled = true
+mysql_table = "audit_log"
+pg_table = "audit_log"
+primary_key = ["id"]

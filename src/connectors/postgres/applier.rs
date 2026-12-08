@@ -25,7 +25,7 @@ use crate::core::models::{
     BidirectionalApplyContext, ChangeRow, CleanedEvents, CommittedEvents,
     CommittedTargetCleanupProof, EventChangeMapping, EventScope, GuardedAbsentAuthority,
     GuardedCommitReceipt, GuardedVerifiedEvent, LeaseEpoch, OpType, OutboxEvent, PkPayload,
-    SourceGeneration, SyncValue, TargetWatermark,
+    SourceGeneration, SyncValue, TableCaptureMode, TargetWatermark,
 };
 use crate::core::row_payload::{RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag};
 use crate::core::traits::{DdlDialect, TargetApplier};
@@ -41,7 +41,7 @@ use super::schema::{
     APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE,
     PIPELINE_STATE_TABLE, is_valid_node_id, parse_u64_numeric, quote_pg_identifier,
     quote_qualified_pg_table, validate_node_id_config, validate_node_id_lease,
-    validate_node_id_origin,
+    validate_node_id_origin, validate_scope_id_lease,
 };
 use crate::connectors::mysql55::acker::mysql_identifier_eq;
 use crate::connectors::mysql55::dialect::{
@@ -160,8 +160,13 @@ pub struct PgConflictCandidate {
     pub audit_state: ConflictAuditState,
 }
 
-/// Encodes the 80-byte `sync_pg_row_state.peer_baseline` payload expected by PG capture triggers:
+/// Encodes the frozen V1 80-byte `sync_pg_row_state.peer_baseline` payload expected by PG
+/// capture triggers (`SPEC.md` §3.8.1, §20 N-4 / D-5):
 /// `peer_generation (8B BE) || peer_version (8B BE) || mapping_fingerprint (32B) || peer_image_digest (32B)`.
+///
+/// Per `SPEC.md` §20 N-4 (D-5), the V1 wire layout is frozen without an embedded `peer_node_id`;
+/// peer identity is uniquely bound by the active directed link scope, and V2 multi-node version
+/// vectors will migrate via `source_generation` rotation.
 pub fn encode_peer_baseline(
     peer_generation: u64,
     peer_version: u64,
@@ -176,7 +181,8 @@ pub fn encode_peer_baseline(
     out
 }
 
-/// Decodes an 80-byte `peer_baseline` back into `(peer_gen, peer_version, mapping_fingerprint, peer_digest)`.
+/// Decodes the frozen V1 80-byte `peer_baseline` (`SPEC.md` §20 N-4 / D-5) back into
+/// `(peer_gen, peer_version, mapping_fingerprint, peer_digest)`.
 pub fn decode_peer_baseline(bytes: &[u8]) -> SyncResult<(u64, u64, MappingFingerprint, [u8; 32])> {
     if bytes.len() != PEER_BASELINE_BYTES {
         return Err(SyncError::PayloadVerificationFailed(format!(
@@ -220,6 +226,9 @@ pub struct PgApplierTableSpec {
     pub peer_table: String,
     /// Peer column names in the same stable order as [`Self::columns`].
     pub peer_columns: Vec<String>,
+    /// Optional explicit capture mode on this PG target (`OneWay` skips bidirectional capture layout
+    /// binding and is rejected by `apply_bidirectional_*`).
+    pub explicit_capture_mode: Option<TableCaptureMode>,
 }
 
 impl PgApplierTableSpec {
@@ -273,6 +282,7 @@ impl PgApplierTableSpec {
             mapping_name: source_table.clone(),
             peer_table: source_table.clone(),
             peer_columns,
+            explicit_capture_mode: None,
             source_table,
             target_schema: meta.schema.schema_name.clone(),
             target_table: meta.schema.table_name.clone(),
@@ -282,6 +292,13 @@ impl PgApplierTableSpec {
             depends_on,
             deferrable_unique_constraints,
         })
+    }
+
+    /// Explicitly marks whether this table participates in `OneWay` or `Bidirectional` capture on PG
+    /// (`SPEC.md` §2.3, §20 T-2).
+    pub fn with_capture_mode(mut self, mode: TableCaptureMode) -> Self {
+        self.explicit_capture_mode = Some(mode);
+        self
     }
 
     /// Binds the logical mapping name and the peer table/column names of a verified mapping.
@@ -933,6 +950,9 @@ impl PgTargetApplier {
                     &tx,
                     deadline,
                     schema,
+                    pipeline_id,
+                    &self.target_node_id,
+                    context.origin_node_id(),
                     expected_target_gen,
                 )
                 .await?;
@@ -1367,6 +1387,23 @@ impl PgTargetApplier {
             ));
         }
 
+        let mut batch_tables: BTreeSet<&str> = BTreeSet::new();
+        for ev in batch.batch.events() {
+            let spec = self.tables_by_source.get(&ev.table_name).ok_or_else(|| {
+                SyncError::ConfigurationError(format!(
+                    "unknown source table {:?} in PG target applier",
+                    ev.table_name
+                ))
+            })?;
+            if spec.explicit_capture_mode == Some(TableCaptureMode::OneWay) {
+                return Err(SyncError::ConfigurationError(format!(
+                    "one-way table {:?} cannot be dispatched to bidirectional PG apply",
+                    ev.table_name
+                )));
+            }
+            batch_tables.insert(ev.table_name.as_str());
+        }
+
         let schema = self.pool.managed_schema();
         let deadline = self.pool.query_timeout();
         let row_state_table = quote_qualified_pg_table(schema, ROW_STATE_TABLE)?;
@@ -1397,12 +1434,25 @@ impl PgTargetApplier {
             &self.holder_id,
         )
         .await?;
-        let live_target_gen =
-            lock_and_verify_pg_local_generation_in_tx(&tx, deadline, schema, expected_target_gen)
-                .await?;
+        let live_target_gen = lock_and_verify_pg_local_generation_in_tx(
+            &tx,
+            deadline,
+            schema,
+            &apply_ctx.scope.pipeline_id,
+            &self.target_node_id,
+            context.origin_node_id(),
+            expected_target_gen,
+        )
+        .await?;
         verify_applier_tables_present_in_tx(&tx, deadline, schema).await?;
-        self.verify_capture_layout_bindings_in_tx(&tx, deadline, schema, live_target_gen)
-            .await?;
+        self.verify_capture_layout_bindings_in_tx(
+            &tx,
+            deadline,
+            schema,
+            live_target_gen,
+            &batch_tables,
+        )
+        .await?;
         self.defer_unique_constraints_in_tx(&tx, deadline).await?;
 
         let fence_seq_u64 = u64::try_from(fence_seq).map_err(|_| {
@@ -1869,6 +1919,7 @@ impl PgTargetApplier {
         deadline: std::time::Duration,
         schema: &str,
         live_target_gen: SourceGeneration,
+        batch_tables: &BTreeSet<&str>,
     ) -> SyncResult<()> {
         let layout_present: bool = run_pg(
             deadline,
@@ -1890,6 +1941,14 @@ impl PgTargetApplier {
         }
         let layout_q = quote_qualified_pg_table(schema, CAPTURE_LAYOUT_TABLE)?;
         for spec in self.tables_by_source.values() {
+            if spec.explicit_capture_mode == Some(TableCaptureMode::OneWay) {
+                continue;
+            }
+            if spec.explicit_capture_mode.is_none()
+                && !batch_tables.contains(spec.source_table.as_str())
+            {
+                continue;
+            }
             let bound = run_pg(
                 deadline,
                 "verify mapping_name binding in capture layout ledger",
@@ -2083,18 +2142,36 @@ impl PgTargetApplier {
             .await?;
             let meta_q = MySql55Dialect.qualified_name(mschema, MYSQL_OUTBOX_META_TABLE)?;
             let outbox_q = MySql55Dialect.qualified_name(mschema, MYSQL_OUTBOX_TABLE)?;
-            let live_gen: Option<u64> = tokio::time::timeout(
+            let meta_row: Option<(u64, String, String, String)> = tokio::time::timeout(
                 deadline,
                 mtx.query_first(format!(
-                    "SELECT `source_generation` FROM {meta_q} WHERE `id` = 1 LOCK IN SHARE MODE"
+                    "SELECT `source_generation`, `pipeline_id`, `source_node_id`, `target_node_id`
+                     FROM {meta_q} WHERE `id` = 1 LOCK IN SHARE MODE"
                 )),
             )
             .await
             .map_err(my_timeout("lock MySQL outbox meta"))?
             .map_err(my_err("lock MySQL outbox meta"))?;
-            if live_gen != Some(context.scope.source_generation) {
+            let Some((live_gen, meta_pipeline, meta_source, meta_target)) = meta_row else {
+                return Err(SyncError::LeaseLost(
+                    "MySQL sync_outbox_meta singleton row (id = 1) is missing".into(),
+                ));
+            };
+            validate_scope_id_lease(&meta_pipeline, "mysql sync_outbox_meta.pipeline_id")?;
+            validate_node_id_lease(&meta_source, "mysql sync_outbox_meta.source_node_id")?;
+            validate_node_id_lease(&meta_target, "mysql sync_outbox_meta.target_node_id")?;
+            if meta_pipeline != context.scope.pipeline_id
+                || meta_source != context.scope.source_node_id
+                || meta_target != self.target_node_id
+            {
                 return Err(SyncError::LeaseLost(format!(
-                    "MySQL source generation {live_gen:?} differs from cleanup generation {}",
+                    "MySQL sync_outbox_meta link binding ({meta_pipeline:?}, {meta_source:?} -> {meta_target:?}) differs from cleanup scope ({:?}, {:?} -> {:?})",
+                    context.scope.pipeline_id, context.scope.source_node_id, self.target_node_id
+                )));
+            }
+            if live_gen != context.scope.source_generation {
+                return Err(SyncError::LeaseLost(format!(
+                    "MySQL source generation {live_gen} differs from cleanup generation {}",
                     context.scope.source_generation
                 )));
             }
@@ -4226,12 +4303,18 @@ async fn lock_and_verify_pg_local_generation_in_tx(
     tx: &Transaction<'_>,
     deadline: std::time::Duration,
     schema: &str,
+    pipeline_id: &str,
+    pg_source_node_id: &str,
+    pg_target_node_id: &str,
     expected_target_gen: SourceGeneration,
 ) -> SyncResult<SourceGeneration> {
     lock_and_verify_pg_local_generation_with_lock_in_tx(
         tx,
         deadline,
         schema,
+        pipeline_id,
+        pg_source_node_id,
+        pg_target_node_id,
         expected_target_gen,
         "FOR SHARE",
     )
@@ -4242,32 +4325,46 @@ async fn lock_and_verify_pg_local_generation_for_update_in_tx(
     tx: &Transaction<'_>,
     deadline: std::time::Duration,
     schema: &str,
+    pipeline_id: &str,
+    pg_source_node_id: &str,
+    pg_target_node_id: &str,
     expected_target_gen: SourceGeneration,
 ) -> SyncResult<SourceGeneration> {
     lock_and_verify_pg_local_generation_with_lock_in_tx(
         tx,
         deadline,
         schema,
+        pipeline_id,
+        pg_source_node_id,
+        pg_target_node_id,
         expected_target_gen,
         "FOR UPDATE",
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn lock_and_verify_pg_local_generation_with_lock_in_tx(
     tx: &Transaction<'_>,
     deadline: std::time::Duration,
     schema: &str,
+    pipeline_id: &str,
+    pg_source_node_id: &str,
+    pg_target_node_id: &str,
     expected_target_gen: SourceGeneration,
     lock_clause: &str,
 ) -> SyncResult<SourceGeneration> {
+    validate_scope_id_lease(pipeline_id, "pg_outbox_meta.pipeline_id")?;
+    validate_node_id_lease(pg_source_node_id, "pg_outbox_meta.source_node_id")?;
+    validate_node_id_lease(pg_target_node_id, "pg_outbox_meta.target_node_id")?;
     let meta_table = quote_qualified_pg_table(schema, OUTBOX_META_TABLE)?;
     let row = run_pg(
         deadline,
         "lock PG sync_outbox_meta to verify live target generation",
         tx.query_opt(
             &format!(
-                "SELECT \"source_generation\"::text FROM {meta_table} WHERE \"id\" = 1 {lock_clause}"
+                "SELECT \"source_generation\"::text, \"pipeline_id\", \"source_node_id\", \"target_node_id\"
+                 FROM {meta_table} WHERE \"id\" = 1 {lock_clause}"
             ),
             &[],
         ),
@@ -4282,6 +4379,20 @@ async fn lock_and_verify_pg_local_generation_with_lock_in_tx(
         row.get::<_, String>(0).as_str(),
         "sync_outbox_meta.source_generation",
     )?;
+    let live_pipeline: &str = row.get(1);
+    let live_source: &str = row.get(2);
+    let live_target: &str = row.get(3);
+    validate_scope_id_lease(live_pipeline, "sync_outbox_meta.pipeline_id")?;
+    validate_node_id_lease(live_source, "sync_outbox_meta.source_node_id")?;
+    validate_node_id_lease(live_target, "sync_outbox_meta.target_node_id")?;
+    if live_pipeline != pipeline_id
+        || live_source != pg_source_node_id
+        || live_target != pg_target_node_id
+    {
+        return Err(SyncError::LeaseLost(format!(
+            "PG sync_outbox_meta link binding ({live_pipeline:?}, {live_source:?} -> {live_target:?}) diverges from expected ({pipeline_id:?}, {pg_source_node_id:?} -> {pg_target_node_id:?})"
+        )));
+    }
     if live_gen == 0 || live_gen != expected_target_gen {
         return Err(SyncError::LeaseLost(format!(
             "PG live target capture generation {live_gen} diverges from expected {expected_target_gen}"
@@ -6204,6 +6315,7 @@ fn error_class_label(error: &SyncError) -> &'static str {
         SyncError::ConflictPending(_) => "ConflictPending",
         SyncError::LeaseLost(_) => "LeaseLost",
         SyncError::SerializationError(_) => "SerializationError",
+        SyncError::TableNotRouted(_) => "TableNotRouted",
     }
 }
 
@@ -6236,18 +6348,27 @@ mod tests {
             mapping_name: name.into(),
             peer_table: name.into(),
             peer_columns: vec!["id".into(), "label".into()],
+            explicit_capture_mode: None,
         }
     }
 
     #[test]
     fn peer_baseline_80b_roundtrip_and_ddl_contract() {
+        // SPEC §20 N-4 (D-5): lock exact 80-byte big-endian layout:
+        // peer_generation(8B BE) || peer_version(8B BE) || mapping_fingerprint(32B) || peer_image_digest(32B).
         let fp = MappingFingerprint([0xAB; 32]);
         let digest = [0xCD; 32];
-        let encoded = encode_peer_baseline(4, 99, fp, digest);
+        let encoded = encode_peer_baseline(0x0102_0304_0506_0708, 0x1112_1314_1516_1718, fp, digest);
         assert_eq!(encoded.len(), PEER_BASELINE_BYTES);
+        assert_eq!(&encoded[..8], &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(&encoded[8..16], &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+        assert_eq!(&encoded[16..48], &fp.0);
+        assert_eq!(&encoded[48..80], &digest);
+
         let (g, v, dfp, dd) = decode_peer_baseline(&encoded).unwrap();
-        assert_eq!((g, v, dfp, dd), (4, 99, fp, digest));
+        assert_eq!((g, v, dfp, dd), (0x0102_0304_0506_0708, 0x1112_1314_1516_1718, fp, digest));
         assert!(decode_peer_baseline(&[0_u8; 79]).is_err());
+        assert!(decode_peer_baseline(&[0_u8; 81]).is_err());
 
         let ddl = sync_pg_row_state_ddl("mirror").unwrap();
         assert!(ddl.contains("octet_length(\"peer_baseline\") = 80"));

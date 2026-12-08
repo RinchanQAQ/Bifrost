@@ -18,7 +18,7 @@ use super::{
     reader::pg_event_id,
     schema::{
         DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, is_valid_node_id,
-        quote_qualified_pg_table,
+        quote_qualified_pg_table, validate_node_id_lease, validate_scope_id_lease,
     },
 };
 
@@ -62,7 +62,7 @@ impl<'lease> PgAcker<'lease> {
             .lease
             .source_transaction(IsolationLevel::ReadCommitted)
             .await?;
-        lock_meta_for_update(&source_tx, timeout, &meta, &generation).await?;
+        lock_meta_for_update(&source_tx, timeout, &meta, &scope, &expected_peer).await?;
         let pending =
             source_ack_pending(&source_tx, timeout, &outbox, &scope, &expected_peer, &ids).await?;
         let verified = verify_target_ack(&mut target_tx, epoch_timeout, &scope, &pending).await?;
@@ -86,18 +86,30 @@ impl<'lease> PgAcker<'lease> {
                 .ids
                 .last()
                 .expect("the verified exact ID set is nonempty");
-            run_pg(
+            let meta_updated = run_pg(
                 timeout,
                 "advance PostgreSQL ACK high watermark",
                 source_tx.execute(
                     &format!(
                         "UPDATE {meta} SET high_water_mark = greatest(high_water_mark, $2::bigint)
-                    WHERE id = 1 AND source_generation = $1::text::numeric"
+                    WHERE id = 1 AND source_generation = $1::text::numeric
+                      AND pipeline_id = $3 AND source_node_id = $4 AND target_node_id = $5"
                     ),
-                    &[&generation, max],
+                    &[
+                        &generation,
+                        max,
+                        &scope.pipeline_id,
+                        &scope.source_node_id,
+                        &expected_peer,
+                    ],
                 ),
             )
             .await?;
+            if meta_updated != 1 {
+                return Err(lost(
+                    "PostgreSQL sync_outbox_meta binding changed before watermark update",
+                ));
+            }
         }
         run_pg(timeout, "commit PostgreSQL ACK", source_tx.commit()).await?;
         self.release_after_source_commit(target_tx).await;
@@ -583,14 +595,41 @@ async fn lock_meta_for_update(
     tx: &Transaction<'_>,
     timeout: Duration,
     meta: &str,
-    generation: &str,
+    scope: &EventScope,
+    expected_peer_node_id: &str,
 ) -> SyncResult<()> {
-    let row = run_pg(timeout, "lock PostgreSQL high watermark for ACK", tx.query_opt(
-        &format!("SELECT 1 FROM {meta} WHERE id = 1 AND source_generation = $1::text::numeric FOR NO KEY UPDATE"),
-        &[&generation],
-    )).await?;
-    if row.is_none() {
-        return Err(lost("PostgreSQL ACK generation is unavailable"));
+    validate_scope_id_lease(&scope.pipeline_id, "scope.pipeline_id")?;
+    validate_node_id_lease(&scope.source_node_id, "scope.source_node_id")?;
+    validate_node_id_lease(expected_peer_node_id, "expected_peer_node_id")?;
+    let generation = scope.source_generation.to_string();
+    let row = run_pg(
+        timeout,
+        "lock PostgreSQL high watermark for ACK",
+        tx.query_opt(
+            &format!(
+                "SELECT \"pipeline_id\", \"source_node_id\", \"target_node_id\"
+                 FROM {meta}
+                 WHERE id = 1 AND source_generation = $1::text::numeric
+                 FOR NO KEY UPDATE"
+            ),
+            &[&generation],
+        ),
+    )
+    .await?
+    .ok_or_else(|| lost("PostgreSQL ACK generation is unavailable"))?;
+    let live_pipeline: &str = row.get(0);
+    let live_source: &str = row.get(1);
+    let live_target: &str = row.get(2);
+    validate_scope_id_lease(live_pipeline, "sync_outbox_meta.pipeline_id")?;
+    validate_node_id_lease(live_source, "sync_outbox_meta.source_node_id")?;
+    validate_node_id_lease(live_target, "sync_outbox_meta.target_node_id")?;
+    if live_pipeline != scope.pipeline_id
+        || live_source != scope.source_node_id
+        || live_target != expected_peer_node_id
+    {
+        return Err(lost(
+            "PostgreSQL sync_outbox_meta link binding does not match active lease scope",
+        ));
     }
     Ok(())
 }

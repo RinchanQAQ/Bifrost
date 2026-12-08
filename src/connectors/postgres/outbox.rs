@@ -4,10 +4,13 @@ use std::collections::BTreeSet;
 
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::MappingFingerprint;
-use crate::core::models::MAX_PK_COMPONENTS;
+use crate::core::models::{MAX_PK_COMPONENTS, TableCaptureMode};
 use crate::core::row_payload::RowTypeTag;
 
-use super::schema::{quote_pg_identifier, quote_qualified_pg_table, validate_node_id_config};
+use super::schema::{
+    quote_pg_identifier, quote_qualified_pg_table, validate_node_id_config,
+    validate_scope_id_config,
+};
 
 pub(crate) const ROW_STATE_TABLE: &str = "sync_pg_row_state";
 pub(crate) const MAX_INLINE_ROW: usize = 4 * 1024 * 1024;
@@ -32,6 +35,7 @@ pub struct PgCaptureTable {
     pub columns: Vec<PgMappedColumn>,
     pub primary_key: Vec<String>,
     pub external_threshold: usize,
+    pub capture_mode: TableCaptureMode,
 }
 
 /// Fixed identity of the independently managed PG outbox.
@@ -45,7 +49,7 @@ pub struct PgSourceScope {
 
 impl PgSourceScope {
     pub(crate) fn validate(&self) -> SyncResult<()> {
-        validate_label(&self.pipeline_id)?;
+        validate_scope_id_config(&self.pipeline_id, "PgSourceScope.pipeline_id")?;
         validate_node_id_config(&self.source_node_id, "PgSourceScope.source_node_id")?;
         validate_node_id_config(&self.peer_node_id, "PgSourceScope.peer_node_id")?;
         if self.source_node_id == self.peer_node_id || self.source_generation == 0 {
@@ -58,6 +62,11 @@ impl PgSourceScope {
 }
 
 impl PgCaptureTable {
+    pub fn with_capture_mode(mut self, capture_mode: TableCaptureMode) -> Self {
+        self.capture_mode = capture_mode;
+        self
+    }
+
     pub(crate) fn validate(&self) -> SyncResult<()> {
         self.qualified_table()?;
         validate_label(&self.mapping_name)?;

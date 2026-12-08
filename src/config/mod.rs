@@ -1,19 +1,19 @@
-//! Configuration data model, TOML loader, and static validator for Bifrost (V1).
+//! Configuration data model, TOML loader, topology projection, and static validator for Bifrost.
 //!
-//! This module implements Milestone 1.5 and strictly aligns with `SPEC.md`
-//! sections 9.5, 10, 12, 13, and 16:
-//! - Full compatibility with the `SPEC.md` §13 TOML structure (including shorthand
-//!   column type mappings such as `is_active = "boolean"` as well as detailed
-//!   per-column mapping tables).
+//! Aligns with `SPEC.md` §§ 2.3, 2.4, 4.2, 9.5, 10, 12, 13, 16, and 20:
+//! - Canonical `version = 2` topology (`[nodes.<id>].group`, `[links.<id>]`,
+//!   `[tables.<t>].enabled`/`mysql_table`/`pg_table`, `[pipeline].audit_node`)
+//!   plus strict non-mixing `version = 1` compatibility conversion (`SPEC.md` §13.5).
 //! - Secret redaction via [`SecretString`] and custom [`fmt::Debug`] implementations
 //!   so database passwords never appear in logs, `Debug` output, or serialized views.
-//! - Exhaustive static validation rejecting unsupported V1 sync modes, missing node
-//!   references, empty or duplicate primary/conflict keys, incomplete/unsafe type
-//!   mappings, invalid numeric limits, and broken dependency graphs.
+//! - Exhaustive static validation covering V1 topology limits, wildcard table
+//!   selection, per-link FK closure, and type mappings.
 
 pub mod loader;
+pub mod topology;
 pub mod validator;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
@@ -26,12 +26,22 @@ pub use crate::core::models::{ConflictDetectType, ConflictResolveType};
 use crate::core::models::{ConflictPolicy, NodePriority};
 
 pub use loader::{
-    ConfigError, load_from_file, load_from_str, load_from_str_with_env, parse_from_str,
+    ConfigError, LoadedConfig, load_for_explain_from_file, load_for_explain_from_str,
+    load_from_file, load_from_file_with_warnings, load_from_str, load_from_str_with_env,
+    load_from_str_with_env_and_warnings, load_from_str_with_warnings, migrate_v1_file_to_v2_toml,
+    migrate_v1_str_to_v2_toml, parse_from_str, parse_from_str_with_warnings,
+};
+pub use topology::{
+    CaptureTableExpectation, ConfigExplain, LinkConfig, LinkExplain, NodeCaptureExpectation,
+    NodeExplain, TableExplain, TableSyncShape, UnselectedCaptureTable, matches_table_pattern,
 };
 pub use validator::{ValidationError, ValidationErrors, validate_config};
 
-/// Supported V1 configuration schema version.
-pub const SUPPORTED_CONFIG_VERSION: u32 = 1;
+/// Supported canonical configuration schema version (`SPEC.md` §13).
+pub const SUPPORTED_CONFIG_VERSION: u32 = 2;
+
+/// Legacy configuration schema version converted to v2 on load (`SPEC.md` §13.5).
+pub const LEGACY_CONFIG_VERSION: u32 = 1;
 
 /// Placeholder rendered whenever a [`SecretString`] is formatted or serialized.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
@@ -107,7 +117,7 @@ impl<'de> Deserialize<'de> for SecretString {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncConfig {
-    /// Configuration schema version. V1 requires `version = 1`.
+    /// Canonical configuration schema version (`version = 2`; v1 is converted on load).
     pub version: u32,
     /// Pipeline execution, scheduling, and retry settings.
     pub pipeline: PipelineConfig,
@@ -120,8 +130,11 @@ pub struct SyncConfig {
     /// Binary row payload and external read budgets.
     #[serde(default)]
     pub payload: PayloadConfig,
-    /// Named database endpoints referenced by `pipeline.source` and `pipeline.target`.
+    /// Named database endpoints keyed by stable node ID.
     pub nodes: IndexMap<String, NodeConfig>,
+    /// Directed synchronization links keyed by link ID (`SPEC.md` §2.3, §13.1).
+    #[serde(default)]
+    pub links: IndexMap<String, LinkConfig>,
     /// Synchronized table definitions keyed by logical table identifier.
     pub tables: IndexMap<String, TableConfig>,
     /// Global type conversion and data hygiene policies (`SPEC.md` §10).
@@ -130,6 +143,18 @@ pub struct SyncConfig {
     /// Global resource protection thresholds and timeouts (`SPEC.md` §9.5).
     #[serde(default)]
     pub resources: ResourceProtectionConfig,
+    /// Optional explicit `[nodes.<id>].group` overrides keyed by node ID.
+    #[serde(default)]
+    pub node_groups: IndexMap<String, String>,
+    /// Logical tables explicitly disabled via `[tables.<t>].enabled = false`.
+    #[serde(default)]
+    pub disabled_tables: BTreeSet<String>,
+    /// Original schema version before v1->v2 conversion (`None` defaults to `self.version`).
+    #[serde(skip)]
+    pub(crate) source_version: Option<u32>,
+    /// Deprecation and unused-override warnings collected during loading.
+    #[serde(skip)]
+    pub(crate) load_warnings: Vec<String>,
 }
 
 impl SyncConfig {
@@ -148,12 +173,198 @@ impl SyncConfig {
         validator::validate_config(self)
     }
 
-    /// Returns the source [`NodeConfig`] referenced by `pipeline.source`, if present.
+    /// Returns the original schema version declared in the input (`1` or `2`).
+    pub fn loaded_version(&self) -> u32 {
+        self.source_version.unwrap_or(self.version)
+    }
+
+    /// Returns any deprecation or unused-override warnings recorded during loading.
+    pub fn warnings(&self) -> &[String] {
+        &self.load_warnings
+    }
+
+    /// Returns all enabled directed links in declaration order.
+    pub fn enabled_links(&self) -> Vec<(&str, &LinkConfig)> {
+        self.links
+            .iter()
+            .filter(|(_, link)| link.enabled)
+            .map(|(id, link)| (id.as_str(), link))
+            .collect()
+    }
+
+    /// Returns `true` if more than one directed link is enabled (bidirectional in V1).
+    pub fn is_bidirectional_pipeline(&self) -> bool {
+        if self.links.is_empty() {
+            self.pipeline.mode == SyncMode::Bidirectional
+        } else {
+            self.enabled_links().len() >= 2
+        }
+    }
+
+    /// Returns `true` if exactly one directed link is enabled.
+    pub fn is_one_way_pipeline(&self) -> bool {
+        if self.links.is_empty() {
+            self.pipeline.mode == SyncMode::OneWay
+        } else {
+            self.enabled_links().len() == 1
+        }
+    }
+
+    /// Returns the effective group ID for `node_id` (`[nodes.<id>].group`, defaulting to `node_id`).
+    pub fn node_group<'a>(&'a self, node_id: &'a str) -> Option<&'a str> {
+        if !self.nodes.contains_key(node_id) {
+            return None;
+        }
+        Some(
+            self.node_groups
+                .get(node_id)
+                .map(String::as_str)
+                .unwrap_or(node_id),
+        )
+    }
+
+    /// Returns `true` if `logical_name` is declared and not disabled (`enabled != false`).
+    pub fn is_table_enabled(&self, logical_name: &str) -> bool {
+        self.tables.contains_key(logical_name) && !self.disabled_tables.contains(logical_name)
+    }
+
+    /// Returns the MySQL 5.5 node ID and config if present.
+    pub fn mysql_node(&self) -> Option<(&str, &NodeConfig)> {
+        self.nodes
+            .iter()
+            .find(|(_, node)| node.driver == DbDriver::Mysql55)
+            .map(|(id, node)| (id.as_str(), node))
+    }
+
+    /// Returns the PostgreSQL node ID and config if present.
+    pub fn pg_node(&self) -> Option<(&str, &NodeConfig)> {
+        self.nodes
+            .iter()
+            .find(|(_, node)| node.driver == DbDriver::Postgres)
+            .map(|(id, node)| (id.as_str(), node))
+    }
+
+    /// Returns the configured audit node ID, defaulting to the PostgreSQL node in V1.
+    pub fn audit_node_id(&self) -> Option<&str> {
+        self.pipeline
+            .audit_node
+            .as_deref()
+            .or_else(|| self.pg_node().map(|(id, _)| id))
+    }
+
+    /// Computes the effective logical tables routed by `link_id` (`declared ∩ enabled ∩ include − exclude`).
+    pub fn effective_tables_for_link(&self, link_id: &str) -> Vec<String> {
+        self.links
+            .get(link_id)
+            .map(|link| topology::effective_tables_for_link(self, link))
+            .unwrap_or_default()
+    }
+
+    /// Derives the synchronization shape for `logical_name` across enabled links.
+    pub fn table_sync_shape(&self, logical_name: &str) -> TableSyncShape {
+        if !self.is_table_enabled(logical_name) {
+            return TableSyncShape::Disabled;
+        }
+        let mut active_links = self.enabled_links().into_iter().filter(|(link_id, _)| {
+            self.effective_tables_for_link(link_id)
+                .iter()
+                .any(|name| name == logical_name)
+        });
+        match (active_links.next(), active_links.next()) {
+            (None, _) => TableSyncShape::Disabled,
+            (Some((link_id, link)), None) => TableSyncShape::OneWay {
+                link_id: link_id.to_owned(),
+                source_node: link.source_node.clone(),
+                target_node: link.target_node.clone(),
+            },
+            (Some(_), Some(_)) => TableSyncShape::Bidirectional,
+        }
+    }
+
+    /// Returns the tables that must have managed capture triggers installed on `node_id`
+    /// (`SPEC.md` §2.4 #6).
+    pub fn expected_capture_tables(&self, node_id: &str) -> Vec<CaptureTableExpectation> {
+        let mut expectations = Vec::new();
+        for (link_id, link) in self.enabled_links() {
+            if link.source_node != node_id {
+                continue;
+            }
+            for logical_name in self.effective_tables_for_link(link_id) {
+                if let Some((schema, physical_table)) =
+                    self.physical_table_for_node(&logical_name, node_id)
+                {
+                    expectations.push(CaptureTableExpectation {
+                        sync_shape: self.table_sync_shape(&logical_name),
+                        logical_name,
+                        schema,
+                        physical_table,
+                        link_id: link_id.to_owned(),
+                        target_node: link.target_node.clone(),
+                    });
+                }
+            }
+        }
+        expectations
+    }
+
+    /// Resolves `(schema, physical_table)` for `logical_name` on `node_id`.
+    pub fn physical_table_for_node(
+        &self,
+        logical_name: &str,
+        node_id: &str,
+    ) -> Option<(String, String)> {
+        let table = self.tables.get(logical_name)?;
+        let node = self.nodes.get(node_id)?;
+        match node.driver {
+            DbDriver::Mysql55 => Some((
+                self.effective_mysql_schema(table)?.to_owned(),
+                table.mysql_table().to_owned(),
+            )),
+            DbDriver::Postgres => Some((
+                self.effective_pg_schema(table).to_owned(),
+                table.pg_table().to_owned(),
+            )),
+            DbDriver::Unsupported(_) => None,
+        }
+    }
+
+    /// Effective batch size for `link_id` (per-link override or `[pipeline].batch_size`).
+    pub fn link_batch_size(&self, link_id: &str) -> usize {
+        self.links
+            .get(link_id)
+            .and_then(|link| link.batch_size)
+            .unwrap_or(self.pipeline.batch_size)
+    }
+
+    /// Effective poll interval in milliseconds for `link_id`.
+    pub fn link_poll_interval_ms(&self, link_id: &str) -> u64 {
+        self.links
+            .get(link_id)
+            .and_then(|link| link.poll_interval_ms)
+            .unwrap_or(self.pipeline.poll_interval_ms)
+    }
+
+    /// Effective retry max attempts for `link_id`.
+    pub fn link_retry_max_attempts(&self, link_id: &str) -> u32 {
+        self.links
+            .get(link_id)
+            .and_then(|link| link.retry_max_attempts)
+            .unwrap_or(self.pipeline.retry_max_attempts)
+    }
+
+    /// Projects a structured topology, table-selection, and capture explanation report.
+    pub fn explain(&self) -> ConfigExplain {
+        topology::build_explain(self, self.load_warnings.clone())
+    }
+
+    /// Transitional compatibility accessor: returns the node referenced by `pipeline.source`
+    /// (populated as the MySQL node ID for v2 configs).
     pub fn source_node(&self) -> Option<&NodeConfig> {
         self.nodes.get(&self.pipeline.source)
     }
 
-    /// Returns the target [`NodeConfig`] referenced by `pipeline.target`, if present.
+    /// Transitional compatibility accessor: returns the node referenced by `pipeline.target`
+    /// (populated as the PostgreSQL node ID for v2 configs).
     pub fn target_node(&self) -> Option<&NodeConfig> {
         self.nodes.get(&self.pipeline.target)
     }
@@ -162,6 +373,10 @@ impl SyncConfig {
     /// the global defaults. Call after configuration validation.
     pub fn effective_conflict_policy(&self, table: Option<&TableConfig>) -> ConflictPolicy {
         let table = table.map(|table| &table.conflict);
+        let default_preferred = self
+            .mysql_node()
+            .map(|(id, _)| id)
+            .unwrap_or(&self.pipeline.source);
         ConflictPolicy {
             detect_type: table
                 .and_then(|policy| policy.detect_type)
@@ -173,8 +388,9 @@ impl SyncConfig {
                 preferred_node: table
                     .and_then(|policy| policy.preferred_node.as_ref())
                     .or(self.conflict.preferred_node.as_ref())
-                    .unwrap_or(&self.pipeline.source)
-                    .clone(),
+                    .map(String::as_str)
+                    .unwrap_or(default_preferred)
+                    .to_owned(),
             },
             max_clock_skew_ms: table
                 .and_then(|policy| policy.max_clock_skew_ms)
@@ -182,17 +398,24 @@ impl SyncConfig {
         }
     }
 
-    /// Initial authority defaults to the MySQL side of the mapping.
+    /// Initial authority defaults to the enabled link source in one-way setups, or MySQL
+    /// in bidirectional setups.
     pub fn authoritative_node_id(&self) -> &str {
-        self.bootstrap
-            .authoritative_node
-            .as_deref()
+        if let Some(auth) = self.bootstrap.authoritative_node.as_deref() {
+            return auth;
+        }
+        let enabled = self.enabled_links();
+        if enabled.len() == 1 {
+            return &enabled[0].1.source_node;
+        }
+        self.mysql_node()
+            .map(|(id, _)| id)
             .unwrap_or(&self.pipeline.source)
     }
 
     /// Applies the legacy one-way `enabled` switch to the bootstrap strategy.
     pub fn bootstrap_strategy(&self) -> BootstrapStrategy {
-        if !self.bootstrap.enabled && self.pipeline.mode == SyncMode::OneWay {
+        if !self.bootstrap.enabled && self.is_one_way_pipeline() {
             BootstrapStrategy::Skip
         } else {
             self.bootstrap.strategy
@@ -200,13 +423,28 @@ impl SyncConfig {
     }
 
     /// Gate a bidirectional mapping after both endpoints have inspected their key metadata.
+    ///
+    /// Per `SPEC.md` §2.4 & §13.2, shared generated PK acknowledgment is only required for
+    /// tables whose derived sync shape is [`TableSyncShape::Bidirectional`].
     pub fn check_shared_pk_collision_risk(
         &self,
         table: &str,
         source: &PrimaryKeyGeneration,
         target: &PrimaryKeyGeneration,
     ) -> SyncResult<()> {
-        if self.pipeline.mode == SyncMode::Bidirectional
+        let logical_name = if self.tables.contains_key(table) {
+            Some(table)
+        } else {
+            self.tables
+                .iter()
+                .find(|(_, cfg)| cfg.source == table || cfg.target == table)
+                .map(|(name, _)| name.as_str())
+        };
+        let is_bidirectional = match logical_name {
+            Some(name) => self.table_sync_shape(name).is_bidirectional(),
+            None => self.is_bidirectional_pipeline(),
+        };
+        if is_bidirectional
             && !source.generated_columns.is_empty()
             && !target.generated_columns.is_empty()
         {
@@ -232,21 +470,31 @@ impl SyncConfig {
         table.type_policy.as_ref().unwrap_or(&self.type_policy)
     }
 
-    /// Returns the effective source schema name for a table.
-    pub fn effective_source_schema<'a>(&'a self, table: &'a TableConfig) -> Option<&'a str> {
+    /// Returns the effective MySQL schema name for a table.
+    pub fn effective_mysql_schema<'a>(&'a self, table: &'a TableConfig) -> Option<&'a str> {
         table
-            .source_schema
-            .as_deref()
+            .mysql_schema()
+            .or_else(|| self.mysql_node().map(|(_, node)| node.database.as_str()))
             .or_else(|| self.source_node().map(|node| node.database.as_str()))
     }
 
-    /// Returns the effective target schema name for a table.
-    pub fn effective_target_schema<'a>(&'a self, table: &'a TableConfig) -> &'a str {
+    /// Returns the effective PostgreSQL schema name for a table.
+    pub fn effective_pg_schema<'a>(&'a self, table: &'a TableConfig) -> &'a str {
         table
-            .target_schema
-            .as_deref()
+            .pg_schema()
+            .or_else(|| self.pg_node().and_then(|(_, node)| node.schema.as_deref()))
             .or_else(|| self.target_node().and_then(|node| node.schema.as_deref()))
             .unwrap_or("public")
+    }
+
+    /// Transitional compatibility accessor: returns the effective MySQL source schema name.
+    pub fn effective_source_schema<'a>(&'a self, table: &'a TableConfig) -> Option<&'a str> {
+        self.effective_mysql_schema(table)
+    }
+
+    /// Transitional compatibility accessor: returns the effective PostgreSQL target schema name.
+    pub fn effective_target_schema<'a>(&'a self, table: &'a TableConfig) -> &'a str {
+        self.effective_pg_schema(table)
     }
 
     /// Resolves the effective timezone for a column, checking column override,
@@ -265,6 +513,10 @@ impl SyncConfig {
                     .and_then(|policy| policy.timezone.as_deref())
             })
             .or(self.type_policy.timezone.as_deref())
+            .or_else(|| {
+                self.mysql_node()
+                    .and_then(|(_, node)| node.timezone.as_deref())
+            })
             .or_else(|| self.source_node().and_then(|node| node.timezone.as_deref()))
     }
 }
@@ -363,6 +615,10 @@ pub struct PipelineConfig {
     /// Explicit opt-in if preflight detects generated primary keys on both sides.
     #[serde(default)]
     pub acknowledge_shared_pk_collision_risk: bool,
+    /// Node ID hosting unified conflict audit (`sync_conflict_audit`, `SPEC.md` §3.8.3, §13.1).
+    /// Defaults to the PostgreSQL node in V1.
+    #[serde(default)]
+    pub audit_node: Option<String>,
 }
 
 /// Default conflict policy, shared by both directions.
@@ -980,6 +1236,26 @@ pub struct TableConfig {
 }
 
 impl TableConfig {
+    /// Returns the canonical MySQL physical table name (`SPEC.md` §13.4).
+    pub fn mysql_table(&self) -> &str {
+        &self.source
+    }
+
+    /// Returns the canonical PostgreSQL physical table name (`SPEC.md` §13.4).
+    pub fn pg_table(&self) -> &str {
+        &self.target
+    }
+
+    /// Returns the optional MySQL schema override (`SPEC.md` §13.4).
+    pub fn mysql_schema(&self) -> Option<&str> {
+        self.source_schema.as_deref()
+    }
+
+    /// Returns the optional PostgreSQL schema override (`SPEC.md` §13.4).
+    pub fn pg_schema(&self) -> Option<&str> {
+        self.target_schema.as_deref()
+    }
+
     /// Computes the effective target conflict key column names.
     ///
     /// If `conflict_key` is explicitly configured, returns a clone of it;
@@ -1367,7 +1643,7 @@ is_active = "boolean"
         assert!(
             error
                 .errors()
-                .contains(&ValidationError::BidirectionalNodeCount { found: 3 })
+                .contains(&ValidationError::InvalidTopologyNodeCount { found: 3 })
         );
         for expected in [
             "conflict.preferred_node",
@@ -1525,13 +1801,25 @@ is_active = "boolean"
 
     #[test]
     fn config_loads_spec_section_13_minimal_toml() {
-        let cfg = load_minimal_config();
+        let loaded = load_from_str_with_warnings(SPEC_MINIMAL_TOML)
+            .expect("SPEC §13 minimal TOML must convert from v1 to v2 and validate");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("version = 1 is deprecated"))
+        );
+        let cfg = loaded.config;
 
-        assert_eq!(cfg.version, 1);
+        assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.loaded_version(), 1);
         assert_eq!(cfg.pipeline.id, "mysql-to-pg");
         assert_eq!(cfg.pipeline.mode, SyncMode::OneWay);
         assert_eq!(cfg.pipeline.source, "mysql_source");
         assert_eq!(cfg.pipeline.target, "pg_target");
+        assert_eq!(cfg.enabled_links().len(), 1);
+        assert_eq!(cfg.audit_node_id(), Some("pg_target"));
+        assert!(cfg.table_sync_shape("users").is_one_way());
         assert_eq!(cfg.pipeline.batch_size, 300);
         assert_eq!(cfg.pipeline.poll_interval_ms, 500);
         assert_eq!(cfg.pipeline.retry_max_attempts, 10);
@@ -1580,9 +1868,28 @@ is_active = "boolean"
         let cfg = SyncConfig::load_from_file(&example_path)
             .expect("config.example.toml must load and pass all validation checks");
 
-        assert_eq!(cfg.version, 1);
-        assert_eq!(cfg.pipeline.mode, SyncMode::OneWay);
-        assert_eq!(cfg.tables.len(), 2);
+        assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.loaded_version(), 2);
+        assert!(cfg.warnings().is_empty());
+        assert_eq!(cfg.enabled_links().len(), 2);
+        assert_eq!(cfg.audit_node_id(), Some("pg_target"));
+        assert_eq!(cfg.node_group("mysql_source"), Some("erp_mysql"));
+        assert_eq!(cfg.node_group("pg_target"), Some("erp_pg"));
+        assert_eq!(cfg.tables.len(), 4);
+        assert_eq!(cfg.table_sync_shape("users"), TableSyncShape::Bidirectional);
+        assert_eq!(
+            cfg.table_sync_shape("order_items"),
+            TableSyncShape::Bidirectional
+        );
+        assert_eq!(
+            cfg.table_sync_shape("price_list"),
+            TableSyncShape::OneWay {
+                link_id: "mysql_to_pg".to_owned(),
+                source_node: "mysql_source".to_owned(),
+                target_node: "pg_target".to_owned(),
+            }
+        );
+        assert_eq!(cfg.table_sync_shape("audit_log"), TableSyncShape::Disabled);
         assert_eq!(
             cfg.tables["order_items"].primary_key,
             vec!["order_id", "item_seq"]
@@ -1718,53 +2025,53 @@ primary_key = ["id"]
     #[test]
     fn config_rejects_unsupported_version() {
         let mut cfg = load_minimal_config();
-        cfg.version = 2;
-        let errs = cfg.validate().expect_err("version 2 must be rejected");
+        cfg.version = 3;
+        let errs = cfg.validate().expect_err("version 3 must be rejected");
         assert!(
             errs.errors()
                 .contains(&ValidationError::UnsupportedVersion {
-                    found: 2,
-                    expected: 1,
+                    found: 3,
+                    expected: 2,
                 })
         );
+
+        let bad_toml = SPEC_MINIMAL_TOML.replace("version = 1", "version = 3");
+        assert!(matches!(
+            load_from_str(&bad_toml),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().contains(&ValidationError::UnsupportedVersion { found: 3, expected: 2 })
+        ));
     }
 
     #[test]
     fn config_rejects_missing_and_invalid_node_references() {
         let mut cfg = load_minimal_config();
-        cfg.pipeline.source = "missing_mysql".to_owned();
-        cfg.pipeline.target = "missing_pg".to_owned();
+        cfg.links.get_mut("mysql_to_pg").unwrap().source_node = "missing_mysql".to_owned();
+        cfg.links.get_mut("mysql_to_pg").unwrap().target_node = "missing_pg".to_owned();
         let errs = cfg
             .validate()
             .expect_err("unknown node references must fail");
-        assert!(
-            errs.errors()
-                .contains(&ValidationError::UnknownNodeReference {
-                    field: "source",
-                    node: "missing_mysql".to_owned(),
-                })
-        );
-        assert!(
-            errs.errors()
-                .contains(&ValidationError::UnknownNodeReference {
-                    field: "target",
-                    node: "missing_pg".to_owned(),
-                })
-        );
+        assert!(errs.errors().contains(&ValidationError::UnknownLinkNode {
+            link: "mysql_to_pg".to_owned(),
+            field: "source_node",
+            node: "missing_mysql".to_owned(),
+        }));
+        assert!(errs.errors().contains(&ValidationError::UnknownLinkNode {
+            link: "mysql_to_pg".to_owned(),
+            field: "target_node",
+            node: "missing_pg".to_owned(),
+        }));
 
         // Same node for both source and target
         let mut same_cfg = load_minimal_config();
-        same_cfg.pipeline.target = same_cfg.pipeline.source.clone();
+        same_cfg.links.get_mut("mysql_to_pg").unwrap().target_node = "mysql_source".to_owned();
         let same_errs = same_cfg
             .validate()
             .expect_err("same source and target node must fail");
-        assert!(
-            same_errs
-                .errors()
-                .contains(&ValidationError::SameSourceAndTargetNode {
-                    node: "mysql_source".to_owned(),
-                })
-        );
+        assert!(same_errs.errors().contains(&ValidationError::SelfLoopLink {
+            link: "mysql_to_pg".to_owned(),
+            node: "mysql_source".to_owned(),
+        }));
 
         // Empty nodes map
         let mut empty_nodes = load_minimal_config();
@@ -1793,20 +2100,29 @@ primary_key = ["id"]
             }
         }
 
-        // Reverse direction PG -> MySQL (deferred to V2)
-        let mut reversed = load_minimal_config();
-        reversed.pipeline.source = "pg_target".to_owned();
-        reversed.pipeline.target = "mysql_source".to_owned();
-        let errs = reversed
-            .validate()
-            .expect_err("PG -> MySQL direction must fail in V1");
-        assert!(
-            errs.errors()
-                .contains(&ValidationError::UnsupportedPipelineDirection {
-                    source_driver: "postgres".to_owned(),
-                    target_driver: "mysql55".to_owned(),
-                })
+        // V1 PG -> MySQL one-way converts cleanly under SPEC §13.5
+        let pg_to_mysql_v1 = SPEC_MINIMAL_TOML
+            .replace("source = \"mysql_source\"", "source = \"pg_target\"")
+            .replace("target = \"pg_target\"", "target = \"mysql_source\"");
+        let pg_cfg = load_from_str(&pg_to_mysql_v1)
+            .expect("PG -> MySQL one-way link is supported in V1 v4.1");
+        assert_eq!(
+            pg_cfg.table_sync_shape("users"),
+            TableSyncShape::OneWay {
+                link_id: "pg_to_mysql".to_owned(),
+                source_node: "pg_target".to_owned(),
+                target_node: "mysql_source".to_owned(),
+            }
         );
+
+        // Two nodes with the same driver must be rejected
+        let two_pg = SPEC_MINIMAL_TOML.replace("driver = \"mysql55\"", "driver = \"postgres\"");
+        let err = load_from_str(&two_pg).expect_err("two postgres nodes must fail");
+        assert!(matches!(
+            err,
+            ConfigError::Validation(ref val_errs)
+            if val_errs.errors().iter().any(|e| matches!(e, ValidationError::InvalidV1NodeDrivers { .. }))
+        ));
 
         // Unknown driver
         let bad_driver =
@@ -2283,5 +2599,388 @@ primary_key = ["id"]
         let io_err = load_from_file("/nonexistent/path/to/bifrost-missing.toml")
             .expect_err("missing file must return ConfigError::Io");
         assert!(matches!(io_err, ConfigError::Io { .. }));
+    }
+
+    const V2_BASE_TOML: &str = r#"
+version = 2
+
+[pipeline]
+id = "v2-sync"
+batch_size = 200
+poll_interval_ms = 250
+retry_max_attempts = 5
+
+[nodes.mysql_main]
+driver = "mysql55"
+host = "127.0.0.1"
+port = 3306
+database = "app"
+username = "sync"
+password = "CHANGE_ME"
+
+[nodes.pg_main]
+driver = "postgres"
+host = "127.0.0.1"
+port = 5432
+database = "app"
+username = "sync"
+password = "CHANGE_ME"
+schema = "mirror"
+
+[links.mysql_to_pg]
+source_node = "mysql_main"
+target_node = "pg_main"
+enabled = true
+include_tables = ["*"]
+exclude_tables = ["audit_log"]
+batch_size = 100
+poll_interval_ms = 100
+retry_max_attempts = 3
+
+[links.pg_to_mysql]
+source_node = "pg_main"
+target_node = "mysql_main"
+enabled = true
+include_tables = ["users", "orders", "order_*"]
+
+[tables.users]
+mysql_table = "users"
+pg_table = "users"
+primary_key = ["id"]
+
+[tables.orders]
+mysql_table = "orders"
+pg_table = "orders"
+primary_key = ["id"]
+depends_on = ["users"]
+
+[tables.order_items]
+mysql_table = "order_items"
+pg_table = "order_items"
+primary_key = ["id"]
+depends_on = ["orders"]
+
+[tables.price_list]
+mysql_table = "price_list"
+pg_table = "price_list"
+primary_key = ["sku"]
+
+[tables.audit_log]
+enabled = false
+mysql_table = "audit_log"
+pg_table = "audit_log"
+primary_key = ["id"]
+"#;
+
+    #[test]
+    fn v2_config_parses_groups_audit_node_link_overrides_and_sync_shapes() {
+        let loaded = load_from_str_with_warnings(V2_BASE_TOML).expect("valid v2 config must load");
+        assert!(loaded.warnings.is_empty());
+        let cfg = loaded.config;
+
+        assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.node_group("mysql_main"), Some("mysql_main"));
+        assert_eq!(cfg.node_group("pg_main"), Some("pg_main"));
+        assert_eq!(cfg.audit_node_id(), Some("pg_main"));
+        assert_eq!(cfg.mysql_node().map(|(id, _)| id), Some("mysql_main"));
+        assert_eq!(cfg.pg_node().map(|(id, _)| id), Some("pg_main"));
+
+        assert_eq!(cfg.link_batch_size("mysql_to_pg"), 100);
+        assert_eq!(cfg.link_poll_interval_ms("mysql_to_pg"), 100);
+        assert_eq!(cfg.link_retry_max_attempts("mysql_to_pg"), 3);
+        assert_eq!(cfg.link_batch_size("pg_to_mysql"), 200);
+        assert_eq!(cfg.link_poll_interval_ms("pg_to_mysql"), 250);
+        assert_eq!(cfg.link_retry_max_attempts("pg_to_mysql"), 5);
+
+        assert_eq!(
+            cfg.effective_tables_for_link("mysql_to_pg"),
+            vec!["users", "orders", "order_items", "price_list"]
+        );
+        assert_eq!(
+            cfg.effective_tables_for_link("pg_to_mysql"),
+            vec!["users", "orders", "order_items"]
+        );
+
+        assert_eq!(cfg.table_sync_shape("users"), TableSyncShape::Bidirectional);
+        assert_eq!(
+            cfg.table_sync_shape("orders"),
+            TableSyncShape::Bidirectional
+        );
+        assert_eq!(
+            cfg.table_sync_shape("order_items"),
+            TableSyncShape::Bidirectional
+        );
+        assert_eq!(
+            cfg.table_sync_shape("price_list"),
+            TableSyncShape::OneWay {
+                link_id: "mysql_to_pg".to_owned(),
+                source_node: "mysql_main".to_owned(),
+                target_node: "pg_main".to_owned(),
+            }
+        );
+        assert_eq!(cfg.table_sync_shape("audit_log"), TableSyncShape::Disabled);
+
+        let mysql_captures = cfg.expected_capture_tables("mysql_main");
+        assert_eq!(mysql_captures.len(), 4);
+        let pg_captures = cfg.expected_capture_tables("pg_main");
+        assert_eq!(pg_captures.len(), 3);
+    }
+
+    #[test]
+    fn v2_forbids_mixing_v1_and_v2_keys() {
+        let v1_with_links = format!(
+            "{SPEC_MINIMAL_TOML}\n[links.extra]\nsource_node = \"mysql_source\"\ntarget_node = \"pg_target\"\n"
+        );
+        assert!(matches!(
+            load_from_str(&v1_with_links),
+            Err(ConfigError::MixedSchemaVersions { version: 1, .. })
+        ));
+
+        let v1_with_group = SPEC_MINIMAL_TOML.replace(
+            "driver = \"mysql55\"",
+            "driver = \"mysql55\"\ngroup = \"g_mysql\"",
+        );
+        assert!(matches!(
+            load_from_str(&v1_with_group),
+            Err(ConfigError::MixedSchemaVersions { version: 1, .. })
+        ));
+
+        let v1_with_audit = SPEC_MINIMAL_TOML.replace(
+            "id = \"mysql-to-pg\"",
+            "id = \"mysql-to-pg\"\naudit_node = \"pg_target\"",
+        );
+        assert!(matches!(
+            load_from_str(&v1_with_audit),
+            Err(ConfigError::MixedSchemaVersions { version: 1, .. })
+        ));
+
+        let v1_with_v2_table_keys = SPEC_MINIMAL_TOML.replace(
+            "source = \"users\"",
+            "source = \"users\"\nmysql_table = \"users\"",
+        );
+        assert!(matches!(
+            load_from_str(&v1_with_v2_table_keys),
+            Err(ConfigError::MixedSchemaVersions { version: 1, .. })
+        ));
+
+        let v2_with_mode = V2_BASE_TOML.replace(
+            "id = \"v2-sync\"",
+            "id = \"v2-sync\"\nmode = \"bidirectional\"",
+        );
+        assert!(matches!(
+            load_from_str(&v2_with_mode),
+            Err(ConfigError::MixedSchemaVersions { version: 2, .. })
+        ));
+
+        let v2_with_v1_table = V2_BASE_TOML.replace(
+            "mysql_table = \"users\"",
+            "mysql_table = \"users\"\nsource = \"users\"",
+        );
+        assert!(matches!(
+            load_from_str(&v2_with_v1_table),
+            Err(ConfigError::MixedSchemaVersions { version: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn v2_rejects_invalid_topologies_reserved_keys_and_non_pg_audit_node() {
+        // 1. V2-reserved keys in [links.<id>]
+        for reserved in [
+            "source_group = \"g1\"",
+            "target_group = \"g2\"",
+            "relay = true",
+            "allow_relay = true",
+        ] {
+            let input = V2_BASE_TOML.replace(
+                "exclude_tables = [\"audit_log\"]",
+                &format!("exclude_tables = [\"audit_log\"]\n{reserved}"),
+            );
+            let err = load_from_str(&input).expect_err("V2-reserved key must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ref errs)
+                    if errs.errors().iter().any(|e| matches!(e, ValidationError::ReservedV2Option { .. }))
+                ),
+                "expected ReservedV2Option for {reserved}, got {err}"
+            );
+        }
+
+        // 2. Duplicate link direction
+        let dup_dir = V2_BASE_TOML.replace(
+            "source_node = \"pg_main\"\ntarget_node = \"mysql_main\"",
+            "source_node = \"mysql_main\"\ntarget_node = \"pg_main\"",
+        );
+        assert!(matches!(
+            load_from_str(&dup_dir),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::DuplicateLinkDirection { .. }))
+        ));
+
+        // 3. Third link rejected
+        let three_links = format!(
+            "{V2_BASE_TOML}\n[links.third]\nsource_node = \"mysql_main\"\ntarget_node = \"pg_main\"\n"
+        );
+        assert!(matches!(
+            load_from_str(&three_links),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::TooManyLinks { found: 3 }))
+        ));
+
+        // 4. All links disabled rejected
+        let no_enabled = V2_BASE_TOML.replace("enabled = true", "enabled = false");
+        assert!(matches!(
+            load_from_str(&no_enabled),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::NoEnabledLinks))
+        ));
+
+        // 5. Duplicate group across nodes rejected
+        let dup_group = V2_BASE_TOML
+            .replace(
+                "driver = \"mysql55\"",
+                "driver = \"mysql55\"\ngroup = \"shared_group\"",
+            )
+            .replace(
+                "driver = \"postgres\"",
+                "driver = \"postgres\"\ngroup = \"shared_group\"",
+            );
+        assert!(matches!(
+            load_from_str(&dup_group),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::DuplicateNodeGroup { .. }))
+        ));
+
+        // 6. Non-PG audit_node rejected
+        let bad_audit = V2_BASE_TOML.replace(
+            "id = \"v2-sync\"",
+            "id = \"v2-sync\"\naudit_node = \"mysql_main\"",
+        );
+        assert!(matches!(
+            load_from_str(&bad_audit),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::InvalidAuditNode { .. }))
+        ));
+
+        // 7. Node ID exceeding 128 UTF-8 bytes rejected, <= 128 UTF-8 bytes accepted
+        let long_id = "n".repeat(129);
+        let too_long_node = V2_BASE_TOML.replace("mysql_main", &long_id);
+        assert!(matches!(
+            load_from_str(&too_long_node),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::InvalidIdentifier { .. }))
+        ));
+
+        let utf8_id = "主库-01";
+        let utf8_node = V2_BASE_TOML
+            .replace("[nodes.mysql_main]", &format!("[nodes.\"{utf8_id}\"]"))
+            .replace("\"mysql_main\"", &format!("\"{utf8_id}\""));
+        let utf8_cfg =
+            load_from_str(&utf8_node).expect("valid UTF-8 node ID <= 128 bytes must pass");
+        assert!(utf8_cfg.nodes.contains_key(utf8_id));
+    }
+
+    #[test]
+    fn v2_table_selection_wildcards_unmatched_empty_and_fk_closure() {
+        // 1. Question mark wildcard & exclude wins
+        assert!(matches_table_pattern("order_?", "order_1"));
+        assert!(!matches_table_pattern("order_?", "order_12"));
+        assert!(matches_table_pattern("order_*", "order_items"));
+
+        // 2. Unmatched include/exclude pattern rejected (D-10)
+        let typo_include = V2_BASE_TOML.replace(
+            "include_tables = [\"users\", \"orders\", \"order_*\"]",
+            "include_tables = [\"users\", \"nonexistent_tbl\"]",
+        );
+        assert!(matches!(
+            load_from_str(&typo_include),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::UnmatchedTablePattern { list: "include_tables", .. }))
+        ));
+
+        let typo_exclude = V2_BASE_TOML.replace(
+            "exclude_tables = [\"audit_log\"]",
+            "exclude_tables = [\"audit_log\", \"missing_*\"]",
+        );
+        assert!(matches!(
+            load_from_str(&typo_exclude),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::UnmatchedTablePattern { list: "exclude_tables", .. }))
+        ));
+
+        // 3. Enabled link with empty effective table set rejected
+        let empty_effective = V2_BASE_TOML.replace(
+            "include_tables = [\"users\", \"orders\", \"order_*\"]",
+            "include_tables = [\"audit_log\"]",
+        );
+        assert!(matches!(
+            load_from_str(&empty_effective),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(e, ValidationError::EmptyLinkEffectiveTables { link } if link == "pg_to_mysql"))
+        ));
+
+        // 4. Static FK closure check on depends_on per link (D-4)
+        let broken_fk = V2_BASE_TOML.replace(
+            "include_tables = [\"users\", \"orders\", \"order_*\"]",
+            "include_tables = [\"users\", \"order_items\"]",
+        );
+        assert!(matches!(
+            load_from_str(&broken_fk),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(
+                e,
+                ValidationError::MissingFkDependencyInLink { link, table, dependency }
+                if link == "pg_to_mysql" && table == "order_items" && dependency == "orders"
+            ))
+        ));
+
+        // Disabling the parent table while child remains enabled on a link also fails FK closure
+        let disabled_parent =
+            V2_BASE_TOML.replace("[tables.orders]", "[tables.orders]\nenabled = false");
+        assert!(matches!(
+            load_from_str(&disabled_parent),
+            Err(ConfigError::Validation(ref errs))
+            if errs.errors().iter().any(|e| matches!(
+                e,
+                ValidationError::MissingFkDependencyInLink { table, dependency, .. }
+                if table == "order_items" && dependency == "orders"
+            ))
+        ));
+    }
+
+    #[test]
+    fn v2_unused_conflict_warning_and_scoped_shared_pk_collision_risk() {
+        let with_oneway_conflict =
+            format!("{V2_BASE_TOML}\n[tables.price_list.conflict]\nresolve_type = \"manual\"\n");
+        let loaded = load_from_str_with_warnings(&with_oneway_conflict)
+            .expect("conflict override on one-way table should warn, not fail");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("price_list") && w.contains("one-way"))
+        );
+        let explain = loaded.config.explain();
+        let price_explain = explain
+            .tables
+            .iter()
+            .find(|t| t.logical_name == "price_list")
+            .unwrap();
+        assert!(price_explain.unused_conflict_config);
+
+        // Shared PK collision risk: required on bidirectional `users`, NOT required on one-way `price_list`
+        let generated = PrimaryKeyGeneration {
+            generated_columns: vec!["id".into()],
+        };
+        assert!(matches!(
+            loaded
+                .config
+                .check_shared_pk_collision_risk("users", &generated, &generated),
+            Err(SyncError::ConfigurationError(_))
+        ));
+        loaded
+            .config
+            .check_shared_pk_collision_risk("price_list", &generated, &generated)
+            .expect("one-way table must not require acknowledge_shared_pk_collision_risk");
     }
 }

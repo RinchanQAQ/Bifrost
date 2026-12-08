@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use crate::config::{DbDriver, NodeConfig, SyncConfig, SyncMode, TableConfig};
+use crate::config::{DbDriver, NodeConfig, SyncConfig, TableConfig};
 use crate::core::errors::{SyncError, SyncResult};
 use crate::core::metadata::{
     ColumnSchema, ForeignKeySchema, PrimaryKeyGeneration, ReferentialAction, SchemaFingerprint,
@@ -871,9 +871,9 @@ impl PgMetadataInspector {
     }
 
     /// Preflights one configured table against real sealed peer schemas queried via
-    /// [`VerifiedSourceTableSchema`] keyed strictly by `(source_schema, source_table)`.
-    /// Rejects hand-crafted/unverified schemas, mismatched source drivers, and any config PK
-    /// mapping that deviates from actual endpoint primary keys.
+    /// [`VerifiedSourceTableSchema`] keyed strictly by `(peer_schema, peer_table)`.
+    /// Rejects hand-crafted/unverified schemas, mismatched peer drivers, disabled/excluded tables,
+    /// and any config PK mapping that deviates from actual endpoint primary keys.
     pub async fn preflight_table_for_config_with_sources(
         &self,
         config: &SyncConfig,
@@ -883,10 +883,42 @@ impl PgMetadataInspector {
         source_schemas: Option<&BTreeMap<(String, String), VerifiedSourceTableSchema>>,
         equivalence_options: StringPkEquivalenceOptions,
     ) -> SyncResult<PgTableMetadata> {
+        let (pg_node_id, _pg_node_cfg) = config.pg_node().ok_or_else(|| {
+            SyncError::ConfigurationError("SyncConfig does not declare a PostgreSQL node".into())
+        })?;
+        let matched = config.tables.iter().find(|(logical_name, _)| {
+            config.physical_table_for_node(logical_name, pg_node_id)
+                == Some((schema_name.to_owned(), table_name.to_owned()))
+        });
+        let Some((logical_name, table_cfg)) = matched else {
+            let meta = self.inspect_table_detail(schema_name, table_name).await?;
+            let options = PgPreflightOptions {
+                allow_secondary_unique_swap,
+                strict_string_pk_collation: matches!(
+                    config.type_policy.charset_policy,
+                    crate::config::CharsetPolicy::Strict
+                ),
+                allowed_nonstandard_unique_indexes: BTreeSet::new(),
+            };
+            validate_pg_table_preflight(&meta, &options)?;
+            if table_has_pg_string_pk(&meta) || source_schemas.is_some() {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "PostgreSQL table {schema_name}.{table_name} has no matching table mapping in SyncConfig; cannot verify primary keys and cross-engine collation"
+                )));
+            }
+            return Ok(meta);
+        };
+
+        let shape = config.table_sync_shape(logical_name);
+        if !shape.is_enabled() {
+            return Err(SyncError::ConfigurationError(format!(
+                "PostgreSQL table {schema_name}.{table_name} (logical {logical_name:?}) is disabled or excluded from all enabled links"
+            )));
+        }
         let meta = self.inspect_table_detail(schema_name, table_name).await?;
         let options = PgPreflightOptions {
             allow_secondary_unique_swap,
-            strict_string_pk_collation: config.pipeline.mode == SyncMode::Bidirectional
+            strict_string_pk_collation: shape.is_bidirectional()
                 || matches!(
                     config.type_policy.charset_policy,
                     crate::config::CharsetPolicy::Strict
@@ -895,37 +927,31 @@ impl PgMetadataInspector {
         };
         validate_pg_table_preflight(&meta, &options)?;
 
-        let peer_node = config.source_node();
-        let mut matched_mapping = false;
-        for table_cfg in config.tables.values() {
-            let cfg_schema = table_cfg
-                .target_schema
-                .as_deref()
-                .or_else(|| self.pool.node_config().schema.as_deref())
-                .unwrap_or("public");
-            if cfg_schema == schema_name && table_cfg.target == table_name {
-                matched_mapping = true;
-                validate_configured_table_string_pks(
-                    peer_node,
-                    table_cfg,
-                    &meta,
-                    source_schemas,
-                    equivalence_options,
-                )?;
-            }
-        }
-        if !matched_mapping && (table_has_pg_string_pk(&meta) || source_schemas.is_some()) {
-            return Err(SyncError::SchemaMismatch(format!(
-                "PostgreSQL table {schema_name}.{table_name} has no matching table mapping in SyncConfig; cannot verify primary keys and cross-engine collation"
-            )));
-        }
+        let (peer_node_id, peer_node_cfg) = resolve_peer_node_for_table(config, pg_node_id, &shape)?;
+        let (peer_schema, peer_table) = config
+            .physical_table_for_node(logical_name, peer_node_id)
+            .ok_or_else(|| {
+                SyncError::ConfigurationError(format!(
+                    "cannot resolve peer physical table for logical table {logical_name:?} on node {peer_node_id:?}"
+                ))
+            })?;
+        validate_configured_table_string_pks(
+            Some(peer_node_cfg),
+            &peer_schema,
+            &peer_table,
+            table_cfg,
+            &meta,
+            source_schemas,
+            equivalence_options,
+        )?;
         Ok(meta)
     }
 
-    /// Runs startup preflight across EVERY table in `SyncConfig`, enforcing exact PK alignment and
-    /// cross-engine string primary-key collation equivalence strictly against live-queried
-    /// [`VerifiedSourceTableSchema`] entries keyed by `(source_schema, source_table)`.
-    /// Fails closed when verified peer metadata is missing or comes from a mismatched driver.
+    /// Runs startup preflight across all tables in the active links' effective sets (`SPEC.md`
+    /// §12.1 #6), enforcing exact PK alignment, cross-engine string PK equivalence strictly
+    /// against live-queried [`VerifiedSourceTableSchema`], and live-DB FK closure
+    /// (`SPEC.md` §2.4 #7, §12.1 #3, §20 D-4) on every enabled inbound PG link.
+    /// Excluded or globally disabled tables are skipped from structural/type preflight.
     pub async fn preflight_config(
         &self,
         config: &SyncConfig,
@@ -933,22 +959,75 @@ impl PgMetadataInspector {
         table_options: &PgPreflightOptions,
         equivalence_options: StringPkEquivalenceOptions,
     ) -> SyncResult<BTreeMap<String, PgTableMetadata>> {
-        let pg_node_schema = self
-            .pool
-            .node_config()
-            .schema
-            .as_deref()
-            .unwrap_or("public");
-        let peer_node = config.source_node();
+        let (pg_node_id, _pg_node_cfg) = config.pg_node().ok_or_else(|| {
+            SyncError::ConfigurationError("SyncConfig does not declare a PostgreSQL node".into())
+        })?;
+        if let Some(audit_id) = config.audit_node_id() {
+            let audit_is_pg = config
+                .nodes
+                .get(audit_id)
+                .is_some_and(|n| n.driver == DbDriver::Postgres);
+            if !audit_is_pg || audit_id != pg_node_id {
+                return Err(SyncError::ConfigurationError(format!(
+                    "V1 audit_node {audit_id:?} must reference PostgreSQL node {pg_node_id:?}"
+                )));
+            }
+        }
+
+        let enabled_pg_links: Vec<(&str, &crate::config::LinkConfig)> = config
+            .enabled_links()
+            .into_iter()
+            .filter(|(_, link)| link.source_node == pg_node_id || link.target_node == pg_node_id)
+            .collect();
+        if enabled_pg_links.is_empty() {
+            return Err(SyncError::ConfigurationError(format!(
+                "no enabled links reference PostgreSQL node {pg_node_id:?}"
+            )));
+        }
+
+        let mut effective_logical = BTreeSet::new();
+        for (link_id, _) in &enabled_pg_links {
+            for logical in config.effective_tables_for_link(link_id) {
+                effective_logical.insert(logical);
+            }
+        }
+        if effective_logical.is_empty() {
+            return Err(SyncError::ConfigurationError(format!(
+                "enabled links for PostgreSQL node {pg_node_id:?} have an empty effective table set"
+            )));
+        }
+
         let mut results = BTreeMap::new();
-        for (logical_key, table_cfg) in &config.tables {
-            let schema_name = table_cfg.target_schema.as_deref().unwrap_or(pg_node_schema);
-            let meta = self
-                .inspect_table_detail(schema_name, &table_cfg.target)
-                .await?;
+        for logical_key in &effective_logical {
+            let table_cfg = config.tables.get(logical_key).ok_or_else(|| {
+                SyncError::ConfigurationError(format!(
+                    "effective table {logical_key:?} missing from [tables]"
+                ))
+            })?;
+            let (schema_name, pg_table) = config
+                .physical_table_for_node(logical_key, pg_node_id)
+                .ok_or_else(|| {
+                    SyncError::ConfigurationError(format!(
+                        "cannot resolve PG physical table for {logical_key:?}"
+                    ))
+                })?;
+            let meta = self.inspect_table_detail(&schema_name, &pg_table).await?;
             validate_pg_table_preflight(&meta, table_options)?;
+
+            let shape = config.table_sync_shape(logical_key);
+            let (peer_node_id, peer_node_cfg) =
+                resolve_peer_node_for_table(config, pg_node_id, &shape)?;
+            let (peer_schema, peer_table) = config
+                .physical_table_for_node(logical_key, peer_node_id)
+                .ok_or_else(|| {
+                    SyncError::ConfigurationError(format!(
+                        "cannot resolve peer physical table for {logical_key:?} on {peer_node_id:?}"
+                    ))
+                })?;
             validate_configured_table_string_pks(
-                peer_node,
+                Some(peer_node_cfg),
+                &peer_schema,
+                &peer_table,
                 table_cfg,
                 &meta,
                 source_schemas,
@@ -956,7 +1035,57 @@ impl PgMetadataInspector {
             )?;
             results.insert(logical_key.clone(), meta);
         }
+
+        for (link_id, link) in &enabled_pg_links {
+            if link.target_node == pg_node_id {
+                validate_pg_link_fk_closure(config, link_id, &results)?;
+            }
+        }
         Ok(results)
+    }
+
+    /// Runs live-DB foreign-key closure validation on `link_id` (`SPEC.md` §2.4 #7, §12.1 #3, §20 D-4).
+    /// Inspects real PostgreSQL foreign keys for every effective table on `link_id` and rejects if
+    /// any effective child table references a parent table that is excluded, disabled, or undeclared.
+    pub async fn check_link_fk_closure(
+        &self,
+        config: &SyncConfig,
+        link_id: &str,
+    ) -> SyncResult<()> {
+        let link = config.links.get(link_id).ok_or_else(|| {
+            SyncError::ConfigurationError(format!("unknown link {link_id:?} in SyncConfig"))
+        })?;
+        if !link.enabled {
+            return Ok(());
+        }
+        let (pg_node_id, _) = config.pg_node().ok_or_else(|| {
+            SyncError::ConfigurationError("SyncConfig does not declare a PostgreSQL node".into())
+        })?;
+        if link.target_node != pg_node_id {
+            return Err(SyncError::ConfigurationError(format!(
+                "check_link_fk_closure called for link {link_id:?} whose target {:?} is not PostgreSQL node {pg_node_id:?}",
+                link.target_node
+            )));
+        }
+        let effective = config.effective_tables_for_link(link_id);
+        if effective.is_empty() {
+            return Err(SyncError::ConfigurationError(format!(
+                "enabled link {link_id:?} has an empty effective table set"
+            )));
+        }
+        let mut inspected = BTreeMap::new();
+        for logical in effective {
+            let (pg_schema, pg_table) = config
+                .physical_table_for_node(&logical, pg_node_id)
+                .ok_or_else(|| {
+                    SyncError::ConfigurationError(format!(
+                        "cannot resolve PG physical table for {logical:?} on link {link_id:?}"
+                    ))
+                })?;
+            let meta = self.inspect_table_detail(&pg_schema, &pg_table).await?;
+            inspected.insert(logical, meta);
+        }
+        validate_pg_link_fk_closure(config, link_id, &inspected)
     }
 
     /// Checks runtime and/or installation privileges on the target schema and business tables.
@@ -1395,57 +1524,190 @@ fn is_source_string_type(col: &ColumnSchema) -> bool {
     )
 }
 
+/// Validates live-DB foreign-key closure for `link_id` using inspected target PG metadata
+/// (`SPEC.md` §2.4 #7, §12.1 #3, §20 D-4).
+///
+/// Rejects if any effective child table on `link_id` has a real PostgreSQL foreign key referencing
+/// a parent `(schema, table)` that is excluded, globally disabled, or outside `link_id`'s
+/// effective table set.
+pub fn validate_pg_link_fk_closure(
+    config: &SyncConfig,
+    link_id: &str,
+    inspected_tables: &BTreeMap<String, PgTableMetadata>,
+) -> SyncResult<()> {
+    let link = config.links.get(link_id).ok_or_else(|| {
+        SyncError::ConfigurationError(format!("unknown link {link_id:?} in SyncConfig"))
+    })?;
+    if !link.enabled {
+        return Ok(());
+    }
+    let (pg_node_id, _) = config.pg_node().ok_or_else(|| {
+        SyncError::ConfigurationError("SyncConfig does not declare a PostgreSQL node".into())
+    })?;
+    if link.target_node != pg_node_id {
+        return Err(SyncError::ConfigurationError(format!(
+            "validate_pg_link_fk_closure target {:?} is not PostgreSQL node {pg_node_id:?}",
+            link.target_node
+        )));
+    }
+    let effective_logical = config.effective_tables_for_link(link_id);
+    if effective_logical.is_empty() {
+        return Err(SyncError::ConfigurationError(format!(
+            "enabled link {link_id:?} has an empty effective table set"
+        )));
+    }
+
+    let mut effective_physical: BTreeSet<(String, String)> = BTreeSet::new();
+    for logical in &effective_logical {
+        let phys = config
+            .physical_table_for_node(logical, pg_node_id)
+            .ok_or_else(|| {
+                SyncError::ConfigurationError(format!(
+                    "cannot resolve PG physical table for effective table {logical:?}"
+                ))
+            })?;
+        effective_physical.insert(phys);
+    }
+
+    let describe_unselected = |ref_schema: &str, ref_table: &str| -> &'static str {
+        let matching_logical = config.tables.iter().find(|(name, _)| {
+            config.physical_table_for_node(name, pg_node_id)
+                == Some((ref_schema.to_owned(), ref_table.to_owned()))
+        });
+        match matching_logical {
+            Some((name, _)) if !config.is_table_enabled(name) => "globally disabled",
+            Some(_) => "excluded/unselected on this link",
+            None => "not declared in this link's effective set",
+        }
+    };
+
+    for logical in &effective_logical {
+        let meta = inspected_tables.get(logical).ok_or_else(|| {
+            SyncError::SchemaMismatch(format!(
+                "missing inspected PostgreSQL metadata for effective table {logical:?} during FK closure check"
+            ))
+        })?;
+        for fk in &meta.schema.foreign_keys {
+            let parent = (fk.referenced_schema.clone(), fk.referenced_table.clone());
+            if !effective_physical.contains(&parent) {
+                let reason = describe_unselected(&fk.referenced_schema, &fk.referenced_table);
+                return Err(SyncError::SchemaMismatch(format!(
+                    "link {link_id:?} live FK closure violation: child {}.{} (logical {logical:?}) references parent {}.{} via constraint {:?} which is {reason} (SPEC §2.4 #7, §20 D-4)",
+                    meta.schema.schema_name,
+                    meta.schema.table_name,
+                    fk.referenced_schema,
+                    fk.referenced_table,
+                    fk.name
+                )));
+            }
+        }
+        for scoped in &meta.inheritance_outgoing_foreign_keys {
+            let parent = (
+                scoped.fk.referenced_schema.clone(),
+                scoped.fk.referenced_table.clone(),
+            );
+            if !effective_physical.contains(&parent) {
+                let reason = describe_unselected(
+                    &scoped.fk.referenced_schema,
+                    &scoped.fk.referenced_table,
+                );
+                return Err(SyncError::SchemaMismatch(format!(
+                    "link {link_id:?} live FK closure violation: child {}.{} (logical {logical:?}) references parent {}.{} via constraint {:?} which is {reason} (SPEC §2.4 #7, §20 D-4)",
+                    scoped.child_schema,
+                    scoped.child_table,
+                    scoped.fk.referenced_schema,
+                    scoped.fk.referenced_table,
+                    scoped.fk.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_peer_node_for_table<'a>(
+    config: &'a SyncConfig,
+    pg_node_id: &str,
+    shape: &crate::config::TableSyncShape,
+) -> SyncResult<(&'a str, &'a NodeConfig)> {
+    let peer_id = match shape {
+        crate::config::TableSyncShape::Bidirectional => config
+            .mysql_node()
+            .map(|(id, _)| id)
+            .or_else(|| {
+                config
+                    .nodes
+                    .keys()
+                    .find(|id| id.as_str() != pg_node_id)
+                    .map(String::as_str)
+            })
+            .ok_or_else(|| {
+                SyncError::ConfigurationError(
+                    "bidirectional table requires a peer node in SyncConfig".into(),
+                )
+            })?,
+        crate::config::TableSyncShape::OneWay {
+            source_node,
+            target_node,
+            ..
+        } => {
+            if target_node == pg_node_id {
+                source_node.as_str()
+            } else if source_node == pg_node_id {
+                target_node.as_str()
+            } else {
+                return Err(SyncError::ConfigurationError(format!(
+                    "one-way link ({source_node} -> {target_node}) does not include PostgreSQL node {pg_node_id:?}"
+                )));
+            }
+        }
+        crate::config::TableSyncShape::Disabled => {
+            return Err(SyncError::ConfigurationError(
+                "disabled table cannot be preflighted".into(),
+            ));
+        }
+    };
+    let node = config.nodes.get(peer_id).ok_or_else(|| {
+        SyncError::ConfigurationError(format!("missing peer node {peer_id:?} in SyncConfig"))
+    })?;
+    Ok((peer_id, node))
+}
+
 fn resolve_expected_source_node<'a>(
     peer_node: Option<&'a NodeConfig>,
-    table_cfg: &TableConfig,
+    expected_src_table: &str,
 ) -> SyncResult<&'a NodeConfig> {
     let Some(node) = peer_node else {
         return Err(SyncError::ConfigurationError(format!(
-            "cannot resolve source endpoint for table {:?}: missing source node configuration",
-            table_cfg.source
+            "cannot resolve peer endpoint for table {expected_src_table:?}: missing peer node configuration"
         )));
     };
     if matches!(node.driver, DbDriver::Unsupported(_)) {
         return Err(SyncError::UnsupportedOperation(format!(
-            "unsupported peer database driver {:?} for table {:?}",
-            node.driver, table_cfg.source
+            "unsupported peer database driver {:?} for table {expected_src_table:?}",
+            node.driver
         )));
     }
     Ok(node)
 }
 
-fn resolve_expected_source_schema<'a>(
-    peer_node: &'a NodeConfig,
-    table_cfg: &'a TableConfig,
-) -> SyncResult<&'a str> {
-    if let Some(explicit) = table_cfg.source_schema.as_deref() {
-        return Ok(explicit);
-    }
-    match &peer_node.driver {
-        DbDriver::Mysql55 => Ok(peer_node.database.as_str()),
-        DbDriver::Postgres => Ok(peer_node.schema.as_deref().unwrap_or("public")),
-        DbDriver::Unsupported(driver) => Err(SyncError::UnsupportedOperation(format!(
-            "unsupported peer database driver {driver:?} for table {:?}",
-            table_cfg.source
-        ))),
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn validate_configured_table_string_pks(
     peer_node: Option<&NodeConfig>,
+    expected_src_schema: &str,
+    expected_src_table: &str,
     table_cfg: &TableConfig,
     pg_meta: &PgTableMetadata,
     source_schemas: Option<&BTreeMap<(String, String), VerifiedSourceTableSchema>>,
     equivalence_options: StringPkEquivalenceOptions,
 ) -> SyncResult<()> {
-    let expected_src_node = resolve_expected_source_node(peer_node, table_cfg)?;
+    let expected_src_node = resolve_expected_source_node(peer_node, expected_src_table)?;
     let expected_src_driver = &expected_src_node.driver;
-    let expected_src_schema = resolve_expected_source_schema(expected_src_node, table_cfg)?;
     let qualified_pg_tbl = format!(
         "{}.{}",
         pg_meta.schema.schema_name, pg_meta.schema.table_name
     );
-    let qualified_src_tbl = format!("{expected_src_schema}.{}", table_cfg.source);
+    let qualified_src_tbl = format!("{expected_src_schema}.{expected_src_table}");
 
     // Step 1: Verify the configured PK mapping matches the ACTUAL PostgreSQL primary key
     // in exact column set and order so remapping to non-string columns can NEVER bypass checks.
@@ -1457,14 +1719,17 @@ fn validate_configured_table_string_pks(
         )));
     }
 
-    // Step 2: Require live-queried sealed peer metadata matched strictly by `(source_schema, source_table)`
-    // AND matching the configured source node's FULL endpoint `(driver, host, port, database)`.
+    // Step 2: Require live-queried sealed peer metadata matched strictly by `(peer_schema, peer_table)`
+    // AND matching the configured peer node's FULL endpoint `(driver, host, port, database)`.
     let Some(schema_map) = source_schemas else {
         return Err(SyncError::SchemaMismatch(format!(
             "preflight for {qualified_src_tbl} -> {qualified_pg_tbl} requires live-queried VerifiedSourceTableSchema metadata (cannot synthesize)"
         )));
     };
-    let lookup_key = (expected_src_schema.to_owned(), table_cfg.source.clone());
+    let lookup_key = (
+        expected_src_schema.to_owned(),
+        expected_src_table.to_owned(),
+    );
     let Some(verified_src) = schema_map.get(&lookup_key) else {
         return Err(SyncError::SchemaMismatch(format!(
             "live-queried source metadata missing full qualified table {qualified_src_tbl}"
@@ -1490,7 +1755,7 @@ fn validate_configured_table_string_pks(
     validate_driver_storage_engine(expected_src_driver, &verified_src.schema)?;
 
     let src_tbl = &verified_src.schema;
-    if src_tbl.schema_name != expected_src_schema || src_tbl.table_name != table_cfg.source {
+    if src_tbl.schema_name != expected_src_schema || src_tbl.table_name != expected_src_table {
         return Err(SyncError::SchemaMismatch(format!(
             "queried source metadata {}.{} does not match expected qualified table {qualified_src_tbl}",
             src_tbl.schema_name, src_tbl.table_name
@@ -1975,16 +2240,18 @@ mod tests {
         meta.schema.primary_key = vec!["code".into()];
         let tbl_cfg = cfg.tables.get("orders").unwrap().clone();
 
-        // 1. Switch config source node to Postgres so C.UTF-8 PG metadata is valid for engine=Postgres.
+        // 1. Switch config peer node to Postgres so C.UTF-8 PG metadata is valid for engine=Postgres.
         let mut pg_peer_cfg = cfg.clone();
         pg_peer_cfg.nodes.get_mut("mysql_source").unwrap().driver = DbDriver::Postgres;
-        let pg_peer = pg_peer_cfg.source_node();
-        let mysql_peer = cfg.source_node();
+        let pg_peer = pg_peer_cfg.nodes.get("mysql_source");
+        let mysql_peer = cfg.mysql_node().map(|(_, n)| n);
 
         // Missing source_schemas MUST fail closed rather than synthesize.
         assert!(matches!(
             validate_configured_table_string_pks(
                 pg_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &meta,
                 None,
@@ -2029,6 +2296,8 @@ mod tests {
         assert!(matches!(
             validate_configured_table_string_pks(
                 mysql_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &meta,
                 Some(&pg_sealed_map),
@@ -2069,6 +2338,8 @@ mod tests {
             assert!(matches!(
                 validate_configured_table_string_pks(
                     pg_peer,
+                    "source_db",
+                    "orders",
                     &tbl_cfg,
                     &meta,
                     Some(&wrong_ep_map),
@@ -2096,6 +2367,8 @@ mod tests {
         assert!(matches!(
             validate_configured_table_string_pks(
                 pg_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &meta,
                 Some(&inner_mismatch_map),
@@ -2122,6 +2395,8 @@ mod tests {
         assert!(matches!(
             validate_configured_table_string_pks(
                 pg_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &meta,
                 Some(&wrong_schema_map),
@@ -2136,6 +2411,8 @@ mod tests {
         assert!(matches!(
             validate_configured_table_string_pks(
                 pg_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &target_only_drift_meta,
                 Some(&pg_sealed_map),
@@ -2152,6 +2429,8 @@ mod tests {
         assert!(matches!(
             validate_configured_table_string_pks(
                 pg_peer,
+                "source_db",
+                "orders",
                 &id_cfg,
                 &pg_id_meta,
                 Some(&pg_sealed_map),
@@ -2164,6 +2443,8 @@ mod tests {
         assert!(
             validate_configured_table_string_pks(
                 pg_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &meta,
                 Some(&pg_sealed_map),
@@ -2207,6 +2488,8 @@ mod tests {
         assert!(matches!(
             validate_configured_table_string_pks(
                 mysql_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &meta,
                 Some(&mysql_bin_str_map),
@@ -2250,6 +2533,8 @@ mod tests {
         assert!(
             validate_configured_table_string_pks(
                 mysql_peer,
+                "source_db",
+                "orders",
                 &tbl_cfg,
                 &meta,
                 Some(&mysql_varbinary_map),
@@ -2257,5 +2542,75 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn live_fk_closure_rejects_excluded_or_disabled_parent_and_allows_closed_and_self_ref() {
+        let cfg = SyncConfig::load_from_str(include_str!("../../../config.example.toml"))
+            .expect("load v2 example config");
+        let mut users = sample_meta();
+        users.schema.table_name = "users".into();
+        let mut order_items = sample_meta();
+        order_items.schema.table_name = "order_items".into();
+        order_items.schema.foreign_keys.push(ForeignKeySchema {
+            name: "fk_order_items_users".into(),
+            columns: vec!["id".into()],
+            referenced_schema: "mirror".into(),
+            referenced_table: "users".into(),
+            referenced_columns: vec!["id".into()],
+            on_update: ReferentialAction::NoAction,
+            on_delete: ReferentialAction::NoAction,
+            deferrable: false,
+            initially_deferred: false,
+        });
+        // Self-referencing FK is allowed.
+        order_items.schema.foreign_keys.push(ForeignKeySchema {
+            name: "fk_order_items_self".into(),
+            columns: vec!["id".into()],
+            referenced_schema: "mirror".into(),
+            referenced_table: "order_items".into(),
+            referenced_columns: vec!["id".into()],
+            on_update: ReferentialAction::NoAction,
+            on_delete: ReferentialAction::NoAction,
+            deferrable: false,
+            initially_deferred: false,
+        });
+        let mut price_list = sample_meta();
+        price_list.schema.table_name = "price_list".into();
+
+        let inspected = BTreeMap::from([
+            ("users".to_owned(), users.clone()),
+            ("order_items".to_owned(), order_items.clone()),
+            ("price_list".to_owned(), price_list.clone()),
+        ]);
+        validate_pg_link_fk_closure(&cfg, "mysql_to_pg", &inspected).expect("closed FK set passes");
+
+        // Reference excluded `audit_log` -> must fail closed!
+        let mut bad_excluded = inspected.clone();
+        bad_excluded
+            .get_mut("order_items")
+            .unwrap()
+            .schema
+            .foreign_keys
+            .push(ForeignKeySchema {
+                name: "fk_order_items_audit".into(),
+                columns: vec!["id".into()],
+                referenced_schema: "mirror".into(),
+                referenced_table: "audit_log".into(),
+                referenced_columns: vec!["id".into()],
+                on_update: ReferentialAction::NoAction,
+                on_delete: ReferentialAction::NoAction,
+                deferrable: false,
+                initially_deferred: false,
+            });
+        let err = validate_pg_link_fk_closure(&cfg, "mysql_to_pg", &bad_excluded).unwrap_err();
+        assert!(matches!(err, SyncError::SchemaMismatch(ref msg) if msg.contains("audit_log")));
+
+        // Globally disabled `users` -> `order_items` FK to `users` must fail closed!
+        let mut disabled_cfg = cfg.clone();
+        disabled_cfg.disabled_tables.insert("users".into());
+        let err_disabled =
+            validate_pg_link_fk_closure(&disabled_cfg, "mysql_to_pg", &inspected).unwrap_err();
+        assert!(matches!(err_disabled, SyncError::SchemaMismatch(ref msg) if msg.contains("users")));
     }
 }

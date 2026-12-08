@@ -1,4 +1,4 @@
-//! Static semantic validator for [`SyncConfig`] (`PLAN.md` Milestone 1.5).
+//! Static semantic validator for [`SyncConfig`] (`PLAN.md` Milestone 1.5 & 3.6, `SPEC.md` §§ 2.3, 2.4, 12.1).
 //!
 //! Collects all validation issues into [`ValidationErrors`] instead of stopping
 //! at the first error so operators can fix configuration issues in a single pass.
@@ -8,14 +8,18 @@ use std::fmt;
 
 use thiserror::Error;
 
+use crate::config::topology::{effective_tables_for_link, matches_table_pattern};
 use crate::config::{
     BootstrapStrategy, ColumnMappingConfig, ConflictDetectType, ConflictResolveType, DbDriver,
     DecimalOverflowPolicy, NodeConfig, SUPPORTED_CONFIG_VERSION, SyncConfig, SyncMode, TableConfig,
     TlsMode, TypePolicyConfig, ZeroDatePolicy,
 };
 
-/// Upper bound for identifier length matching MySQL 5.5 / PostgreSQL limits.
+/// Upper bound for SQL identifier length matching MySQL 5.5 / PostgreSQL limits.
 const MAX_SQL_IDENTIFIER_LEN: usize = 63;
+
+/// Upper bound for UTF-8 node/group identifiers (`SPEC.md` §4.2 #3).
+const MAX_NODE_ID_BYTES: usize = 128;
 
 /// Supported MySQL source character sets for explicit transcoding (`SPEC.md` §10).
 const SUPPORTED_CHARSETS: &[&str] = &[
@@ -50,8 +54,74 @@ pub enum ValidationError {
     #[error("sync mode '{mode}' is not supported in V1 ({reason})")]
     UnsupportedSyncMode { mode: String, reason: &'static str },
 
-    #[error("a bidirectional V1 pipeline requires exactly two nodes, found {found}")]
-    BidirectionalNodeCount { found: usize },
+    #[error("a V1 pipeline requires exactly 2 nodes, found {found}")]
+    InvalidTopologyNodeCount { found: usize },
+
+    #[error("V1 topology requires one 'mysql55' node and one 'postgres' node ({reason})")]
+    InvalidV1NodeDrivers { reason: &'static str },
+
+    #[error(
+        "V1 requires each node group to contain exactly one node; group '{group}' is shared by '{first_node}' and '{second_node}'"
+    )]
+    DuplicateNodeGroup {
+        group: String,
+        first_node: String,
+        second_node: String,
+    },
+
+    #[error("pipeline.audit_node '{node}' must use the 'postgres' driver in V1, got '{driver}'")]
+    InvalidAuditNode { node: String, driver: String },
+
+    #[error("at least one link must be configured under [links]")]
+    EmptyLinks,
+
+    #[error("V1 topology supports at most 2 directed links, found {found}")]
+    TooManyLinks { found: usize },
+
+    #[error("at least one link under [links] must have enabled = true")]
+    NoEnabledLinks,
+
+    #[error("links.{link}.{field} references unknown node '{node}'")]
+    UnknownLinkNode {
+        link: String,
+        field: &'static str,
+        node: String,
+    },
+
+    #[error("links.{link} cannot connect node '{node}' to itself")]
+    SelfLoopLink { link: String, node: String },
+
+    #[error(
+        "links '{first_link}' and '{second_link}' duplicate direction '{source_node}' -> '{target_node}'"
+    )]
+    DuplicateLinkDirection {
+        first_link: String,
+        second_link: String,
+        source_node: String,
+        target_node: String,
+    },
+
+    #[error("links.{link}.{option} is reserved for V2 and is not supported in V1")]
+    ReservedV2Option { link: String, option: &'static str },
+
+    #[error("links.{link}.{list} entry '{pattern}' matched 0 declared [tables]")]
+    UnmatchedTablePattern {
+        link: String,
+        list: &'static str,
+        pattern: String,
+    },
+
+    #[error("enabled link '{link}' resolved to an empty effective table set")]
+    EmptyLinkEffectiveTables { link: String },
+
+    #[error(
+        "enabled link '{link}' includes table '{table}' whose depends_on parent '{dependency}' is not in that link's effective table set"
+    )]
+    MissingFkDependencyInLink {
+        link: String,
+        table: String,
+        dependency: String,
+    },
 
     #[error("{field} must name a configured pipeline endpoint, got '{node}'")]
     InvalidPolicyNode { field: String, node: String },
@@ -208,6 +278,13 @@ pub struct ValidationErrors {
 }
 
 impl ValidationErrors {
+    /// Creates a [`ValidationErrors`] container from a single error.
+    pub fn from_single(error: ValidationError) -> Self {
+        Self {
+            errors: vec![error],
+        }
+    }
+
     /// Returns the slice of validation errors.
     pub fn errors(&self) -> &[ValidationError] {
         &self.errors
@@ -254,12 +331,14 @@ pub fn validate_config(config: &SyncConfig) -> Result<(), ValidationErrors> {
 
     validate_nodes(config, &mut errors);
     validate_pipeline(config, &mut errors);
+    validate_links(config, &mut errors);
     validate_bootstrap(config, &mut errors);
     validate_conflict(config, &mut errors);
     validate_payload(config, &mut errors);
     validate_resources(config, &mut errors);
     validate_type_policy("type_policy", &config.type_policy, &mut errors);
     validate_tables(config, &mut errors);
+    validate_table_selection(config, &mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -274,9 +353,60 @@ fn validate_nodes(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
         return;
     }
 
+    if config.nodes.len() != 2 {
+        errors.push(ValidationError::InvalidTopologyNodeCount {
+            found: config.nodes.len(),
+        });
+    }
+
+    for node_id in config.node_groups.keys() {
+        if !config.nodes.contains_key(node_id) {
+            errors.push(ValidationError::InvalidPolicyNode {
+                field: format!("nodes.{node_id}.group"),
+                node: node_id.clone(),
+            });
+        }
+    }
+
+    let mut seen_groups: HashMap<String, String> = HashMap::new();
+    let mut mysql_count = 0usize;
+    let mut pg_count = 0usize;
+    let mut has_unsupported_driver = false;
+
     for (node_name, node) in &config.nodes {
-        validate_config_key("nodes", node_name, errors);
+        validate_node_id(&format!("nodes.{node_name}"), node_name, errors);
+        if let Some(group) = config.node_groups.get(node_name) {
+            validate_node_id(&format!("nodes.{node_name}.group"), group, errors);
+        }
+        if let Some(effective_group) = config.node_group(node_name)
+            && !effective_group.is_empty()
+            && let Some(first_node) =
+                seen_groups.insert(effective_group.to_owned(), node_name.clone())
+        {
+            errors.push(ValidationError::DuplicateNodeGroup {
+                group: effective_group.to_owned(),
+                first_node,
+                second_node: node_name.clone(),
+            });
+        }
+
+        match &node.driver {
+            DbDriver::Mysql55 => mysql_count += 1,
+            DbDriver::Postgres => pg_count += 1,
+            DbDriver::Unsupported(_) => has_unsupported_driver = true,
+        }
+
         validate_node(node_name, node, errors);
+    }
+
+    if config.nodes.len() == 2 && !has_unsupported_driver && (mysql_count != 1 || pg_count != 1) {
+        errors.push(ValidationError::InvalidV1NodeDrivers {
+            reason: if mysql_count == 2 {
+                "found two 'mysql55' nodes"
+            } else {
+                "found two 'postgres' nodes"
+            },
+        });
     }
 }
 
@@ -496,43 +626,40 @@ fn validate_pipeline(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
         }),
     }
 
-    if pipeline.mode == SyncMode::Bidirectional && config.nodes.len() != 2 {
-        errors.push(ValidationError::BidirectionalNodeCount {
-            found: config.nodes.len(),
-        });
+    if let Some(audit_node_id) = pipeline.audit_node.as_deref() {
+        match config.nodes.get(audit_node_id) {
+            None => errors.push(ValidationError::InvalidPolicyNode {
+                field: "pipeline.audit_node".to_owned(),
+                node: audit_node_id.to_owned(),
+            }),
+            Some(node) if !matches!(node.driver, DbDriver::Postgres | DbDriver::Unsupported(_)) => {
+                errors.push(ValidationError::InvalidAuditNode {
+                    node: audit_node_id.to_owned(),
+                    driver: node.driver.to_string(),
+                });
+            }
+            Some(_) => {}
+        }
     }
 
-    let source_node = config.nodes.get(&pipeline.source);
-    if source_node.is_none() {
-        errors.push(ValidationError::UnknownNodeReference {
-            field: "source",
-            node: pipeline.source.clone(),
-        });
-    }
-
-    let target_node = config.nodes.get(&pipeline.target);
-    if target_node.is_none() {
-        errors.push(ValidationError::UnknownNodeReference {
-            field: "target",
-            node: pipeline.target.clone(),
-        });
-    }
-
-    if !pipeline.source.is_empty() && pipeline.source == pipeline.target {
-        errors.push(ValidationError::SameSourceAndTargetNode {
-            node: pipeline.source.clone(),
-        });
-    }
-
-    if let (Some(src), Some(tgt)) = (source_node, target_node)
-        && !matches!(src.driver, DbDriver::Unsupported(_))
-        && !matches!(tgt.driver, DbDriver::Unsupported(_))
-        && (src.driver != DbDriver::Mysql55 || tgt.driver != DbDriver::Postgres)
-    {
-        errors.push(ValidationError::UnsupportedPipelineDirection {
-            source_driver: src.driver.to_string(),
-            target_driver: tgt.driver.to_string(),
-        });
+    if config.links.is_empty() {
+        if config.nodes.get(&pipeline.source).is_none() {
+            errors.push(ValidationError::UnknownNodeReference {
+                field: "source",
+                node: pipeline.source.clone(),
+            });
+        }
+        if config.nodes.get(&pipeline.target).is_none() {
+            errors.push(ValidationError::UnknownNodeReference {
+                field: "target",
+                node: pipeline.target.clone(),
+            });
+        }
+        if !pipeline.source.is_empty() && pipeline.source == pipeline.target {
+            errors.push(ValidationError::SameSourceAndTargetNode {
+                node: pipeline.source.clone(),
+            });
+        }
     }
 
     if pipeline.batch_size == 0 {
@@ -602,6 +729,97 @@ fn validate_pipeline(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
     }
 }
 
+fn validate_links(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
+    if config.links.is_empty() {
+        errors.push(ValidationError::EmptyLinks);
+        return;
+    }
+
+    if config.links.len() > 2 {
+        errors.push(ValidationError::TooManyLinks {
+            found: config.links.len(),
+        });
+    }
+
+    let mut seen_directions: HashMap<(&str, &str), String> = HashMap::new();
+    let mut enabled_count = 0usize;
+
+    for (link_id, link) in &config.links {
+        validate_config_key("links", link_id, errors);
+
+        for reserved in link.reserved_fields_present() {
+            errors.push(ValidationError::ReservedV2Option {
+                link: link_id.clone(),
+                option: reserved,
+            });
+        }
+
+        let src_exists = config.nodes.contains_key(&link.source_node);
+        let tgt_exists = config.nodes.contains_key(&link.target_node);
+        if !src_exists {
+            errors.push(ValidationError::UnknownLinkNode {
+                link: link_id.clone(),
+                field: "source_node",
+                node: link.source_node.clone(),
+            });
+        }
+        if !tgt_exists {
+            errors.push(ValidationError::UnknownLinkNode {
+                link: link_id.clone(),
+                field: "target_node",
+                node: link.target_node.clone(),
+            });
+        }
+
+        if !link.source_node.is_empty() && link.source_node == link.target_node {
+            errors.push(ValidationError::SelfLoopLink {
+                link: link_id.clone(),
+                node: link.source_node.clone(),
+            });
+        } else if src_exists
+            && tgt_exists
+            && let Some(first_link) = seen_directions.insert(
+                (link.source_node.as_str(), link.target_node.as_str()),
+                link_id.clone(),
+            )
+        {
+            errors.push(ValidationError::DuplicateLinkDirection {
+                first_link,
+                second_link: link_id.clone(),
+                source_node: link.source_node.clone(),
+                target_node: link.target_node.clone(),
+            });
+        }
+
+        if link.batch_size == Some(0) {
+            errors.push(ValidationError::InvalidNumericValue {
+                field: format!("links.{link_id}.batch_size"),
+                reason: "must be > 0".to_owned(),
+            });
+        }
+        if link.poll_interval_ms == Some(0) {
+            errors.push(ValidationError::InvalidNumericValue {
+                field: format!("links.{link_id}.poll_interval_ms"),
+                reason: "must be > 0".to_owned(),
+            });
+        }
+        if link.retry_max_attempts == Some(0) {
+            errors.push(ValidationError::InvalidNumericValue {
+                field: format!("links.{link_id}.retry_max_attempts"),
+                reason: "must be >= 1".to_owned(),
+            });
+        }
+
+        if link.enabled {
+            enabled_count += 1;
+        }
+    }
+
+    if enabled_count == 0 {
+        errors.push(ValidationError::NoEnabledLinks);
+    }
+}
+
 fn validate_bootstrap(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
     let bootstrap = &config.bootstrap;
     validate_policy_node(
@@ -633,7 +851,7 @@ fn validate_bootstrap(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
             },
         });
     }
-    if config.pipeline.mode == SyncMode::Bidirectional
+    if config.is_bidirectional_pipeline()
         && !bootstrap.enabled
         && bootstrap.strategy != BootstrapStrategy::Skip
     {
@@ -642,12 +860,14 @@ fn validate_bootstrap(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
             reason: "use strategy = 'skip' to establish or verify the shared baseline without copying rows",
         });
     }
-    if config.pipeline.mode == SyncMode::OneWay
-        && config.authoritative_node_id() != config.pipeline.source
+    if config.is_one_way_pipeline()
+        && let Some(auth_node) = bootstrap.authoritative_node.as_deref()
+        && let Some((_, link)) = config.enabled_links().first()
+        && auth_node != link.source_node
     {
         errors.push(ValidationError::InvalidOption {
             field: "bootstrap.authoritative_node".into(),
-            reason: "a one-way pipeline uses its MySQL source as authority",
+            reason: "a one-way pipeline uses its enabled link source node as authority",
         });
     }
     if bootstrap.snapshot_batch_size == 0 {
@@ -677,8 +897,12 @@ fn validate_policy_node(
     errors: &mut Vec<ValidationError>,
 ) {
     if let Some(node) = node
-        && ((node != config.pipeline.source && node != config.pipeline.target)
-            || !config.nodes.contains_key(node))
+        && (!config.nodes.contains_key(node)
+            || (!config.links.is_empty()
+                && !config
+                    .links
+                    .values()
+                    .any(|link| link.source_node == node || link.target_node == node)))
     {
         errors.push(ValidationError::InvalidPolicyNode {
             field: field.into(),
@@ -810,8 +1034,8 @@ fn validate_tables(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
         validate_config_key("tables", table_key, errors);
         validate_table(config, table_key, table, errors);
 
-        let src_schema = config.effective_source_schema(table).unwrap_or("");
-        let qualified_source = format!("{src_schema}.{}", table.source);
+        let src_schema = config.effective_mysql_schema(table).unwrap_or("");
+        let qualified_source = format!("{src_schema}.{}", table.mysql_table());
         if let Some(first) = seen_sources.insert(qualified_source.clone(), table_key.clone()) {
             errors.push(ValidationError::DuplicateTableMapping {
                 side: "source",
@@ -821,8 +1045,8 @@ fn validate_tables(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
             });
         }
 
-        let tgt_schema = config.effective_target_schema(table);
-        let qualified_target = format!("{tgt_schema}.{}", table.target);
+        let tgt_schema = config.effective_pg_schema(table);
+        let qualified_target = format!("{tgt_schema}.{}", table.pg_table());
         if let Some(first) = seen_targets.insert(qualified_target.clone(), table_key.clone()) {
             errors.push(ValidationError::DuplicateTableMapping {
                 side: "target",
@@ -833,7 +1057,78 @@ fn validate_tables(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
         }
     }
 
+    for disabled in &config.disabled_tables {
+        if !config.tables.contains_key(disabled) {
+            errors.push(ValidationError::InvalidOption {
+                field: format!("tables.{disabled}.enabled"),
+                reason: "unknown table referenced in disabled_tables",
+            });
+        }
+    }
+
     detect_dependency_cycles(config, errors);
+}
+
+fn validate_table_selection(config: &SyncConfig, errors: &mut Vec<ValidationError>) {
+    if config.tables.is_empty() || config.links.is_empty() {
+        return;
+    }
+
+    for (link_id, link) in &config.links {
+        for pattern in &link.include_tables {
+            if !config
+                .tables
+                .keys()
+                .any(|name| matches_table_pattern(pattern, name))
+            {
+                errors.push(ValidationError::UnmatchedTablePattern {
+                    link: link_id.clone(),
+                    list: "include_tables",
+                    pattern: pattern.clone(),
+                });
+            }
+        }
+        for pattern in &link.exclude_tables {
+            if !config
+                .tables
+                .keys()
+                .any(|name| matches_table_pattern(pattern, name))
+            {
+                errors.push(ValidationError::UnmatchedTablePattern {
+                    link: link_id.clone(),
+                    list: "exclude_tables",
+                    pattern: pattern.clone(),
+                });
+            }
+        }
+
+        if !link.enabled {
+            continue;
+        }
+
+        let effective = effective_tables_for_link(config, link);
+        if effective.is_empty() {
+            errors.push(ValidationError::EmptyLinkEffectiveTables {
+                link: link_id.clone(),
+            });
+            continue;
+        }
+
+        let effective_set: HashSet<&str> = effective.iter().map(String::as_str).collect();
+        for table_name in &effective {
+            if let Some(table_cfg) = config.tables.get(table_name) {
+                for dep in &table_cfg.depends_on {
+                    if config.tables.contains_key(dep) && !effective_set.contains(dep.as_str()) {
+                        errors.push(ValidationError::MissingFkDependencyInLink {
+                            link: link_id.clone(),
+                            table: table_name.clone(),
+                            dependency: dep.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn validate_table(
@@ -1604,6 +1899,32 @@ fn validate_pipeline_id(id: &str, errors: &mut Vec<ValidationError>) {
             field: "pipeline.id".to_owned(),
             value: id.to_owned(),
             reason: "must contain only ASCII letters, digits, '-' or '_'",
+        });
+    }
+}
+
+fn validate_node_id(field: &str, value: &str, errors: &mut Vec<ValidationError>) {
+    if value.is_empty() {
+        errors.push(ValidationError::InvalidIdentifier {
+            field: field.to_owned(),
+            value: value.to_owned(),
+            reason: "node ID must not be empty",
+        });
+        return;
+    }
+    if value.len() > MAX_NODE_ID_BYTES {
+        errors.push(ValidationError::InvalidIdentifier {
+            field: field.to_owned(),
+            value: value.to_owned(),
+            reason: "node ID exceeds maximum length of 128 UTF-8 bytes",
+        });
+        return;
+    }
+    if value.trim() != value || value.chars().any(char::is_control) {
+        errors.push(ValidationError::InvalidIdentifier {
+            field: field.to_owned(),
+            value: value.to_owned(),
+            reason: "node ID must not contain control characters or surrounding whitespace",
         });
     }
 }

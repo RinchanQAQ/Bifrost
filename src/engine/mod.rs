@@ -6,4 +6,5 @@
 pub mod pipeline;
 pub mod recovery;
 pub mod retry;
+pub mod routing;
 pub mod scheduler;

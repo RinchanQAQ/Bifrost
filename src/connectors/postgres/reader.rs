@@ -1,7 +1,7 @@
 //! Reads PostgreSQL events without replacing captured wire images with live data.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Write,
     num::NonZeroUsize,
     time::Duration,
@@ -19,9 +19,11 @@ use crate::core::{
     models::{
         AffectedKey, ChangeRow, EventChangeMapping, EventIdentity, EventScope,
         MAX_PK_PAYLOAD_BYTES, OpType, OutboxEvent, PkComponent, PkPayload, SyncValue,
+        TableCaptureMode,
     },
     row_payload::{ExternalColumnRead, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag},
 };
+use crate::engine::routing::LinkRouter;
 
 use super::{
     lease::PgLease,
@@ -67,10 +69,7 @@ impl PgReader {
                     "verified capture belongs to a different PostgreSQL source",
                 ));
             }
-            if mappings
-                .insert(table.table().mapping_name.clone(), table)
-                .is_some()
-            {
+            if mappings.insert(table.table().table.clone(), table).is_some() {
                 return Err(config_error("duplicate PostgreSQL source mapping"));
             }
         }
@@ -92,44 +91,192 @@ impl PgReader {
         lease: &mut PgLease,
         limit: usize,
     ) -> SyncResult<Vec<OutboxEvent>> {
+        self.poll_pending_filtered(lease, limit, None).await
+    }
+
+    /// Reads visible pending events optionally filtered to `allowed_tables` (`SPEC.md` §3.3, §9.7, §20 T-1).
+    ///
+    /// Filtered-out events remain `status = 0` (`PENDING`) with `attempts` unchanged and no
+    /// cursor/watermark skip. Returns `Ok(Vec::new())` when `allowed_tables` is `Some(empty)`.
+    pub async fn poll_pending_filtered(
+        &self,
+        lease: &mut PgLease,
+        limit: usize,
+        allowed_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        self.verify_lease(lease)?;
+        lease.heartbeat().await?;
+        if allowed_tables.is_some_and(BTreeSet::is_empty) {
+            return Ok(Vec::new());
+        }
+        let (tx, timeout) = lease
+            .source_transaction(IsolationLevel::ReadCommitted)
+            .await?;
+        self.verify_captures_in(&tx, timeout, allowed_tables).await?;
+        let result = self
+            .query_pending_in(&tx, timeout, limit, allowed_tables)
+            .await?;
+        run_pg(timeout, "finish PostgreSQL outbox poll", tx.commit()).await?;
+        Ok(result)
+    }
+
+    /// Polls pending events governed by `router` (`SPEC.md` §3.3, §9.7, §20 T-1):
+    /// - Any pending event whose table is outside `router.effective_tables()` returns
+    ///   `Err(SyncError::TableNotRouted(...))` without modifying, ACKing, or dead-lettering it.
+    /// - Tables in deferred add phases (`PendingAdd`..`SnapshotLoading`) are skipped cleanly and
+    ///   remain `status = 0` (`PENDING`) with `attempts` unchanged.
+    pub async fn poll_pending_routed(
+        &self,
+        lease: &mut PgLease,
+        limit: usize,
+        router: &LinkRouter,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        if router.scope().pipeline_id != self.scope.pipeline_id
+            || router.scope().source_node_id != self.scope.source_node_id
+            || router.scope().target_node_id != self.scope.peer_node_id
+        {
+            return Err(config_error(
+                "LinkRouter scope does not match PostgreSQL reader lease scope",
+            ));
+        }
         self.verify_lease(lease)?;
         lease.heartbeat().await?;
         let (tx, timeout) = lease
             .source_transaction(IsolationLevel::ReadCommitted)
             .await?;
-        for capture in self.tables.values() {
-            capture.verify_in(&tx, timeout).await?;
+        let outbox = self.outbox()?;
+        let effective_physical: Vec<&str> = router
+            .effective_tables()
+            .values()
+            .map(|spec| spec.physical_source_table.as_str())
+            .collect();
+        let unrouted = run_pg(
+            timeout,
+            "detect unrouted PostgreSQL outbox events",
+            tx.query_opt(
+                &format!(
+                    "SELECT table_name FROM {outbox}
+                     WHERE status = 0 AND NOT (table_name = ANY($1))
+                     ORDER BY id LIMIT 1"
+                ),
+                &[&effective_physical],
+            ),
+        )
+        .await?;
+        if let Some(row) = unrouted {
+            let table_name: &str = row.get(0);
+            return Err(SyncError::TableNotRouted(format!(
+                "PostgreSQL outbox contains pending event for unrouted table {table_name:?} on link {:?}",
+                router.scope().link_id
+            )));
         }
+        let consumable = router.consumable_tables();
+        if consumable.is_empty() {
+            run_pg(timeout, "finish deferred PostgreSQL outbox poll", tx.commit()).await?;
+            return Ok(Vec::new());
+        }
+        self.verify_captures_in(&tx, timeout, Some(&consumable))
+            .await?;
+        let result = self
+            .query_pending_in(&tx, timeout, limit, Some(&consumable))
+            .await?;
+        run_pg(timeout, "finish routed PostgreSQL outbox poll", tx.commit()).await?;
+        Ok(result)
+    }
+
+    async fn verify_captures_in(
+        &self,
+        tx: &Transaction<'_>,
+        timeout: Duration,
+        allowed_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<()> {
+        for (table_name, capture) in &self.tables {
+            if allowed_tables.is_some_and(|set| !set.contains(table_name)) {
+                continue;
+            }
+            capture.verify_in(tx, timeout).await?;
+        }
+        Ok(())
+    }
+
+    async fn query_pending_in(
+        &self,
+        tx: &Transaction<'_>,
+        timeout: Duration,
+        limit: usize,
+        allowed_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
         let outbox = self.outbox()?;
         let size = WIRE_BOUNDS
             .iter()
             .map(|(column, _)| format!("coalesce(octet_length({column}), 0)::bigint"))
             .collect::<Vec<_>>()
             .join(" + ");
-        let sql = format!(
-            "WITH pending AS MATERIALIZED (
-                 SELECT *, {size} AS wire_size FROM {outbox}
-                 WHERE status = 0 AND next_attempt_at <= NOW() ORDER BY id LIMIT $1
-             ), sized AS (
-                 SELECT *, sum(least(wire_size, {MAX_BATCH_BYTES})) OVER (ORDER BY id) AS budget FROM pending
-             )
-             SELECT {} FROM sized WHERE budget <= {MAX_BATCH_BYTES} ORDER BY id", event_columns()
-        );
-        let result = run_pg(
-            timeout,
-            "poll pending PostgreSQL events",
-            tx.query(&sql, &[&(limit.min(256) as i64)]),
-        )
-        .await?
-        .iter()
-        .map(|row| self.decode_event(row))
-        .collect::<SyncResult<Vec<_>>>()?;
-        run_pg(timeout, "finish PostgreSQL outbox poll", tx.commit()).await?;
-        Ok(result)
+        let bounded_limit = limit.min(256) as i64;
+        let rows = if let Some(set) = allowed_tables {
+            let allowed: Vec<&str> = set.iter().map(String::as_str).collect();
+            let sql = format!(
+                "WITH pending AS MATERIALIZED (
+                     SELECT *, {size} AS wire_size FROM {outbox}
+                     WHERE status = 0 AND next_attempt_at <= NOW() AND table_name = ANY($2)
+                     ORDER BY id LIMIT $1
+                 ), sized AS (
+                     SELECT *, sum(least(wire_size, {MAX_BATCH_BYTES})) OVER (ORDER BY id) AS budget FROM pending
+                 )
+                 SELECT {} FROM sized WHERE budget <= {MAX_BATCH_BYTES} ORDER BY id",
+                event_columns()
+            );
+            run_pg(
+                timeout,
+                "poll filtered pending PostgreSQL events",
+                tx.query(&sql, &[&bounded_limit, &allowed]),
+            )
+            .await?
+        } else {
+            let sql = format!(
+                "WITH pending AS MATERIALIZED (
+                     SELECT *, {size} AS wire_size FROM {outbox}
+                     WHERE status = 0 AND next_attempt_at <= NOW() ORDER BY id LIMIT $1
+                 ), sized AS (
+                     SELECT *, sum(least(wire_size, {MAX_BATCH_BYTES})) OVER (ORDER BY id) AS budget FROM pending
+                 )
+                 SELECT {} FROM sized WHERE budget <= {MAX_BATCH_BYTES} ORDER BY id",
+                event_columns()
+            );
+            run_pg(
+                timeout,
+                "poll pending PostgreSQL events",
+                tx.query(&sql, &[&bounded_limit]),
+            )
+            .await?
+        };
+        rows.iter().map(|row| self.decode_event(row)).collect()
     }
 
-    /// Resolves the captured new image and, for a key move, the old key deletion.
+    /// Resolves the event to target `ChangeRow`s, dispatching by `TableCaptureMode`:
+    /// - `Bidirectional`: uses captured row images & external digests.
+    /// - `OneWay`: performs consistent `REPEATABLE READ` PG source current-row lookup (`resolve_one_way_event`).
     pub async fn resolve_event(
+        &self,
+        lease: &mut PgLease,
+        requested: &OutboxEvent,
+    ) -> SyncResult<Vec<EventChangeMapping>> {
+        let capture_mode = self.mapping(&requested.table_name)?.capture_mode;
+        match capture_mode {
+            TableCaptureMode::OneWay => self.resolve_one_way_event(lease, requested).await,
+            TableCaptureMode::Bidirectional => {
+                self.resolve_bidirectional_event(lease, requested).await
+            }
+        }
+    }
+
+    /// Resolves a one-way PG source event via consistent `REPEATABLE READ` current-row lookup
+    /// (`SPEC.md` §3.5, §20 T-2).
+    ///
+    /// Queries the live PG source table by each affected PK (single PK, composite PK, PK change
+    /// old+new keys): emits `OpType::Update` (UPSERT) with mapped column values if the row exists,
+    /// or `OpType::Delete` if absent, never requiring `new_row_payload`.
+    pub async fn resolve_one_way_event(
         &self,
         lease: &mut PgLease,
         requested: &OutboxEvent,
@@ -152,6 +299,138 @@ impl PgReader {
             ));
         }
         let table = self.mapping(&event.table_name)?;
+        if table.capture_mode != TableCaptureMode::OneWay {
+            return Err(config_error(
+                "bidirectional PostgreSQL table cannot use one-way current-row lookup",
+            ));
+        }
+        run_pg(
+            timeout,
+            "configure deterministic PostgreSQL session for one-way current-row lookup",
+            tx.batch_execute(
+                "SET LOCAL row_security = off; SET LOCAL standard_conforming_strings = on;
+                 SET LOCAL timezone = 'UTC'; SET LOCAL DateStyle = 'ISO, YMD';
+                 SET LOCAL extra_float_digits = 3",
+            ),
+        )
+        .await?;
+
+        let relation = table.qualified_table()?;
+        let mut select_exprs = Vec::with_capacity(table.columns.len() + 1);
+        let mut invalid_cases = String::new();
+        for (idx, col) in table.columns.iter().enumerate() {
+            let ident = quote_pg_identifier(&col.name)?;
+            select_exprs.push(col.canonical_bytes(&ident));
+            if let Some(pred) = col.invalid_value(&ident) {
+                use std::fmt::Write as _;
+                let _ = writeln!(invalid_cases, "WHEN {pred} THEN {idx}");
+            }
+        }
+        let invalid_expr = if invalid_cases.is_empty() {
+            "NULL::int4".to_owned()
+        } else {
+            format!("CASE {invalid_cases} END::int4")
+        };
+        select_exprs.push(invalid_expr);
+        let projection = select_exprs.join(", ");
+
+        let mut result = Vec::new();
+        for key in event.affected_keys()? {
+            let pk_values = decode_pk_values_for_table(table, key)?;
+            let (filter, keys) = key_predicate(table, key)?;
+            let params = keys
+                .iter()
+                .map(|value| value.as_ref() as &(dyn ToSql + Sync))
+                .collect::<Vec<_>>();
+            let sql = format!("SELECT {projection} FROM ONLY {relation} WHERE {filter}");
+            let rows = run_pg(
+                timeout,
+                "lookup current PostgreSQL row for one-way event resolution",
+                tx.query(&sql, &params),
+            )
+            .await?;
+            if rows.len() > 1 {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "one-way primary key lookup on {relation} matched {} rows",
+                    rows.len()
+                )));
+            }
+            let (op_type, values) = if let Some(row) = rows.into_iter().next() {
+                let invalid_col: Option<i32> = row.get(table.columns.len());
+                if let Some(bad_idx) = invalid_col {
+                    let bad_col = &table.columns[bad_idx as usize];
+                    return Err(SyncError::DataConversionError(format!(
+                        "live PostgreSQL row on {relation} has value outside MySQL 5.5 range in column {:?}",
+                        bad_col.name
+                    )));
+                }
+                let mut map = IndexMap::with_capacity(table.columns.len());
+                for (idx, col) in table.columns.iter().enumerate() {
+                    let raw: Option<Vec<u8>> = row.get(idx);
+                    let value = match raw {
+                        None => SyncValue::Null,
+                        Some(bytes) => decode_value(col.wire_type, &bytes)?,
+                    };
+                    map.insert(col.name.clone(), value);
+                }
+                (OpType::Update, map)
+            } else {
+                (OpType::Delete, IndexMap::new())
+            };
+            result.push(EventChangeMapping {
+                source_key: AffectedKey {
+                    table_name: event.table_name.clone(),
+                    pk: key.clone(),
+                },
+                change: ChangeRow {
+                    table_name: event.table_name.clone(),
+                    op_type,
+                    pk_values,
+                    values,
+                },
+                source_event_ids: vec![event.event_id],
+            });
+        }
+        if result.is_empty() {
+            return Err(invalid("one-way PostgreSQL event produced no affected keys"));
+        }
+        run_pg(
+            timeout,
+            "finish consistent PostgreSQL one-way current-row lookup",
+            tx.commit(),
+        )
+        .await?;
+        Ok(result)
+    }
+
+    async fn resolve_bidirectional_event(
+        &self,
+        lease: &mut PgLease,
+        requested: &OutboxEvent,
+    ) -> SyncResult<Vec<EventChangeMapping>> {
+        self.verify_lease(lease)?;
+        lease.heartbeat().await?;
+        let (tx, timeout) = lease
+            .source_transaction(IsolationLevel::RepeatableRead)
+            .await?;
+        let event = self.load_event(&tx, timeout, requested.identity()).await?;
+        if event.origin_node_id.as_deref() != Some(self.scope.source_node_id.as_str()) {
+            return Err(SyncError::InvalidEventOrigin(format!(
+                "PostgreSQL event {} origin {:?} does not match configured source {:?}",
+                event.event_id, event.origin_node_id, self.scope.source_node_id
+            )));
+        }
+        if &event != requested {
+            return Err(invalid(
+                "requested event differs from its persisted PostgreSQL capture",
+            ));
+        }
+        let table = self.mapping(&event.table_name)?;
+        if table.capture_mode != TableCaptureMode::Bidirectional {
+            return Err(config_error(
+                "one-way PostgreSQL table cannot use bidirectional image resolution",
+            ));
+        }
         let mut result = Vec::new();
         for key in event.affected_keys()? {
             let source_key = AffectedKey {
@@ -269,6 +548,12 @@ impl PgReader {
         staging: &mut (dyn Write + Send),
     ) -> SyncResult<()> {
         let table = self.mapping(&event.table_name)?;
+        if table.capture_mode != TableCaptureMode::Bidirectional {
+            return Err(SyncError::UnsupportedOperation(
+                "external column reads are only supported for bidirectional PostgreSQL tables"
+                    .into(),
+            ));
+        }
         let image = event
             .new_row_payload
             .as_ref()
@@ -302,7 +587,7 @@ impl PgReader {
             tx.query_opt(&format!(
                 "SELECT 1 FROM {state} WHERE pipeline_id = $1 AND table_name = $2 AND key_payload = $3
                     AND source_generation = $4::text::numeric AND local_version = $5 AND current_digest = $6"
-            ), &[&self.scope.pipeline_id, &event.table_name, &request.key.pk.encode()?,
+            ), &[&self.scope.pipeline_id, &table.mapping_name, &request.key.pk.encode()?,
                 &event.source_generation.to_string(), &pg_event_id(event.event_id)?, &&digest[..]])).await?;
         if current.is_none() {
             return Err(invalid(
@@ -432,6 +717,47 @@ impl PgReader {
             "D" => OpType::Delete,
             _ => return Err(invalid("unknown PostgreSQL outbox operation")),
         };
+        if table.capture_mode == TableCaptureMode::OneWay {
+            let old_pk = row
+                .get::<_, Option<&[u8]>>(9)
+                .map(|bytes| {
+                    let pk = PkPayload::decode(bytes)?;
+                    validate_pk_matches_table(table, &pk)?;
+                    Ok::<_, SyncError>(pk)
+                })
+                .transpose()?;
+            let new_pk = row
+                .get::<_, Option<&[u8]>>(10)
+                .map(|bytes| {
+                    let pk = PkPayload::decode(bytes)?;
+                    validate_pk_matches_table(table, &pk)?;
+                    Ok::<_, SyncError>(pk)
+                })
+                .transpose()?;
+            if !matches!(
+                (op_type, &old_pk, &new_pk),
+                (OpType::Insert, None, Some(_))
+                    | (OpType::Update, Some(_), Some(_))
+                    | (OpType::Delete, Some(_), None)
+            ) {
+                return Err(invalid(
+                    "invalid one-way PostgreSQL operation and primary key combination",
+                ));
+            }
+            return Ok(OutboxEvent {
+                event_id: id,
+                source_generation: generation,
+                origin_node_id: Some(origin_node_id.to_owned()),
+                table_name,
+                op_type,
+                old_pk,
+                new_pk,
+                old_row_payload: None,
+                new_row_payload: None,
+                causality: None,
+                created_at: row.get(8),
+            });
+        }
         let old = decode_side(row, table, [9, 11, 6, 13, 15], id)?;
         let new = decode_side(row, table, [10, 12, 7, 14, 16], id)?;
         if !matches!(
@@ -511,7 +837,7 @@ impl PgReader {
 
     fn capture(&self, name: &str) -> SyncResult<&PgVerifiedCapture> {
         self.tables.get(name).ok_or_else(|| {
-            SyncError::SchemaMismatch(format!("unmapped PostgreSQL source table {name:?}"))
+            SyncError::TableNotRouted(format!("unrouted PostgreSQL source table {name:?}"))
         })
     }
 
@@ -630,6 +956,8 @@ fn decode_image(table: &PgCaptureTable, bytes: &[u8]) -> SyncResult<RowPayload> 
     Ok(image)
 }
 
+// SPEC §20 N-4 (D-5): Frozen V1 80-byte peer_baseline wire layout:
+// peer_generation(8B BE) || peer_version(8B BE) || mapping_fingerprint(32B) || peer_image_digest(32B).
 fn decode_peer(
     table: &PgCaptureTable,
     bytes: &[u8],
@@ -712,6 +1040,38 @@ fn validate_image_key(
         }
     }
     Ok(())
+}
+
+fn validate_pk_matches_table(table: &PgCaptureTable, key: &PkPayload) -> SyncResult<()> {
+    let key_cols = table.key_columns()?;
+    if key.components.len() != key_cols.len() {
+        return Err(invalid(
+            "PostgreSQL primary key does not match mapping count",
+        ));
+    }
+    for (col, component) in key_cols.iter().zip(&key.components) {
+        let (tag, _) = component_bytes(component);
+        if tag != col.wire_type {
+            return Err(invalid(
+                "PostgreSQL primary key component type does not match mapping",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_pk_values_for_table(
+    table: &PgCaptureTable,
+    key: &PkPayload,
+) -> SyncResult<Vec<SyncValue>> {
+    validate_pk_matches_table(table, key)?;
+    key.components
+        .iter()
+        .map(|component| {
+            let (tag, bytes) = component_bytes(component);
+            decode_value(tag, &bytes)
+        })
+        .collect()
 }
 
 fn component_bytes(component: &PkComponent) -> (RowTypeTag, Vec<u8>) {

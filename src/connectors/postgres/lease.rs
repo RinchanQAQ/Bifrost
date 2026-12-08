@@ -57,7 +57,11 @@ impl PgLease {
         scope: PgSourceScope,
     ) -> SyncResult<Self> {
         scope.validate()?;
-        let key = pg_pipeline_advisory_lock_key(&scope.pipeline_id, &scope.source_node_id);
+        let key = pg_pipeline_advisory_lock_key(
+            &scope.pipeline_id,
+            &scope.source_node_id,
+            &scope.peer_node_id,
+        )?;
         let mut connection = source.connect_dedicated().await?;
         let deadline = connection.query_timeout();
         let lock = run_pg(
@@ -537,16 +541,22 @@ async fn verify_source_continuity(
     let row = run_pg(deadline, "inspect PostgreSQL outbox maximum and identity sequence",
         tx.query_one(&format!(
             "SELECT (SELECT max(id) FROM {outbox}),
-                (SELECT high_water_mark::text FROM {meta} WHERE id = 1), n.nspname, c.relname,
+                (SELECT high_water_mark::text FROM {meta}
+                 WHERE id = 1 AND pipeline_id = $2 AND source_node_id = $3 AND target_node_id = $4),
+                n.nspname, c.relname,
                 s.seqincrement = 1 AND s.seqmin = 1 AND s.seqstart = 1 AND s.seqcache = 1 AND NOT s.seqcycle,
                 (SELECT attidentity = 'a' FROM pg_attribute WHERE attrelid = $1::text::regclass
                     AND attname = 'id' AND NOT attisdropped), s.seqmax
              FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE s.seqrelid = pg_get_serial_sequence($1, 'id')::regclass",
-        ), &[&outbox])).await?;
+        ), &[&outbox, &scope.pipeline_id, &scope.source_node_id, &scope.peer_node_id])).await?;
     let max_id = row.get::<_, Option<i64>>(0);
-    let high = parse_u64_numeric(row.get(1), "high_water_mark")?;
+    let high_raw: Option<String> = row.get(1);
+    let high_str = high_raw.ok_or_else(|| {
+        lost("PostgreSQL sync_outbox_meta singleton row is missing or unbound to this link")
+    })?;
+    let high = parse_u64_numeric(&high_str, "high_water_mark")?;
     let max = max_id.map(|id| u64::try_from(id).unwrap_or(0));
     if max_id.is_some_and(|id| id <= 0)
         || max.unwrap_or(0) < high

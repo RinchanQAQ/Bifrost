@@ -1354,6 +1354,125 @@ pub struct BootstrapChange {
     pub expected_target_versions: BTreeMap<String, RowVersion>,
 }
 
+/// Derived synchronization shape for a logical table across the V1 two-node topology (SPEC §2.3, §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TableSyncShape {
+    Bidirectional,
+    OneWay {
+        source_node_id: String,
+        target_node_id: String,
+    },
+    Disabled,
+}
+
+impl TableSyncShape {
+    pub fn is_bidirectional(&self) -> bool {
+        matches!(self, Self::Bidirectional)
+    }
+
+    pub fn is_one_way(&self) -> bool {
+        matches!(self, Self::OneWay { .. })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+/// Source-side capture mode required for a routed table (SPEC §7.1, §7.2, §8.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableCaptureMode {
+    OneWay,
+    Bidirectional,
+}
+
+/// Persisted table-level lifecycle phase in `sync_bootstrap_state` (SPEC §9.1, §9.7, §20 N-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableRegistrationPhase {
+    PendingAdd,
+    Preflight,
+    InstallCapture,
+    SnapshotLoading,
+    SnapshotComplete,
+    CatchingUp,
+    Verifying,
+    Ready,
+    Running,
+    Draining,
+    Removed,
+    Failed,
+}
+
+impl TableRegistrationPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingAdd => "PENDING_ADD",
+            Self::Preflight => "PREFLIGHT",
+            Self::InstallCapture => "INSTALL_CAPTURE",
+            Self::SnapshotLoading => "SNAPSHOT_LOADING",
+            Self::SnapshotComplete => "SNAPSHOT_COMPLETE",
+            Self::CatchingUp => "CATCHING_UP",
+            Self::Verifying => "VERIFYING",
+            Self::Ready => "READY",
+            Self::Running => "RUNNING",
+            Self::Draining => "DRAINING",
+            Self::Removed => "REMOVED",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    /// Whether outbox events for a table in this phase may be polled and applied (SPEC §3.3, §9.7).
+    pub const fn is_consumable(self) -> bool {
+        matches!(
+            self,
+            Self::SnapshotComplete
+                | Self::CatchingUp
+                | Self::Verifying
+                | Self::Ready
+                | Self::Running
+                | Self::Draining
+        )
+    }
+
+    /// Whether this phase represents a table added to the link that is still pre-snapshot-complete.
+    pub const fn is_deferred_add(self) -> bool {
+        matches!(
+            self,
+            Self::PendingAdd | Self::Preflight | Self::InstallCapture | Self::SnapshotLoading
+        )
+    }
+}
+
+impl std::fmt::Display for TableRegistrationPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl TryFrom<&str> for TableRegistrationPhase {
+    type Error = SyncError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "PENDING_ADD" => Ok(Self::PendingAdd),
+            "PREFLIGHT" => Ok(Self::Preflight),
+            "INSTALL_CAPTURE" => Ok(Self::InstallCapture),
+            "SNAPSHOT_LOADING" => Ok(Self::SnapshotLoading),
+            "SNAPSHOT_COMPLETE" => Ok(Self::SnapshotComplete),
+            "CATCHING_UP" => Ok(Self::CatchingUp),
+            "VERIFYING" => Ok(Self::Verifying),
+            "READY" => Ok(Self::Ready),
+            "RUNNING" => Ok(Self::Running),
+            "DRAINING" => Ok(Self::Draining),
+            "REMOVED" => Ok(Self::Removed),
+            "FAILED" => Ok(Self::Failed),
+            other => Err(SyncError::ConfigurationError(format!(
+                "unknown table registration phase: {other:?}"
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2250,5 +2369,50 @@ mod tests {
                 Err(SyncError::LeaseLost(_))
             ));
         }
+    }
+
+    #[test]
+    fn table_registration_phase_round_trips_and_enforces_consumable_boundary() {
+        use TableRegistrationPhase::*;
+
+        let cases = [
+            (PendingAdd, "PENDING_ADD", false, true),
+            (Preflight, "PREFLIGHT", false, true),
+            (InstallCapture, "INSTALL_CAPTURE", false, true),
+            (SnapshotLoading, "SNAPSHOT_LOADING", false, true),
+            (SnapshotComplete, "SNAPSHOT_COMPLETE", true, false),
+            (CatchingUp, "CATCHING_UP", true, false),
+            (Verifying, "VERIFYING", true, false),
+            (Ready, "READY", true, false),
+            (Running, "RUNNING", true, false),
+            (Draining, "DRAINING", true, false),
+            (Removed, "REMOVED", false, false),
+            (Failed, "FAILED", false, false),
+        ];
+
+        for (phase, raw, consumable, deferred) in cases {
+            assert_eq!(phase.as_str(), raw);
+            assert_eq!(phase.to_string(), raw);
+            assert_eq!(TableRegistrationPhase::try_from(raw).unwrap(), phase);
+            assert_eq!(phase.is_consumable(), consumable);
+            assert_eq!(phase.is_deferred_add(), deferred);
+        }
+
+        for invalid in ["", "running", "PENDING", "START_CONSISTENT_SNAPSHOT"] {
+            assert!(matches!(
+                TableRegistrationPhase::try_from(invalid),
+                Err(SyncError::ConfigurationError(_))
+            ));
+        }
+
+        assert!(TableSyncShape::Bidirectional.is_bidirectional());
+        assert!(TableSyncShape::Bidirectional.is_enabled());
+        let one_way = TableSyncShape::OneWay {
+            source_node_id: "mysql_main".into(),
+            target_node_id: "pg_main".into(),
+        };
+        assert!(one_way.is_one_way());
+        assert!(one_way.is_enabled());
+        assert!(!TableSyncShape::Disabled.is_enabled());
     }
 }

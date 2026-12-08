@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::Write;
 
 use async_trait::async_trait;
@@ -25,6 +26,23 @@ fn unsupported_bidirectional<T>(operation: &str) -> SyncResult<T> {
 pub trait SourceReader: Send + Sync {
     /// Read committed events whose pending status and retry time make them eligible (SPEC §3.3).
     async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>>;
+
+    /// Read committed pending events filtered to `allowed_tables` when provided (SPEC §3.3, §9.7, §20 T-1).
+    ///
+    /// Connectors that do not implement filtered polling fail closed whenever `allowed_tables` is
+    /// `Some`, preventing unready or unrouted tables from being polled silently.
+    async fn poll_pending_filtered(
+        &self,
+        limit: usize,
+        allowed_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        match allowed_tables {
+            None => self.poll_pending(limit).await,
+            Some(_) => Err(SyncError::UnsupportedOperation(
+                "connector does not support table-filtered outbox polling".into(),
+            )),
+        }
+    }
 
     /// Resolve every affected PK from current committed source state, including both keys of
     /// a PK move. Each result names its original source key and this event ID. An absent row
@@ -259,5 +277,82 @@ pub trait SchemaInspector: Send + Sync {
     /// Report actual effective MySQL packet ceilings for capture and target writes.
     async fn inspect_mysql_packet_limits(&self) -> SyncResult<MysqlPacketLimits> {
         unsupported_bidirectional("MySQL packet limit inspection")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+
+    use super::*;
+    use crate::core::models::{OpType, PkComponent};
+
+    struct StubReader(Vec<OutboxEvent>);
+
+    #[async_trait]
+    impl SourceReader for StubReader {
+        async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>> {
+            Ok(self.0.iter().take(limit).cloned().collect())
+        }
+
+        async fn resolve_event(&self, _event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>> {
+            unreachable!()
+        }
+
+        async fn ack_events(&self, _committed: &CommittedEvents) -> SyncResult<()> {
+            unreachable!()
+        }
+
+        async fn schedule_retry(
+            &self,
+            _context: &ApplyContext,
+            _event: EventIdentity,
+            _error: &SyncError,
+        ) -> SyncResult<()> {
+            unreachable!()
+        }
+
+        async fn list_purge_candidates(
+            &self,
+            _context: &ApplyContext,
+            _retention_days: u32,
+            _limit: usize,
+        ) -> SyncResult<AckedEvents> {
+            unreachable!()
+        }
+
+        async fn purge_acked(&self, _cleaned: &CleanedEvents) -> SyncResult<u64> {
+            unreachable!()
+        }
+
+        async fn outbox_watermark(&self) -> SyncResult<OutboxWatermark> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_pending_filtered_default_fails_closed_when_filter_is_supplied() {
+        let event = OutboxEvent {
+            event_id: 1,
+            source_generation: 1,
+            origin_node_id: Some("mysql_main".into()),
+            table_name: "orders".into(),
+            op_type: OpType::Insert,
+            old_pk: None,
+            new_pk: Some(PkPayload::new(vec![PkComponent::U64(1)])),
+            old_row_payload: None,
+            new_row_payload: None,
+            causality: None,
+            created_at: DateTime::UNIX_EPOCH,
+        };
+        let reader = StubReader(vec![event.clone()]);
+        let unfiltered = reader.poll_pending_filtered(10, None).await.unwrap();
+        assert_eq!(unfiltered, vec![event]);
+
+        let filter = BTreeSet::from(["orders".to_owned()]);
+        assert!(matches!(
+            reader.poll_pending_filtered(10, Some(&filter)).await,
+            Err(SyncError::UnsupportedOperation(_))
+        ));
     }
 }

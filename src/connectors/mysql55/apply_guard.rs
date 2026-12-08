@@ -34,6 +34,26 @@ pub(crate) const SELECT_CONTEXT: &str = "SELECT @bifrost_applying, @bifrost_orig
 pub(crate) const SET_CONTEXT: &str = "SET @bifrost_applying = ?, @bifrost_origin_node = ?, @bifrost_apply_table = ?, \
     @bifrost_apply_op = ?, @bifrost_apply_old_pk = CAST(? AS BINARY), @bifrost_apply_new_pk = CAST(? AS BINARY), @bifrost_peer_baseline = CAST(? AS BINARY), @bifrost_peer_row_payload = CAST(? AS BINARY)";
 
+/// SPEC §20 N-4 (D-5): Frozen V1 80-byte `peer_baseline` wire layout:
+/// `peer_generation(8B BE) || peer_version(8B BE) || mapping_fingerprint(32B) || peer_image_digest(32B)`.
+/// V1 implicitly derives the peer node identity from the active link scope; V2 migrates to
+/// multi-peer version vectors on generation switch.
+pub const PEER_BASELINE_WIRE_BYTES: usize = 80;
+
+/// Encodes a `peer_baseline` value using the frozen SPEC §20 N-4 (D-5) 80-byte layout.
+pub fn encode_peer_baseline(
+    peer_version: RowVersion,
+    mapping_fingerprint: MappingFingerprint,
+    peer_image_digest: [u8; 32],
+) -> [u8; PEER_BASELINE_WIRE_BYTES] {
+    let mut out = [0_u8; PEER_BASELINE_WIRE_BYTES];
+    out[0..8].copy_from_slice(&peer_version.generation.to_be_bytes());
+    out[8..16].copy_from_slice(&peer_version.version.to_be_bytes());
+    out[16..48].copy_from_slice(&mapping_fingerprint.0);
+    out[48..80].copy_from_slice(&peer_image_digest);
+    out
+}
+
 /// Confirmed peer image and exact keys of the business statement that incorporates it.
 pub struct ApplyStatement<'a> {
     pub schema: &'a str,
@@ -316,11 +336,13 @@ impl ApplyStatement<'_> {
                 "guarded MySQL write has inconsistent peer row evidence".into(),
             ));
         }
-        let mut peer = Vec::with_capacity(80);
-        peer.extend(self.peer_version.generation.to_be_bytes());
-        peer.extend(self.peer_version.version.to_be_bytes());
-        peer.extend(self.peer_image.mapping_fingerprint.0);
-        peer.extend(self.peer_image.image_digest);
+        // SPEC §20 N-4 (D-5): encode frozen 80-byte peer_baseline layout.
+        let peer = encode_peer_baseline(
+            self.peer_version,
+            self.peer_image.mapping_fingerprint,
+            self.peer_image.image_digest,
+        )
+        .to_vec();
         Ok(vec![
             Value::UInt(1),
             self.origin.into(),
@@ -2215,5 +2237,58 @@ mod tests {
             Some(0)
         );
         assert_eq!(rows_matched(""), None);
+    }
+
+    #[test]
+    fn peer_baseline_wire_layout_is_frozen_80_bytes_n4() {
+        let generation = 0x0102_0304_0506_0708_u64;
+        let version = 0x1112_1314_1516_1718_u64;
+        let fp = MappingFingerprint([0xAA; 32]);
+        let row = RowPayload::new(
+            fp,
+            vec![crate::core::row_payload::RowColumn {
+                type_tag: crate::core::row_payload::RowTypeTag::I64,
+                value: crate::core::row_payload::RowColumnValue::Inline(b"7".to_vec()),
+            }],
+        );
+        let row_bytes = row.encode(RowPayloadLimits::UNBOUNDED).unwrap();
+        let digest: [u8; 32] = Sha256::digest(&row_bytes).into();
+
+        let encoded = encode_peer_baseline(
+            RowVersion {
+                generation,
+                version,
+            },
+            fp,
+            digest,
+        );
+        assert_eq!(encoded.len(), PEER_BASELINE_WIRE_BYTES);
+        assert_eq!(&encoded[0..8], &generation.to_be_bytes());
+        assert_eq!(&encoded[8..16], &version.to_be_bytes());
+        assert_eq!(&encoded[16..48], &fp.0);
+        assert_eq!(&encoded[48..80], &digest);
+
+        let key = PkPayload::new(vec![PkComponent::I64(7)]);
+        let stmt = ApplyStatement {
+            schema: "tgt",
+            table: "peer_items",
+            op: OpType::Insert,
+            old_key: None,
+            new_key: Some(&key),
+            origin: "pg",
+            peer_version: RowVersion {
+                generation,
+                version,
+            },
+            peer_image: &PeerImageEvidence {
+                mapping_fingerprint: fp,
+                image_digest: digest,
+                row: Some(row),
+                absent_proof: None,
+            },
+        };
+        let params = stmt.parameters().unwrap();
+        assert_eq!(params[6], Value::Bytes(encoded.to_vec()));
+        assert_eq!(params[7], Value::Bytes(row_bytes));
     }
 }

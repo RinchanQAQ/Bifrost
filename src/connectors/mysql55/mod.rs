@@ -10,6 +10,7 @@ pub mod target_schema;
 pub mod trigger;
 
 use std::{
+    collections::BTreeSet,
     fmt,
     future::Future,
     io::Write,
@@ -214,18 +215,41 @@ impl MySql55Connector {
     /// Bind a reader to a dedicated lease and its confirmed target epoch.
     pub async fn source_reader(
         &self,
-        config: MySql55ReaderConfig,
+        mut config: MySql55ReaderConfig,
         context: ApplyContext,
         mut lease: MySql55Lease,
         retry_delay_secs: u64,
     ) -> SyncResult<MySql55SourceReader> {
+        let expected_lock = lock_name(
+            &context.scope.pipeline_id,
+            &context.scope.source_node_id,
+            lease.target_node_id(),
+        )?;
         if !Arc::ptr_eq(&self.config, &lease.node)
-            || lease.name != lock_name(&context.scope.pipeline_id)
+            || lease.pipeline_id() != context.scope.pipeline_id
+            || lease.source_node_id() != context.scope.source_node_id
+            || lease.name != expected_lock
             || config.source_generation != context.scope.source_generation
         {
             return Err(lease_lost(
                 "MySQL lease, reader and apply context must match",
             ));
+        }
+        if let Some((cfg_pipeline, cfg_source, cfg_target)) = config.link_scope() {
+            if cfg_pipeline != context.scope.pipeline_id
+                || cfg_source != context.scope.source_node_id
+                || cfg_target != lease.target_node_id()
+            {
+                return Err(lease_lost(
+                    "MySQL reader link scope does not match lease and apply context",
+                ));
+            }
+        } else {
+            config = config.with_link_scope(
+                &context.scope.pipeline_id,
+                &context.scope.source_node_id,
+                lease.target_node_id(),
+            );
         }
         if retry_delay_secs > MAX_RETRY_DELAY_SECS {
             return Err(SyncError::ConfigurationError(
@@ -251,9 +275,24 @@ impl MySql55Connector {
                 "installed captures must match the source reader scope and share a peer".into(),
             ));
         }
+        if let Some(peer) = capture_peer.as_deref()
+            && peer != lease.target_node_id()
+        {
+            return Err(lease_lost(
+                "installed capture peer_node_id does not match lease target_node_id",
+            ));
+        }
+        let one_way_tables: BTreeSet<String> = config
+            .table_schemas
+            .keys()
+            .filter(|name| !config.row_layouts.contains_key(*name))
+            .cloned()
+            .collect();
         let mut acker = AckerConfig::new(context)?
             .with_schema(&config.schema_name)
-            .with_lock_name(lease.lock_name());
+            .with_target_node_id(lease.target_node_id())
+            .with_lock_name(lease.lock_name())
+            .with_one_way_tables(one_way_tables);
         if let Some(peer) = capture_peer {
             acker = acker.with_expected_peer_node_id(peer);
         }
@@ -330,13 +369,13 @@ impl MySql55Connector {
         read_server_info(&mut conn, self.query_timeout()).await
     }
 
-    pub async fn acquire_lease(&self, pipeline_id: &str) -> SyncResult<MySql55Lease> {
-        if pipeline_id.is_empty() {
-            return Err(SyncError::ConfigurationError(
-                "empty MySQL lease pipeline ID".into(),
-            ));
-        }
-        let name = lock_name(pipeline_id);
+    pub async fn acquire_lease(
+        &self,
+        pipeline_id: &str,
+        source_node_id: &str,
+        target_node_id: &str,
+    ) -> SyncResult<MySql55Lease> {
+        let name = lock_name(pipeline_id, source_node_id, target_node_id)?;
         let mut conn = self.direct_conn(self.opts.clone()).await?;
         let deadline = self.query_timeout();
         read_server_info(&mut conn, deadline).await?;
@@ -350,6 +389,9 @@ impl MySql55Connector {
             Some(Some(1)) => Ok(MySql55Lease {
                 conn: Some(conn),
                 name,
+                pipeline_id: pipeline_id.to_owned(),
+                source_node_id: source_node_id.to_owned(),
+                target_node_id: target_node_id.to_owned(),
                 deadline,
                 node: self.config.clone(),
             }),
@@ -614,15 +656,32 @@ fn validate_settings(info: &MySql55ServerInfo, large_prefix: u8) -> SyncResult<(
     Ok(())
 }
 
-fn lock_name(pipeline_id: &str) -> String {
-    let hash = format!("{:x}", Sha256::digest(pipeline_id.as_bytes()));
-    format!("bifrost:{}", &hash[..56])
+/// Derives the <=64-character MySQL named lock from `(pipeline_id, source_node_id, target_node_id)`
+/// using length-prefixed SHA-256 (`SPEC.md` §4.2 #4, §7.5, §20 N-5).
+pub fn lock_name(
+    pipeline_id: &str,
+    source_node_id: &str,
+    target_node_id: &str,
+) -> SyncResult<String> {
+    validate_node_id(pipeline_id, "pipeline_id", SyncError::ConfigurationError)?;
+    validate_link_node_ids(source_node_id, target_node_id, SyncError::ConfigurationError)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"bifrost/mysql-lease/v2");
+    for part in [pipeline_id, source_node_id, target_node_id] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let hash = format!("{:x}", hasher.finalize());
+    Ok(format!("bifrost:{}", &hash[..56]))
 }
 
 /// Exclusive MySQL 5.5 named-lock session. A lost lease must be acquired anew.
 pub struct MySql55Lease {
     conn: Option<Conn>,
     name: String,
+    pipeline_id: String,
+    source_node_id: String,
+    target_node_id: String,
     deadline: Duration,
     node: Arc<NodeConfig>,
 }
@@ -630,6 +689,18 @@ pub struct MySql55Lease {
 impl MySql55Lease {
     pub fn lock_name(&self) -> &str {
         &self.name
+    }
+
+    pub fn pipeline_id(&self) -> &str {
+        &self.pipeline_id
+    }
+
+    pub fn source_node_id(&self) -> &str {
+        &self.source_node_id
+    }
+
+    pub fn target_node_id(&self) -> &str {
+        &self.target_node_id
     }
 
     pub async fn check(&mut self) -> SyncResult<()> {
@@ -731,6 +802,46 @@ impl MySql55SourceReader {
             .await
     }
 
+    pub async fn poll_routed(
+        &self,
+        limit: usize,
+        routed_tables: &BTreeSet<String>,
+        consumable_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        self.check_lease().await?;
+        self.reader
+            .poll_routed(limit, routed_tables, consumable_tables)
+            .await
+    }
+
+    pub async fn poll_bidirectional_filtered(
+        &self,
+        context: &BidirectionalApplyContext,
+        limit: usize,
+        allowed_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        if context.apply_context() != &self.acker.active_context {
+            return Err(lease_lost(
+                "MySQL bidirectional poll scope or epoch changed",
+            ));
+        }
+        let mut lease = self.lease.lock().await;
+        lease.check().await?;
+        let events = timeout(
+            lease.deadline,
+            self.reader.poll_bidirectional_filtered(
+                &self.acker.active_context.scope,
+                context.target_node_id(),
+                limit,
+                allowed_tables,
+            ),
+        )
+        .await
+        .map_err(|_| SyncError::ConnectionError("MySQL bidirectional poll timed out".into()))??;
+        lease.check().await?;
+        Ok(events)
+    }
+
     async fn with_acker<T, F>(&self, operation: impl FnOnce(MySql55Acker) -> F) -> SyncResult<T>
     where
         F: Future<Output = SyncResult<T>> + Send,
@@ -771,6 +882,17 @@ impl SourceReader for MySql55SourceReader {
     async fn poll_pending(&self, limit: usize) -> SyncResult<Vec<OutboxEvent>> {
         self.check_lease().await?;
         self.reader.poll_pending(limit).await
+    }
+
+    async fn poll_pending_filtered(
+        &self,
+        limit: usize,
+        allowed_tables: Option<&BTreeSet<String>>,
+    ) -> SyncResult<Vec<OutboxEvent>> {
+        self.check_lease().await?;
+        self.reader
+            .poll_pending_filtered(limit, allowed_tables)
+            .await
     }
 
     async fn resolve_event(&self, event: &OutboxEvent) -> SyncResult<Vec<EventChangeMapping>> {
@@ -824,7 +946,10 @@ impl SourceReader for MySql55SourceReader {
     }
 
     async fn ack_events(&self, committed: &CommittedEvents) -> SyncResult<()> {
-        if self.reader.is_bidirectional() && !committed.is_guarded() {
+        if self.reader.is_bidirectional()
+            && self.reader.one_way_tables().is_empty()
+            && !committed.is_guarded()
+        {
             return Err(SyncError::LoopGuardViolation(
                 "a bidirectional source ACKs only committed guarded target transaction receipts"
                     .into(),
@@ -923,6 +1048,47 @@ pub(crate) fn validate_link_node_ids(
     if source_node_id == target_node_id {
         return Err(make_err(format!(
             "source_node_id and target_node_id must be distinct (got {source_node_id:?})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates persisted `sync_outbox_meta` `(pipeline_id, source_node_id, target_node_id)`
+/// against SPEC §4.2 #3 and an optional active link scope (N-1).
+pub(crate) fn validate_outbox_meta_binding(
+    actual_pipeline_id: &str,
+    actual_source_node_id: &str,
+    actual_target_node_id: &str,
+    expected: Option<(&str, &str, &str)>,
+    make_err: impl Fn(String) -> SyncError,
+) -> SyncResult<()> {
+    validate_node_id(
+        actual_pipeline_id,
+        "sync_outbox_meta.pipeline_id",
+        &make_err,
+    )?;
+    validate_node_id(
+        actual_source_node_id,
+        "sync_outbox_meta.source_node_id",
+        &make_err,
+    )?;
+    validate_node_id(
+        actual_target_node_id,
+        "sync_outbox_meta.target_node_id",
+        &make_err,
+    )?;
+    if actual_source_node_id == actual_target_node_id {
+        return Err(make_err(format!(
+            "sync_outbox_meta source_node_id and target_node_id must be distinct (got {actual_source_node_id:?})"
+        )));
+    }
+    if let Some((exp_pipeline, exp_source, exp_target)) = expected
+        && (actual_pipeline_id != exp_pipeline
+            || actual_source_node_id != exp_source
+            || actual_target_node_id != exp_target)
+    {
+        return Err(make_err(format!(
+            "sync_outbox_meta link binding mismatch: expected ({exp_pipeline:?}, {exp_source:?}, {exp_target:?}), got ({actual_pipeline_id:?}, {actual_source_node_id:?}, {actual_target_node_id:?})"
         )));
     }
     Ok(())
@@ -1073,11 +1239,33 @@ mod tests {
     #[test]
     fn named_locks_are_stable_bounded_and_pipeline_scoped() {
         let long_id = "源".repeat(100);
-        let lock = lock_name(&long_id);
+        let lock = lock_name(&long_id, "mysql_src", "pg_tgt").unwrap();
         assert_eq!(lock.len(), 64);
+        assert!(lock.starts_with("bifrost:"));
         assert!(lock.is_ascii());
-        assert_eq!(lock, lock_name(&long_id));
-        assert_ne!(lock, lock_name("different"));
+        assert_eq!(lock, lock_name(&long_id, "mysql_src", "pg_tgt").unwrap());
+        // Distinguishes different pipelines, source nodes, target nodes, and length boundaries.
+        assert_ne!(
+            lock,
+            lock_name("different", "mysql_src", "pg_tgt").unwrap()
+        );
+        assert_ne!(
+            lock,
+            lock_name(&long_id, "mysql_other", "pg_tgt").unwrap()
+        );
+        assert_ne!(
+            lock,
+            lock_name(&long_id, "mysql_src", "pg_other").unwrap()
+        );
+        assert_ne!(
+            lock_name("ab", "c", "d").unwrap(),
+            lock_name("a", "bc", "d").unwrap()
+        );
+        // Rejects empty IDs, whitespace/NUL/>128B IDs, and self-loops.
+        assert!(lock_name("", "mysql_src", "pg_tgt").is_err());
+        assert!(lock_name("pipe", "", "pg_tgt").is_err());
+        assert!(lock_name("pipe", "mysql_src", "").is_err());
+        assert!(lock_name("pipe", "same", "same").is_err());
     }
 
     #[test]
@@ -1160,7 +1348,10 @@ mod tests {
 
         let mut lease = MySql55Lease {
             conn: None,
-            name: lock_name("pipeline"),
+            name: lock_name("pipeline", "mysql_src", "pg_tgt").unwrap(),
+            pipeline_id: "pipeline".into(),
+            source_node_id: "mysql_src".into(),
+            target_node_id: "pg_tgt".into(),
             deadline: Duration::ZERO,
             node: connector.config.clone(),
         };
@@ -1241,9 +1432,13 @@ mod tests {
             .await?;
 
         let pipeline = format!("bifrost-m2-meta-smoke-{}", std::process::id());
-        let mut lease = connector.acquire_lease(&pipeline).await?;
+        let mut lease = connector
+            .acquire_lease(&pipeline, "mysql_smoke", "pg_smoke")
+            .await?;
         assert!(matches!(
-            connector.acquire_lease(&pipeline).await,
+            connector
+                .acquire_lease(&pipeline, "mysql_smoke", "pg_smoke")
+                .await,
             Err(SyncError::TransactionError {
                 kind: TransactionKind::LockConflict,
                 ..
@@ -1252,7 +1447,9 @@ mod tests {
         connector.reconnect().await?;
         lease.check().await?;
         lease.release().await?;
-        let mut lease = connector.acquire_lease(&pipeline).await?;
+        let mut lease = connector
+            .acquire_lease(&pipeline, "mysql_smoke", "pg_smoke")
+            .await?;
         let mut other = connector.get_conn().await?;
         let owner: Option<u64> = other
             .exec_first("SELECT IS_USED_LOCK(?)", (&lease.name,))
@@ -1271,7 +1468,11 @@ mod tests {
             })
         ));
         assert!(lease.conn.is_none());
-        connector.acquire_lease(&pipeline).await?.release().await?;
+        connector
+            .acquire_lease(&pipeline, "mysql_smoke", "pg_smoke")
+            .await?
+            .release()
+            .await?;
         drop(other);
         connector.close().await?;
 

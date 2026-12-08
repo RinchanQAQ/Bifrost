@@ -27,20 +27,34 @@ use crate::core::traits::DbConnector;
 use super::pool::{PgDedicatedConnection, PgPoolManager, run_pg};
 use super::schema::{
     APPLIED_EVENTS_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE, PIPELINE_STATE_TABLE, is_valid_node_id,
-    parse_u64_numeric, quote_qualified_pg_table, validate_node_id_lease,
+    parse_u64_numeric, quote_qualified_pg_table, validate_node_id_config, validate_node_id_lease,
+    validate_scope_id_config, validate_scope_id_lease,
 };
 
-/// Derives the stable positive 64-bit PostgreSQL advisory lock key scoped to `(pipeline_id, source_node_id)`.
-pub fn pg_pipeline_advisory_lock_key(pipeline_id: &str, source_node_id: &str) -> i64 {
+/// Derives the stable positive 64-bit PostgreSQL advisory lock key scoped to the directed link
+/// `(pipeline_id, source_node_id, target_node_id)` (`SPEC.md` §4.2 #4, §8.4, §20 N-5).
+pub fn pg_pipeline_advisory_lock_key(
+    pipeline_id: &str,
+    source_node_id: &str,
+    target_node_id: &str,
+) -> SyncResult<i64> {
+    validate_scope_id_config(pipeline_id, "pg_pipeline_advisory_lock_key.pipeline_id")?;
+    validate_node_id_config(source_node_id, "pg_pipeline_advisory_lock_key.source_node_id")?;
+    validate_node_id_config(target_node_id, "pg_pipeline_advisory_lock_key.target_node_id")?;
+    if source_node_id == target_node_id {
+        return Err(SyncError::ConfigurationError(format!(
+            "pg_pipeline_advisory_lock_key requires distinct source_node_id and target_node_id (got {source_node_id:?})"
+        )));
+    }
     let mut hasher = Sha256::new();
-    hasher.update(b"bifrost/pg-advisory-lease/v1");
-    hasher.update((pipeline_id.len() as u64).to_be_bytes());
-    hasher.update(pipeline_id.as_bytes());
-    hasher.update((source_node_id.len() as u64).to_be_bytes());
-    hasher.update(source_node_id.as_bytes());
+    hasher.update(b"bifrost/pg-advisory-lease/v2");
+    for part in [pipeline_id, source_node_id, target_node_id] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
     let digest = hasher.finalize();
     let raw = u64::from_be_bytes(digest[..8].try_into().expect("sha256 prefix is 8 bytes"));
-    ((raw & (i64::MAX as u64)).max(1)) as i64
+    Ok(((raw & (i64::MAX as u64)).max(1)) as i64)
 }
 
 /// Physical PostgreSQL endpoint identity observed inside a database transaction.
@@ -435,8 +449,11 @@ impl PgSourceAckProof {
                     .into(),
             ));
         }
-        let advisory_lock_key =
-            pg_pipeline_advisory_lock_key(&ctx.scope.pipeline_id, &ctx.scope.source_node_id);
+        let advisory_lock_key = pg_pipeline_advisory_lock_key(
+            &ctx.scope.pipeline_id,
+            &ctx.scope.source_node_id,
+            target_endpoint.node_id(),
+        )?;
         Ok(Self {
             acked,
             source_endpoint,
@@ -843,7 +860,8 @@ impl PgCoordinatedCleanup {
         )
         .await?;
 
-        verify_dedicated_advisory_lease_in_tx(&tx, deadline, context).await?;
+        verify_dedicated_advisory_lease_in_tx(&tx, deadline, context, expected_target.node_id())
+            .await?;
         let source_endpoint =
             read_live_endpoint_identity_in_tx(&tx, deadline, schema, &context.scope.source_node_id)
                 .await?;
@@ -869,7 +887,8 @@ impl PgCoordinatedCleanup {
             &tx,
             deadline,
             &meta_table,
-            context.scope.source_generation,
+            &context.scope,
+            expected_target.node_id(),
         )
         .await?;
 
@@ -1332,7 +1351,8 @@ impl PgCoordinatedCleanup {
         )
         .await?;
 
-        verify_dedicated_advisory_lease_in_tx(&tx, deadline, context).await?;
+        verify_dedicated_advisory_lease_in_tx(&tx, deadline, context, expected_target_node_id)
+            .await?;
         let live_source_endpoint =
             read_live_endpoint_identity_in_tx(&tx, deadline, schema, &context.scope.source_node_id)
                 .await?;
@@ -1384,7 +1404,8 @@ impl PgCoordinatedCleanup {
             &tx,
             deadline,
             &meta_table,
-            context.scope.source_generation,
+            &context.scope,
+            expected_target_node_id,
         )
         .await?;
 
@@ -1820,9 +1841,13 @@ async fn verify_dedicated_advisory_lease_in_tx(
     tx: &Transaction<'_>,
     deadline: std::time::Duration,
     context: &ApplyContext,
+    target_node_id: &str,
 ) -> SyncResult<()> {
-    let lock_key =
-        pg_pipeline_advisory_lock_key(&context.scope.pipeline_id, &context.scope.source_node_id);
+    let lock_key = pg_pipeline_advisory_lock_key(
+        &context.scope.pipeline_id,
+        &context.scope.source_node_id,
+        target_node_id,
+    )?;
     let key_u64 = lock_key as u64;
     let classid = (key_u64 >> 32) as u32;
     let objid = (key_u64 & 0xffff_ffff) as u32;
@@ -1923,10 +1948,16 @@ async fn lock_and_verify_outbox_meta_fence(
     tx: &Transaction<'_>,
     deadline: std::time::Duration,
     meta_table: &str,
-    expected_generation: u64,
+    scope: &crate::core::models::EventScope,
+    expected_target_node_id: &str,
 ) -> SyncResult<()> {
-    let sql =
-        format!("SELECT \"source_generation\"::text FROM {meta_table} WHERE \"id\" = 1 FOR UPDATE");
+    validate_scope_id_lease(&scope.pipeline_id, "scope.pipeline_id")?;
+    validate_node_id_lease(&scope.source_node_id, "scope.source_node_id")?;
+    validate_node_id_lease(expected_target_node_id, "expected_target_node_id")?;
+    let sql = format!(
+        "SELECT \"source_generation\"::text, \"pipeline_id\", \"source_node_id\", \"target_node_id\"
+         FROM {meta_table} WHERE \"id\" = 1 FOR UPDATE"
+    );
     let row = run_pg(
         deadline,
         "lock PostgreSQL sync_outbox_meta fence",
@@ -1942,9 +1973,25 @@ async fn lock_and_verify_outbox_meta_fence(
         row.get::<_, String>(0).as_str(),
         "sync_outbox_meta.source_generation",
     )?;
-    if live_gen == 0 || live_gen != expected_generation {
+    let live_pipeline: &str = row.get(1);
+    let live_source: &str = row.get(2);
+    let live_target: &str = row.get(3);
+    validate_scope_id_lease(live_pipeline, "sync_outbox_meta.pipeline_id")?;
+    validate_node_id_lease(live_source, "sync_outbox_meta.source_node_id")?;
+    validate_node_id_lease(live_target, "sync_outbox_meta.target_node_id")?;
+    if live_pipeline != scope.pipeline_id
+        || live_source != scope.source_node_id
+        || live_target != expected_target_node_id
+    {
         return Err(SyncError::LeaseLost(format!(
-            "sync_outbox_meta generation mismatch (expected {expected_generation}, observed {live_gen})"
+            "sync_outbox_meta link binding mismatch: expected ({:?}, {:?} -> {:?}), observed ({live_pipeline:?}, {live_source:?} -> {live_target:?})",
+            scope.pipeline_id, scope.source_node_id, expected_target_node_id
+        )));
+    }
+    if live_gen == 0 || live_gen != scope.source_generation {
+        return Err(SyncError::LeaseLost(format!(
+            "sync_outbox_meta generation mismatch (expected {}, observed {live_gen})",
+            scope.source_generation
         )));
     }
     Ok(())
@@ -2163,6 +2210,16 @@ mod tests {
         assert_eq!(mysql_receipt.cleaned().target_node_id(), "mysql");
         assert_eq!(mysql_receipt.cleaned().target_fence_seq(), 7);
         assert_eq!(mysql_receipt.cleaned().deleted_rows(), 2);
-        assert!(pg_pipeline_advisory_lock_key("p1", "pg") > 0);
+        let k1 = pg_pipeline_advisory_lock_key("p1", "pg", "mysql").unwrap();
+        let k2 = pg_pipeline_advisory_lock_key("p1", "mysql", "pg").unwrap();
+        let k3 = pg_pipeline_advisory_lock_key("p1", "pg", "mysql_b").unwrap();
+        assert!(k1 > 0 && k2 > 0 && k3 > 0);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(pg_pipeline_advisory_lock_key("", "pg", "mysql").is_err());
+        assert!(pg_pipeline_advisory_lock_key("p1", "", "mysql").is_err());
+        assert!(pg_pipeline_advisory_lock_key("p1", "pg", "").is_err());
+        assert!(pg_pipeline_advisory_lock_key("p1", "pg", "pg").is_err());
+        assert!(pg_pipeline_advisory_lock_key("p1", &"a".repeat(129), "mysql").is_err());
     }
 }
