@@ -343,7 +343,13 @@ impl<'lease> PgAcker<'lease> {
             source_tx.commit(),
         )
         .await?;
-        PgTargetCleanupReceipt::from_committed_mysql_target_tx(proof, endpoint, fence, deleted)
+        PgTargetCleanupReceipt::from_committed_mysql_target_tx(
+            proof,
+            endpoint,
+            fence,
+            proof.context().scope.source_generation,
+            deleted,
+        )
     }
 
     /// Rechecks the target receipt and the original PG ACK, retention and sentinel
@@ -361,31 +367,24 @@ impl<'lease> PgAcker<'lease> {
             ));
         }
         let cleanup = self.lease.cleanup();
-        let deadline = self.lease.mysql_timeout();
+        let mysql_config = self.lease.mysql_config().clone();
         let mut mysql = self.lease.mysql_connection().await?;
-        let mut tx = run_mysql(
-            deadline,
-            "begin MySQL fence for PG outbox deletion",
-            mysql.start_transaction(TxOpts::default()),
-        )
-        .await?;
-        let fence = self.lease.lock_mysql_fence(&mut tx).await?;
-        if receipt.target_fence_seq() != fence {
-            return Err(lost(
-                "cleanup receipt belongs to a different MySQL target fence sequence",
-            ));
-        }
-        let deleted = cleanup
-            .purge_pg_outbox_acked(
+        let outcome = cleanup
+            .purge_pg_outbox_acked_with_mysql_target(
                 self.lease.cleanup_connection().await?,
+                &mut mysql,
+                &mysql_config,
+                None,
                 &context,
                 &endpoint,
                 &holder,
                 receipt,
             )
-            .await?;
-        self.release_after_source_commit(tx).await;
-        Ok(deleted)
+            .await;
+        if matches!(outcome, Err(SyncError::LeaseLost(_))) {
+            self.lease.invalidate();
+        }
+        outcome
     }
 }
 

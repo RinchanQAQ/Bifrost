@@ -317,6 +317,10 @@ impl PgLease {
         self.mysql.query_timeout()
     }
 
+    pub(crate) fn mysql_config(&self) -> &crate::config::NodeConfig {
+        self.mysql.config()
+    }
+
     /// Revalidates the exact persistent target fence on a system-owned transaction.
     pub(crate) async fn lock_mysql_fence(
         &mut self,
