@@ -27,16 +27,22 @@ use crate::core::models::{
     OpType, OutboxEvent, PkPayload, SourceGeneration, SyncValue, TargetWatermark,
 };
 use crate::core::row_payload::{RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag};
-use crate::core::traits::TargetApplier;
+use crate::core::traits::{DdlDialect, TargetApplier};
 
 use super::cleanup::{
-    PgCoordinatedCleanup, PgEndpointIdentity, PgSourceAckProof, PgTargetCleanupReceipt,
+    MySqlEndpointIdentity, PgCoordinatedCleanup, PgEndpointIdentity, PgSourceAckProof,
+    PgTargetCleanupReceipt, purge_pg_ack_ready_dedup_rows_in_tx, verify_mysql_innodb_tables_in_tx,
+    verify_mysql_target_in_tx,
 };
 use super::metadata::PgTableMetadata;
 use super::pool::{PgPoolManager, run_pg};
 use super::schema::{
     APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE,
     PIPELINE_STATE_TABLE, parse_u64_numeric, quote_pg_identifier, quote_qualified_pg_table,
+};
+use crate::connectors::mysql55::dialect::{
+    CAPTURE_VERSIONS_TABLE as MYSQL_CAPTURE_VERSIONS_TABLE, MySql55Dialect,
+    OUTBOX_META_TABLE as MYSQL_OUTBOX_META_TABLE, OUTBOX_TABLE as MYSQL_OUTBOX_TABLE,
 };
 
 /// Table maintaining per-key local version, content digest, and peer baseline evidence in PostgreSQL.
@@ -45,6 +51,9 @@ pub const ROW_STATE_TABLE: &str = "sync_pg_row_state";
 
 /// Table persisting bidirectional conflict candidates and dual-end repair completion progress.
 pub const CONFLICT_CANDIDATES_TABLE: &str = "sync_pg_conflict_candidates";
+
+/// B-track generation-bound capture layout ledger binding `mapping_name` to a PG relation.
+pub const CAPTURE_LAYOUT_TABLE: &str = "sync_pg_capture_layout";
 
 /// Expected fixed length in bytes of `sync_pg_row_state.peer_baseline`.
 pub const PEER_BASELINE_BYTES: usize = 80;
@@ -199,6 +208,14 @@ pub struct PgApplierTableSpec {
     /// Validated deferrable secondary unique constraint names (`INITIALLY IMMEDIATE` or `DEFERRED`)
     /// deferred cleanly via `SET CONSTRAINTS ... DEFERRED` at transaction start (GAP-07).
     pub deferrable_unique_constraints: Vec<String>,
+    /// Logical state key shared with the B-track PG capture trigger (`PgCaptureTable.mapping_name`):
+    /// `sync_pg_row_state.table_name`, conflict audit and candidate rows all use it. Each bidirectional
+    /// apply verifies it against `sync_pg_capture_layout` for this exact relation and generation.
+    pub mapping_name: String,
+    /// Peer (MySQL) source table of this mapping, as recorded in MySQL `sync_capture_versions`.
+    pub peer_table: String,
+    /// Peer column names in the same stable order as [`Self::columns`].
+    pub peer_columns: Vec<String>,
 }
 
 impl PgApplierTableSpec {
@@ -247,7 +264,11 @@ impl PgApplierTableSpec {
                 deferrable_unique_constraints.push(uq.name.clone());
             }
         }
+        let peer_columns = columns.iter().map(|c| c.name.clone()).collect();
         Ok(Self {
+            mapping_name: source_table.clone(),
+            peer_table: source_table.clone(),
+            peer_columns,
             source_table,
             target_schema: meta.schema.schema_name.clone(),
             target_table: meta.schema.table_name.clone(),
@@ -257,6 +278,32 @@ impl PgApplierTableSpec {
             depends_on,
             deferrable_unique_constraints,
         })
+    }
+
+    /// Binds the logical mapping name and the peer table/column names of a verified mapping.
+    pub fn with_peer_binding(
+        mut self,
+        mapping_name: impl Into<String>,
+        peer_table: impl Into<String>,
+        peer_columns: Vec<String>,
+    ) -> SyncResult<Self> {
+        let mapping_name = mapping_name.into();
+        let peer_table = peer_table.into();
+        if mapping_name.trim().is_empty()
+            || peer_table.trim().is_empty()
+            || peer_columns.len() != self.columns.len()
+            || peer_columns.iter().any(|c| c.trim().is_empty())
+            || peer_columns.iter().collect::<HashSet<_>>().len() != peer_columns.len()
+        {
+            return Err(SyncError::ConfigurationError(format!(
+                "invalid peer binding for PG applier mapping {:?}",
+                self.source_table
+            )));
+        }
+        self.mapping_name = mapping_name;
+        self.peer_table = peer_table;
+        self.peer_columns = peer_columns;
+        Ok(self)
     }
 
     fn pk_column_specs(&self) -> SyncResult<Vec<&PgApplierColumnSpec>> {
@@ -425,7 +472,13 @@ pub struct PgTargetApplier {
     tables_by_source: BTreeMap<String, PgApplierTableSpec>,
     tables_by_target: BTreeMap<String, String>,
     topo_order: Vec<String>,
+    /// Peer (MySQL) node used to measure live clock evidence for timestamp policies.
+    peer_clock_probe: Option<crate::config::NodeConfig>,
+    clock_cache: std::sync::Arc<tokio::sync::Mutex<Option<(std::time::Instant, ClockEvidence)>>>,
 }
+
+/// How long a measured peer clock bound is reused before it is measured again.
+const CLOCK_EVIDENCE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl PgTargetApplier {
     /// Builds a PG Target Applier and precomputes the FK topological order (`parent -> child`).
@@ -463,12 +516,45 @@ impl PgTargetApplier {
             tables_by_source,
             tables_by_target,
             topo_order,
+            peer_clock_probe: None,
+            clock_cache: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
     pub fn with_audit_key(mut self, audit_key: AuditKey) -> Self {
         self.audit_key = Some(audit_key);
         self
+    }
+
+    /// Configures the peer MySQL node whose clock is measured against PostgreSQL for timestamp
+    /// detection and `NewerWins`. Without it those policies fail closed to `PendingManual`.
+    pub fn with_peer_clock_probe(mut self, peer: crate::config::NodeConfig) -> SyncResult<Self> {
+        if peer.driver != crate::config::DbDriver::Mysql55 {
+            return Err(SyncError::ConfigurationError(
+                "peer clock probe must be the MySQL 5.5 peer node".into(),
+            ));
+        }
+        self.peer_clock_probe = Some(peer);
+        Ok(self)
+    }
+
+    /// Measures (or reuses a fresh measurement of) an upper bound on the MySQL-vs-PostgreSQL clock
+    /// offset. MySQL 5.5 clocks have whole-second resolution, so the MySQL clock is located by
+    /// polling `UNIX_TIMESTAMP()` across a second boundary; the bound adds both round-trip windows.
+    /// Shared precision is whole seconds (MySQL 5.5 `DATETIME` capture timestamps).
+    pub async fn peer_clock_evidence(&self) -> SyncResult<Option<ClockEvidence>> {
+        let Some(peer) = self.peer_clock_probe.as_ref() else {
+            return Ok(None);
+        };
+        let mut cache = self.clock_cache.lock().await;
+        if let Some((at, evidence)) = *cache
+            && at.elapsed() < CLOCK_EVIDENCE_TTL
+        {
+            return Ok(Some(evidence));
+        }
+        let evidence = measure_mysql_pg_clock_bound(peer, &self.pool).await?;
+        *cache = Some((std::time::Instant::now(), evidence));
+        Ok(Some(evidence))
     }
 
     pub fn topo_order(&self) -> &[String] {
@@ -604,22 +690,37 @@ impl PgTargetApplier {
         Ok(out)
     }
 
-    /// Completes a persisted `Pending`/`Repairing` conflict candidate and monotonically promotes the
-    /// unified audit row to `Converged` strictly after verifying:
-    /// 1. Both PG `sync_pipeline_state` and `sync_outbox_meta` match the active fence/generation;
-    /// 2. Live `sync_pg_row_state` still matches the candidate's target version (or marks `Superseded`);
-    /// 3. The supplied committed [`GuardedCommitReceipt`] from MySQL proves conditional incorporation
-    ///    for `(mysql_source_table, mysql_key)` matching the candidate's endpoints & versions.
-    pub async fn complete_repair_with_mysql_receipt(
+    /// Completes a `Repairing` decision only after proving LIVE dual-end convergence, read under locks
+    /// in both databases at the same time (no caller-supplied receipt is trusted):
+    ///
+    /// 1. PG: this direction's fence and live capture generation; the candidate (`FOR UPDATE`, must be
+    ///    `Repairing` and bound to this pipeline's endpoints/generations); PG `sync_pg_row_state` and
+    ///    the live PG row for the candidate key.
+    /// 2. MySQL: live `DATABASE()`/`server_id` equal `expected_mysql`; the PG->MySQL direction's OWN
+    ///    fence (`reverse_context`, its own lease epoch and PG generation; never required to equal this
+    ///    direction's epoch); InnoDB ledgers; MySQL `sync_capture_versions` and the live MySQL row.
+    /// 3. Convergence: MySQL's version covers the decision's MySQL version; MySQL's recorded peer
+    ///    baseline is EXACTLY PG's current `(generation, local_version)` (≥ the decision's PG version)
+    ///    with the same mapping fingerprint; both live rows are equal column by column; and if neither
+    ///    side wrote again since the decision, the live row is exactly the persisted winning image.
+    ///
+    /// On success PG records MySQL's current version as its peer baseline, the candidate and unified
+    /// audit move `Repairing -> Converged` (each update must affect exactly one row), and every ledger
+    /// event linked to the decision becomes ACK-ready.
+    pub async fn complete_repair_with_live_mysql(
         &self,
         context: &BidirectionalApplyContext,
         resolution_id: [u8; 32],
-        mysql_receipt: &GuardedCommitReceipt,
-        mysql_source_table: &str,
-        mysql_key: &PkPayload,
+        mysql_conn: &mut mysql_async::Conn,
+        mysql_config: &crate::config::NodeConfig,
+        expected_mysql: &MySqlEndpointIdentity,
+        reverse_context: &ApplyContext,
     ) -> SyncResult<()> {
+        use mysql_async::prelude::Queryable;
+
         let apply_ctx = context.apply_context();
-        let _ = self.require_audit_key(&apply_ctx.scope.pipeline_id)?;
+        let pipeline_id = apply_ctx.scope.pipeline_id.as_str();
+        self.require_audit_key(pipeline_id)?;
         if context.target_node_id() != self.target_node_id {
             return Err(SyncError::LeaseLost(
                 "complete_repair context target_node_id mismatch".into(),
@@ -630,13 +731,15 @@ impl PgTargetApplier {
                 "complete_repair requires target_generation in BidirectionalApplyContext".into(),
             )
         })?;
-        let receipt_fence = mysql_receipt.fence();
-        if receipt_fence.generation == 0
-            || receipt_fence.lease_epoch != apply_ctx.lease_epoch.0
-            || receipt_fence.fence_seq == 0
+        if reverse_context.scope.pipeline_id != pipeline_id
+            || reverse_context.scope.source_node_id != self.target_node_id
+            || reverse_context.scope.source_generation != expected_target_gen
+            || reverse_context.lease_epoch.0 == 0
+            || expected_mysql.node_id() != context.origin_node_id()
         {
             return Err(SyncError::LeaseLost(
-                "MySQL GuardedCommitReceipt fence is inactive or lease_epoch diverges".into(),
+                "reverse (PG -> MySQL) context or MySQL endpoint does not bind this pipeline's peer"
+                    .into(),
             ));
         }
 
@@ -645,16 +748,19 @@ impl PgTargetApplier {
         let cand_table = quote_qualified_pg_table(schema, CONFLICT_CANDIDATES_TABLE)?;
         let audit_table = quote_qualified_pg_table(schema, CONFLICT_AUDIT_TABLE)?;
         let row_state_table = quote_qualified_pg_table(schema, ROW_STATE_TABLE)?;
+        let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
 
         let mut client = self.pool.get_client_with_reconnect().await?;
         let tx = run_pg(
             deadline,
-            "begin PG conflict repair convergence transaction",
-            client.transaction(),
+            "begin PG live dual-end convergence transaction",
+            client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::Serializable)
+                .start(),
         )
         .await?;
-
-        let (_ep, _fence_seq, _hwm) = lock_and_verify_target_fence_in_tx(
+        lock_and_verify_target_fence_in_tx(
             &tx,
             deadline,
             schema,
@@ -668,220 +774,318 @@ impl PgTargetApplier {
             lock_and_verify_pg_local_generation_in_tx(&tx, deadline, schema, expected_target_gen)
                 .await?;
 
-        let cand_row = run_pg(
+        let cand = run_pg(
             deadline,
-            "lock sync_pg_conflict_candidates FOR UPDATE",
+            "lock conflict candidate FOR UPDATE",
             tx.query_opt(
                 &format!(
                     "SELECT \"table_name\", \"key_payload\", \"source_node_id\", \"source_generation\"::text,
-                            \"source_event_id\"::text, \"source_version\"::text,
-                            \"target_node_id\", \"target_generation\"::text, \"target_version\"::text,
-                            \"target_committed\", \"winning_peer_baseline\", \"winning_row_payload\", \"audit_state\",
-                            \"winner_node_id\", \"winning_is_tombstone\"
+                            \"source_version\"::text, \"target_node_id\", \"target_generation\"::text,
+                            \"target_version\"::text, \"audit_state\", \"winning_peer_baseline\",
+                            \"winning_is_tombstone\"
                      FROM {cand_table}
                      WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
                      FOR UPDATE"
                 ),
-                &[&apply_ctx.scope.pipeline_id, &resolution_id.as_slice()],
+                &[&pipeline_id, &resolution_id.as_slice()],
             ),
         )
         .await?
         .ok_or_else(|| {
             SyncError::ConflictPending("unknown conflict candidate resolution_id".into())
         })?;
-
-        let tbl: String = cand_row.get(0);
-        let key_payload: Vec<u8> = cand_row.get(1);
-        let src_node: String = cand_row.get(2);
-        let src_gen = parse_u64_numeric(cand_row.get::<_, String>(3).as_str(), "cand.src_gen")?;
-        let tgt_node: String = cand_row.get(6);
-        let tgt_gen = parse_u64_numeric(cand_row.get::<_, String>(7).as_str(), "cand.tgt_gen")?;
-        let tgt_ver = parse_u64_numeric(cand_row.get::<_, String>(8).as_str(), "cand.tgt_ver")?;
-        let target_committed: bool = cand_row.get(9);
-        let winning_baseline: Vec<u8> = cand_row.get(10);
-        let winning_row_payload: Option<Vec<u8>> = cand_row.get(11);
-        let state_str: String = cand_row.get(12);
-        let winner_node: Option<String> = cand_row.get(13);
-        let winning_is_tombstone: bool = cand_row.get(14);
-
+        let mapping_name: String = cand.get(0);
+        let key_payload: Vec<u8> = cand.get(1);
+        let src_node: String = cand.get(2);
+        let src_gen = parse_u64_numeric(cand.get::<_, String>(3).as_str(), "cand.src_gen")?;
+        let src_ver = parse_u64_numeric(cand.get::<_, String>(4).as_str(), "cand.src_ver")?;
+        let tgt_node: String = cand.get(5);
+        let tgt_gen = parse_u64_numeric(cand.get::<_, String>(6).as_str(), "cand.tgt_gen")?;
+        let tgt_ver = parse_u64_numeric(cand.get::<_, String>(7).as_str(), "cand.tgt_ver")?;
+        let state: String = cand.get(8);
+        let winning_baseline: Vec<u8> = cand.get(9);
+        let winning_is_tombstone: bool = cand.get(10);
         if src_node != context.origin_node_id()
             || src_gen != apply_ctx.scope.source_generation
             || tgt_node != self.target_node_id
             || tgt_gen != live_target_gen
         {
             return Err(SyncError::LeaseLost(
-                "conflict candidate endpoint or generation does not match active fence".into(),
+                "conflict candidate endpoints or generations do not match the active fences".into(),
             ));
         }
-        if state_str == "Converged" {
-            run_pg(deadline, "commit idempotent converged repair", tx.commit()).await?;
-            return Ok(());
-        }
-        if state_str == "Superseded" || !target_committed {
+        if state != "Repairing" {
             return Err(SyncError::ConflictPending(format!(
-                "conflict candidate cannot converge from state={state_str:?} (target_committed={target_committed})"
+                "only a Repairing decision can converge (state {state:?})"
             )));
         }
+        let spec = self
+            .tables_by_source
+            .values()
+            .find(|s| s.mapping_name == mapping_name)
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(format!(
+                    "candidate mapping {mapping_name:?} is not configured on this applier"
+                ))
+            })?;
+        let (_, _, _, winning_digest) = decode_peer_baseline(&winning_baseline)?;
+        let key = PkPayload::decode(&key_payload)?;
+        let pk_values = pk_payload_to_sync_values(spec, &key)?;
 
-        // Verify live PG row state has not diverged locally after candidate issuance.
         let rs_row = run_pg(
             deadline,
-            "lock sync_pg_row_state FOR UPDATE during repair convergence",
+            "lock PG row state for convergence",
             tx.query_opt(
                 &format!(
-                    "SELECT \"source_generation\"::text, \"local_version\"
-                     FROM {row_state_table}
+                    "SELECT \"source_generation\"::text, \"local_version\" FROM {row_state_table}
                      WHERE \"pipeline_id\" = $1 AND \"table_name\" = $2 AND \"key_payload\" = $3
                      FOR UPDATE"
                 ),
-                &[&apply_ctx.scope.pipeline_id, &tbl, &key_payload.as_slice()],
+                &[&pipeline_id, &mapping_name, &key_payload.as_slice()],
             ),
         )
         .await?;
-        let live_local_ver = rs_row
-            .as_ref()
-            .and_then(|r| r.get::<_, Option<i64>>(1))
-            .map(|v| u64::try_from(v.max(0)).unwrap_or(0))
-            .unwrap_or(0);
-        let live_rs_gen = rs_row
-            .as_ref()
-            .map(|r| parse_u64_numeric(r.get::<_, String>(0).as_str(), "rs.source_generation"))
-            .transpose()?;
-        if live_rs_gen.is_some_and(|g| g != live_target_gen) || live_local_ver != tgt_ver {
-            mark_candidate_superseded_in_tx(
+        let pg_local_ver = match &rs_row {
+            Some(r) => {
+                let g = parse_u64_numeric(r.get::<_, String>(0).as_str(), "rs.source_generation")?;
+                if g != live_target_gen {
+                    return Err(SyncError::ConflictPending(
+                        "PG row state belongs to another capture generation".into(),
+                    ));
+                }
+                r.get::<_, Option<i64>>(1)
+                    .map(|v| u64::try_from(v).unwrap_or(0))
+                    .unwrap_or(0)
+            }
+            None => 0,
+        };
+        let pg_row = read_pg_row_for_update(&tx, deadline, spec, &pk_values).await?;
+
+        // MySQL side, locked while the PG transaction above holds its locks.
+        tokio::time::timeout(
+            deadline,
+            mysql_conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+        )
+        .await
+        .map_err(|_| SyncError::ConnectionError("timed out setting MySQL isolation".into()))?
+        .map_err(|e| SyncError::ConnectionError(format!("set MySQL isolation: {e}")))?;
+        let mut mtx = tokio::time::timeout(
+            deadline,
+            mysql_conn.start_transaction(mysql_async::TxOpts::default()),
+        )
+        .await
+        .map_err(|_| SyncError::ConnectionError("timed out starting MySQL convergence tx".into()))?
+        .map_err(|e| SyncError::ConnectionError(format!("start MySQL convergence tx: {e}")))?;
+        // Every MySQL lock is released explicitly on failure: a dropped transaction would otherwise keep
+        // its row locks until the connection is reused.
+        let outcome: SyncResult<()> = async {
+            let (live_mysql, _) = verify_mysql_target_in_tx(
+                &mut mtx,
+                deadline,
+                mysql_config,
+                expected_mysql.managed_schema(),
+                None,
+                reverse_context,
+                expected_mysql.node_id(),
+                None,
+                Some(src_gen),
+            )
+            .await?;
+            if &live_mysql != expected_mysql {
+                return Err(SyncError::LeaseLost(format!(
+                    "live MySQL endpoint {live_mysql:?} differs from expected {expected_mysql:?}"
+                )));
+            }
+            verify_mysql_innodb_tables_in_tx(
+                &mut mtx,
+                deadline,
+                expected_mysql.managed_schema(),
+                &[MYSQL_CAPTURE_VERSIONS_TABLE],
+            )
+            .await?;
+            verify_mysql_innodb_tables_in_tx(
+                &mut mtx,
+                deadline,
+                expected_mysql.database_name(),
+                &[spec.peer_table.as_str()],
+            )
+            .await?;
+
+            let versions_q = MySql55Dialect
+                .qualified_name(expected_mysql.managed_schema(), MYSQL_CAPTURE_VERSIONS_TABLE)?;
+            let key_digest: [u8; 32] = Sha256::digest(&key_payload).into();
+            let mysql_state: Option<(u64, u64, Option<Vec<u8>>)> = tokio::time::timeout(
+                deadline,
+                mtx.exec_first(
+                    format!(
+                        "SELECT `source_generation`, `local_version`, `peer_baseline` FROM {versions_q}
+                         WHERE BINARY `table_name` = BINARY ? AND `key_digest` = ? AND `key_payload` = ?
+                         FOR UPDATE"
+                    ),
+                    (
+                        spec.peer_table.as_str(),
+                        key_digest.to_vec(),
+                        key_payload.clone(),
+                    ),
+                ),
+            )
+            .await
+            .map_err(|_| SyncError::ConnectionError("timed out reading MySQL capture versions".into()))?
+            .map_err(|e| SyncError::ConnectionError(format!("read MySQL capture versions: {e}")))?;
+            let mysql_row = read_mysql_peer_row_for_update(
+                &mut mtx,
+                deadline,
+                expected_mysql.database_name(),
+                spec,
+                &pk_values,
+            )
+            .await?;
+
+            let (mysql_gen, mysql_ver, mysql_peer) = mysql_state.ok_or_else(|| {
+                SyncError::ConflictPending("MySQL has no capture version for the decision key".into())
+            })?;
+            let not_converged = |why: &str| {
+                Err(SyncError::ConflictPending(format!(
+                    "decision not converged on both ends: {why}"
+                )))
+            };
+            if mysql_gen != src_gen || mysql_ver < src_ver {
+                return not_converged("MySQL version does not cover the decision's MySQL version");
+            }
+            let Some(mysql_peer) = mysql_peer else {
+                return not_converged("MySQL has not recorded any PG baseline for the key");
+            };
+            let (peer_gen, peer_ver, peer_fp, _) = decode_peer_baseline(&mysql_peer)?;
+            if peer_fp != spec.mapping_fingerprint
+                || peer_gen != live_target_gen
+                || peer_ver != pg_local_ver
+                || pg_local_ver < tgt_ver
+            {
+                return not_converged("MySQL has not incorporated PG's current version");
+            }
+            if !live_rows_equal(spec, pg_row.as_ref(), mysql_row.as_ref())? {
+                return not_converged("live PG and MySQL rows differ");
+            }
+            let pg_wire = pg_row
+                .as_ref()
+                .map(|vals| encode_live_row_wire(spec, vals))
+                .transpose()?;
+            let live_digest = match pg_wire.as_deref() {
+                Some(w) => <[u8; 32]>::from(Sha256::digest(w)),
+                None => PeerImageEvidence::tombstone_digest(),
+            };
+            if pg_local_ver == tgt_ver && mysql_ver == src_ver {
+                let winning_live = if winning_is_tombstone {
+                    pg_row.is_none()
+                } else {
+                    live_digest == winning_digest
+                };
+                if !winning_live {
+                    return not_converged("converged row is not the decided winning image");
+                }
+            }
+
+            // PG incorporates MySQL's current version (rows are equal, so this changes no data).
+            upsert_pg_row_state_in_tx(
                 &tx,
                 deadline,
-                &cand_table,
-                &audit_table,
-                &apply_ctx.scope.pipeline_id,
-                &resolution_id,
+                &row_state_table,
+                &RowStateWrite {
+                    pipeline_id: pipeline_id.to_owned(),
+                    table_name: mapping_name.clone(),
+                    key_payload: key_payload.clone(),
+                    source_generation: live_target_gen,
+                    peer_baseline: encode_peer_baseline(
+                        mysql_gen,
+                        mysql_ver,
+                        spec.mapping_fingerprint,
+                        live_digest,
+                    )
+                    .to_vec(),
+                    peer_row_payload: pg_wire,
+                },
             )
             .await?;
+            for (table, sql_desc) in [
+                (&cand_table, "promote conflict candidate to Converged"),
+                (&audit_table, "promote unified conflict audit to Converged"),
+            ] {
+                let updated = run_pg(
+                    deadline,
+                    sql_desc,
+                    tx.execute(
+                        &format!(
+                            "UPDATE {table}
+                             SET \"audit_state\" = 'Converged', \"updated_at\" = NOW()
+                             WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
+                               AND \"audit_state\" = 'Repairing'"
+                        ),
+                        &[&pipeline_id, &resolution_id.as_slice()],
+                    ),
+                )
+                .await?;
+                if updated != 1 {
+                    return Err(SyncError::TransactionError {
+                        kind: TransactionKind::Other,
+                        message: format!("{sql_desc}: expected exactly one Repairing row, updated {updated}"),
+                    });
+                }
+            }
             run_pg(
                 deadline,
-                "commit superseded conflict transition",
-                tx.commit(),
+                "record dual-end commit on candidate",
+                tx.execute(
+                    &format!(
+                        "UPDATE {cand_table} SET \"source_committed\" = TRUE, \"target_committed\" = TRUE
+                         WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2"
+                    ),
+                    &[&pipeline_id, &resolution_id.as_slice()],
+                ),
             )
             .await?;
-            return Err(SyncError::ConflictPending(format!(
-                "conflict candidate superseded by concurrent local PG write (expected ver={tgt_ver}, live={live_local_ver})"
-            )));
-        }
-
-        // The committed MySQL GuardedCommitReceipt must cover this exact table/key with an event that
-        // ORIGINATED on this PG node in the candidate's PG generation at (or after) the PG conflict
-        // version, i.e. MySQL has durably incorporated PG's conflicting version. When PG won, the image
-        // MySQL wrote for that event must be exactly the persisted winning image (or its tombstone).
-        if mysql_source_table != tbl || mysql_key.encode()? != key_payload {
-            return Err(SyncError::PayloadVerificationFailed(
-                "MySQL repair table/key does not match the persisted conflict candidate".into(),
-            ));
-        }
-        let (_, _, _, winning_digest) = decode_peer_baseline(&winning_baseline)?;
-        let pg_won = winner_node.as_deref() == Some(self.target_node_id.as_str());
-        let mut proven = false;
-        for ev in mysql_receipt.events() {
-            if ev.table_name != mysql_source_table
-                || ev.origin_node_id.as_deref() != Some(self.target_node_id.as_str())
-                || ev.source_generation != tgt_gen
-                || !ev
-                    .affected_keys()
-                    .is_ok_and(|mut keys| keys.any(|k| k == mysql_key))
-            {
-                continue;
-            }
-            let Some(ev_key) = ev
-                .causality
-                .as_ref()
-                .and_then(|c| c.keys.iter().find(|k| &k.key == mysql_key))
-            else {
-                continue;
-            };
-            if ev_key.new_version < tgt_ver {
-                continue;
-            }
-            if pg_won {
-                let written_digest = if winning_is_tombstone {
-                    (ev.op_type == OpType::Delete).then(PeerImageEvidence::tombstone_digest)
-                } else {
-                    ev.new_row_payload
-                        .as_ref()
-                        .map(|rp| rp.digest(RowPayloadLimits::UNBOUNDED))
-                        .transpose()?
-                };
-                if written_digest != Some(winning_digest) {
-                    continue;
-                }
-            }
-            proven = true;
-            break;
-        }
-        if !proven {
-            return Err(SyncError::PayloadVerificationFailed(format!(
-                "MySQL GuardedCommitReceipt does not prove incorporation of PG conflict version {tgt_ver} (generation {tgt_gen}){}",
-                if pg_won {
-                    " with the persisted PG winning image"
-                } else {
-                    ""
-                }
-            )));
-        }
-
-        // Update sync_pg_row_state to converged peer baseline (current_digest = NULL, preserve local_version).
-        upsert_pg_row_state_in_tx(
-            &tx,
-            deadline,
-            &row_state_table,
-            &RowStateWrite {
-                pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                table_name: tbl,
-                key_payload,
-                source_generation: live_target_gen,
-                peer_baseline: winning_baseline,
-                peer_row_payload: winning_row_payload,
-            },
-        )
-        .await?;
-
-        run_pg(
-            deadline,
-            "promote PG conflict candidate to Converged",
-            tx.execute(
-                &format!(
-                    "UPDATE {cand_table}
-                     SET \"source_committed\" = true,
-                         \"audit_state\" = 'Converged',
-                         \"updated_at\" = NOW()
-                     WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
-                       AND \"audit_state\" IN ('Pending', 'Repairing')"
+            let released = run_pg(
+                deadline,
+                "mark events of the converged decision ACK-ready",
+                tx.execute(
+                    &format!(
+                        "UPDATE {applied_table}
+                         SET \"write_committed\" = TRUE, \"ack_ready\" = 1
+                         WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2
+                           AND \"source_generation\" = $3::text::numeric AND \"resolution_id\" = $4"
+                    ),
+                    &[
+                        &pipeline_id,
+                        &apply_ctx.scope.source_node_id,
+                        &apply_ctx.scope.source_generation.to_string(),
+                        &resolution_id.as_slice(),
+                    ],
                 ),
-                &[&apply_ctx.scope.pipeline_id, &resolution_id.as_slice()],
-            ),
-        )
-        .await?;
-        run_pg(
-            deadline,
-            "promote unified sync_conflict_audit row to Converged",
-            tx.execute(
-                &format!(
-                    "UPDATE {audit_table}
-                     SET \"audit_state\" = 'Converged',
-                         \"updated_at\" = NOW()
-                     WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
-                       AND \"audit_state\" IN ('Pending', 'Repairing')"
-                ),
-                &[&apply_ctx.scope.pipeline_id, &resolution_id.as_slice()],
-            ),
-        )
-        .await?;
-
-        run_pg(
-            deadline,
-            "commit PG conflict convergence transaction",
-            tx.commit(),
-        )
-        .await?;
-        Ok(())
+            )
+            .await?;
+            if released == 0 {
+                return Err(SyncError::ConflictPending(
+                    "no ledger event references the converged decision".into(),
+                ));
+            }
+            run_pg(deadline, "commit PG convergence transaction", tx.commit()).await?;
+            Ok(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                tokio::time::timeout(deadline, mtx.commit())
+                    .await
+                    .map_err(|_| {
+                        SyncError::ConnectionError("timed out releasing MySQL locks".into())
+                    })?
+                    .map_err(|e| SyncError::ConnectionError(format!("release MySQL locks: {e}")))?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = tokio::time::timeout(deadline, mtx.rollback()).await;
+                Err(error)
+            }
+        }
     }
 
     /// Executes an atomic fenced one-way apply batch (`PLAN.md` §3.3 steps 1–3, 5–6) and returns
@@ -1110,6 +1314,8 @@ impl PgTargetApplier {
             lock_and_verify_pg_local_generation_in_tx(&tx, deadline, schema, expected_target_gen)
                 .await?;
         verify_applier_tables_present_in_tx(&tx, deadline, schema).await?;
+        self.verify_capture_layout_bindings_in_tx(&tx, deadline, schema, live_target_gen)
+            .await?;
         self.defer_unique_constraints_in_tx(&tx, deadline).await?;
 
         let fence_seq_u64 = u64::try_from(fence_seq).map_err(|_| {
@@ -1133,8 +1339,13 @@ impl PgTargetApplier {
             fence_seq: fence_seq_u64,
         };
 
-        // 2. Build private verified batch copy, signing (0,0) absent proofs inside this exact txn if needed,
-        //    and validate every event against GuardedAbsentAuthority, then set SET LOCAL apply guards.
+        // 2. Load and lock this batch's persisted ledger rows FIRST, under the fence. An event whose
+        //    write already committed (ACK lost) is never re-observed: its absence proof belonged to
+        //    the transaction that wrote it. Only events still needing a write are observed/verified.
+        let batch_event_ids: Vec<u64> = batch.batch.events().iter().map(|e| e.event_id).collect();
+        let prior_ledger =
+            lock_ledger_rows_in_tx(&tx, deadline, schema, &apply_ctx.scope, &batch_event_ids)
+                .await?;
         let mut verified_batch = batch.clone();
         let mut verified_events_for_receipt: Vec<GuardedVerifiedEvent> =
             Vec::with_capacity(batch.batch.events().len());
@@ -1149,51 +1360,59 @@ impl PgTargetApplier {
                 ))
             })?;
             let qualified_target = format!("{}.{}", spec.target_schema, spec.target_table);
-            if observe_absent_live {
-                let mut needing_absence = Vec::new();
-                if let Some(causality) = ev.causality.as_ref() {
-                    for entry in &causality.keys {
-                        if !entry.baseline.contains_key(self.target_node_id.as_str())
-                            && entry.peer_image.is_none()
-                        {
-                            needing_absence.push(entry.key.clone());
+            let previously_applied = prior_ledger
+                .get(&ev.event_id)
+                .is_some_and(|row| row.write_committed);
+            if previously_applied {
+                context.validate_previously_applied_event(&ev)?;
+            } else {
+                if observe_absent_live {
+                    let mut needing_absence = Vec::new();
+                    if let Some(causality) = ev.causality.as_ref() {
+                        for entry in &causality.keys {
+                            if !entry.baseline.contains_key(self.target_node_id.as_str())
+                                && entry.peer_image.is_none()
+                            {
+                                needing_absence.push(entry.key.clone());
+                            }
                         }
                     }
+                    for key in needing_absence {
+                        let pk_values = pk_payload_to_sync_values(spec, &key)?;
+                        let exists_count =
+                            count_pg_row_for_update(&tx, deadline, spec, &pk_values).await?;
+                        let proof = PeerImageEvidence::confirmed_absent(
+                            proof_key,
+                            &AbsentProofExpectation {
+                                target_node_id: &self.target_node_id,
+                                event_id: ev.event_id,
+                                source_table: &ev.table_name,
+                                target_table: &qualified_target,
+                                key: &key,
+                                mapping_fingerprint: spec.mapping_fingerprint,
+                                fence: live_fence,
+                                txn: &txn_identity,
+                            },
+                            exists_count,
+                        )?;
+                        context.attach_absent_peer(&mut ev, &key, proof)?;
+                    }
                 }
-                for key in needing_absence {
-                    let pk_values = pk_payload_to_sync_values(spec, &key)?;
-                    let exists_count =
-                        count_pg_row_for_update(&tx, deadline, spec, &pk_values).await?;
-                    let proof = PeerImageEvidence::confirmed_absent(
-                        proof_key,
-                        &AbsentProofExpectation {
-                            target_node_id: &self.target_node_id,
-                            event_id: ev.event_id,
-                            source_table: &ev.table_name,
-                            target_table: &qualified_target,
-                            key: &key,
-                            mapping_fingerprint: spec.mapping_fingerprint,
-                            fence: live_fence,
-                            txn: &txn_identity,
-                        },
-                        exists_count,
-                    )?;
-                    context.attach_absent_peer(&mut ev, &key, proof)?;
-                }
+                context.validate_event_in_guarded_txn(
+                    &ev,
+                    &GuardedAbsentAuthority {
+                        target_table: &qualified_target,
+                        mapping_fingerprint: spec.mapping_fingerprint,
+                        fence: live_fence,
+                        txn: &txn_identity,
+                    },
+                )?;
             }
-            context.validate_event_in_guarded_txn(
-                &ev,
-                &GuardedAbsentAuthority {
-                    target_table: &qualified_target,
-                    mapping_fingerprint: spec.mapping_fingerprint,
-                    fence: live_fence,
-                    txn: &txn_identity,
-                },
-            )?;
             verified_events_for_receipt.push(GuardedVerifiedEvent {
                 event: ev.clone(),
                 target_table: qualified_target,
                 mapping_fingerprint: spec.mapping_fingerprint,
+                previously_applied,
             });
             updated_events.push(ev);
         }
@@ -1213,37 +1432,33 @@ impl PgTargetApplier {
         )
         .await?;
 
-        // 3. Deduplicate via sync_applied_events & compute E_new (GAP-03).
-        let newly_applied = deduplicate_events_in_tx(
-            &tx,
-            deadline,
-            schema,
-            &apply_ctx.scope,
-            verified_batch.batch.events(),
-        )
-        .await?;
+        // 3. E_new = every batch event whose write has not committed yet: first deliveries AND held,
+        //    unwritten events (missing predecessor, pending manual, PG-won keys, blocked PK-move units),
+        //    which are re-adjudicated on every redelivery instead of being skipped as duplicates.
+        let pending_ids: HashSet<u64> = verified_batch
+            .batch
+            .events()
+            .iter()
+            .map(|e| e.event_id)
+            .filter(|eid| !prior_ledger.get(eid).is_some_and(|row| row.write_committed))
+            .collect();
 
         let mut stats = ApplyStats {
-            applied_events: newly_applied.len() as u64,
-            deduplicated_events: (verified_batch.batch.events().len() - newly_applied.len()) as u64,
+            applied_events: pending_ids.len() as u64,
+            deduplicated_events: (verified_batch.batch.events().len() - pending_ids.len()) as u64,
             upserted_rows: 0,
             deleted_rows: 0,
         };
 
-        let mut held_events: BTreeSet<u64> = BTreeSet::new();
-        let mut events_by_id: HashMap<u64, &OutboxEvent> = HashMap::new();
-        for ev in verified_batch.batch.events() {
-            events_by_id.insert(ev.event_id, ev);
-        }
+        // Per-event outcome of this transaction's adjudication (only for pending events).
+        let mut event_outcomes: BTreeMap<u64, (LegOutcome, Option<[u8; 32]>)> = BTreeMap::new();
 
-        // 4. Always evaluate active mappings (when E_new non-empty) grouped into atomic event units
-        //    so a PK move (old_pk DELETE + new_pk INSERT) succeeds or holds atomically as one unit!
-        if !newly_applied.is_empty() {
+        if !pending_ids.is_empty() {
             let mut active_mappings: Vec<&EventChangeMapping> = verified_batch
                 .batch
                 .changes()
                 .iter()
-                .filter(|m| m.has_new_event(&newly_applied))
+                .filter(|m| m.has_new_event(&pending_ids))
                 .collect();
             active_mappings.sort_by_key(|m| {
                 (
@@ -1257,6 +1472,12 @@ impl PgTargetApplier {
             let mut resolved_writes: Vec<ResolvedWrite> = Vec::new();
             let mut row_state_updates: Vec<RowStateWrite> = Vec::new();
             let now = Utc::now();
+            let events_by_id: HashMap<u64, &OutboxEvent> = verified_batch
+                .batch
+                .events()
+                .iter()
+                .map(|ev| (ev.event_id, ev))
+                .collect();
 
             for unit_indices in units {
                 let is_multi_key_unit = unit_indices.len() > 1;
@@ -1309,6 +1530,7 @@ impl PgTargetApplier {
                             verified_batch.policy_version,
                             mapping,
                             &events_by_id,
+                            &pending_ids,
                             clock,
                             now,
                         )
@@ -1330,8 +1552,8 @@ impl PgTargetApplier {
                         tx.batch_execute("ROLLBACK TO SAVEPOINT bifrost_apply_unit"),
                     )
                     .await?;
-                    for (decision, mapping, spec) in &unit_decisions {
-                        held_events.extend(&mapping.source_event_ids);
+                    let mut unit_resolution: Option<[u8; 32]> = None;
+                    for (decision, _, spec) in &unit_decisions {
                         let info = decision.unit_info.clone().ok_or_else(|| {
                             SyncError::ConflictPending(
                                 "blocked atomic unit leg lacks decision identity".into(),
@@ -1345,6 +1567,7 @@ impl PgTargetApplier {
                                 ))
                             },
                         )?;
+                        unit_resolution.get_or_insert(info.resolution_id);
                         record_pending_manual_decision(
                             &tx,
                             deadline,
@@ -1370,6 +1593,20 @@ impl PgTargetApplier {
                         )
                         .await?;
                     }
+                    for (_, mapping, _) in &unit_decisions {
+                        for eid in mapping
+                            .source_event_ids
+                            .iter()
+                            .filter(|e| pending_ids.contains(e))
+                        {
+                            merge_event_outcome(
+                                &mut event_outcomes,
+                                *eid,
+                                LegOutcome::HeldUnwritten,
+                                unit_resolution,
+                            );
+                        }
+                    }
                 }
                 if is_multi_key_unit {
                     run_pg(
@@ -1384,8 +1621,24 @@ impl PgTargetApplier {
                 }
 
                 for (decision, mapping, _) in unit_decisions {
-                    if decision.hold_for_repair_or_manual {
-                        held_events.extend(&mapping.source_event_ids);
+                    let resolution = decision.unit_info.as_ref().map(|i| i.resolution_id);
+                    let resolution = (decision.outcome != LegOutcome::Clean)
+                        .then_some(resolution)
+                        .flatten();
+                    for eid in mapping
+                        .source_event_ids
+                        .iter()
+                        .filter(|e| pending_ids.contains(e))
+                    {
+                        merge_event_outcome(
+                            &mut event_outcomes,
+                            *eid,
+                            decision.outcome,
+                            resolution,
+                        );
+                    }
+                    if decision.outcome == LegOutcome::HeldUnwritten {
+                        continue;
                     }
                     if let Some(write) = decision.dml_write {
                         resolved_writes.push(write);
@@ -1409,73 +1662,61 @@ impl PgTargetApplier {
             }
         }
 
-        // 6b. Unconditionally query persisted unresolved conflicts (`Pending` / `Repairing`) scoped strictly
-        //     to `(pipeline_id, source_node_id, source_generation)` across ALL batches (fresh, mixed, or replay)
-        //     so previously held conflicts STILL block mixed replay ACK and prevent HWM skipping!
-        let src_gen_dec = Decimal::from(apply_ctx.scope.source_generation);
-        let unresolved_rows = run_pg(
-            deadline,
-            "query unresolved PG conflict audit rows for pipeline/source/generation",
-            tx.query(
-                &format!(
-                    "SELECT \"source_event_id\"::text, \"table_name\", \"redacted_pk_id\"
-                     FROM {audit_table}
-                     WHERE \"pipeline_id\" = $1
-                       AND \"source_node_id\" = $2
-                       AND \"source_generation\" = $3
-                       AND \"audit_state\" IN ('Pending', 'Repairing')"
-                ),
-                &[
-                    &apply_ctx.scope.pipeline_id,
-                    &apply_ctx.scope.source_node_id,
-                    &src_gen_dec,
-                ],
-            ),
-        )
-        .await?;
-
-        let mut min_unresolved_eid: Option<u64> = None;
-        let mut unresolved_eids: HashSet<u64> = HashSet::new();
-        let mut unresolved_keys: HashSet<(String, Vec<u8>)> = HashSet::new();
-        for row in unresolved_rows {
-            let eid = parse_u64_numeric(row.get::<_, String>(0).as_str(), "audit.source_event_id")?;
-            let tbl: String = row.get(1);
-            let redacted: Vec<u8> = row.get(2);
-            unresolved_eids.insert(eid);
-            unresolved_keys.insert((tbl, redacted));
-            min_unresolved_eid = Some(min_unresolved_eid.map_or(eid, |m| m.min(eid)));
-        }
-        for mapping in verified_batch.batch.changes() {
-            let pk_bytes = mapping.source_key.pk.encode()?;
-            let redacted = audit_key.redact(&mapping.source_key.table_name, &pk_bytes);
-            if unresolved_keys.contains(&(
-                mapping.source_key.table_name.clone(),
-                redacted.as_bytes().to_vec(),
-            )) || mapping
-                .source_event_ids
-                .iter()
-                .any(|eid| unresolved_eids.contains(eid))
+        // 6b. Persist the exact per-event ledger: written & ACK-ready, written & awaiting the peer, or
+        //     held unwritten. A held event's previous decision that this adjudication replaces (e.g. a
+        //     MissingEvidence hold now covered by its predecessor) is closed as `Superseded`.
+        for eid in &pending_ids {
+            let (outcome, resolution) = event_outcomes
+                .get(eid)
+                .copied()
+                .unwrap_or((LegOutcome::Clean, None));
+            let ev_table = events_by_id_table(&verified_batch, *eid)?;
+            upsert_ledger_row_in_tx(
+                &tx,
+                deadline,
+                schema,
+                &apply_ctx.scope,
+                *eid,
+                &ev_table,
+                outcome,
+                resolution.as_ref(),
+            )
+            .await?;
+            if let Some(prev) = prior_ledger.get(eid).and_then(|r| r.resolution_id)
+                && Some(prev) != resolution
             {
-                held_events.extend(&mapping.source_event_ids);
+                supersede_resolution_if_unreferenced_in_tx(
+                    &tx,
+                    deadline,
+                    schema,
+                    &cand_table,
+                    &audit_table,
+                    &apply_ctx.scope.pipeline_id,
+                    &prev,
+                )
+                .await?;
             }
-        }
-        for ev in verified_batch.batch.events() {
-            if unresolved_eids.contains(&ev.event_id) {
-                held_events.insert(ev.event_id);
-            }
-        }
-        if let Some(local_min) = held_events.iter().next().copied() {
-            min_unresolved_eid = Some(min_unresolved_eid.map_or(local_min, |m| m.min(local_min)));
         }
 
-        // Advance HWM monotonically, strictly capped below ANY unresolved conflict event in this generation!
-        let ackable_prefix_max = verified_batch
-            .batch
-            .events()
+        // 6c. ACK readiness of every batch event comes ONLY from the persisted ledger: an event is
+        //     ACKable iff its write committed and its decision (if any) converged (`ack_ready = 1`).
+        let final_ledger =
+            lock_ledger_rows_in_tx(&tx, deadline, schema, &apply_ctx.scope, &batch_event_ids)
+                .await?;
+        let mut held_events: BTreeSet<u64> = BTreeSet::new();
+        for eid in &batch_event_ids {
+            if !final_ledger.get(eid).is_some_and(|row| row.ack_ready) {
+                held_events.insert(*eid);
+            }
+        }
+        // High watermark never passes ANY unready event of this (pipeline, source, generation),
+        // including early contributors of held keys from other batches.
+        let min_unready = min_unready_event_in_tx(&tx, deadline, schema, &apply_ctx.scope).await?;
+        let ackable_prefix_max = batch_event_ids
             .iter()
-            .map(|e| e.event_id)
+            .copied()
             .filter(|eid| !held_events.contains(eid))
-            .filter(|eid| min_unresolved_eid.is_none_or(|h| *eid < h))
+            .filter(|eid| min_unready.is_none_or(|h| *eid < h))
             .max()
             .unwrap_or(0);
         let new_hwm = advance_high_watermark_in_tx(
@@ -1531,6 +1772,66 @@ impl PgTargetApplier {
         )
     }
 
+    /// Proves, inside the apply transaction, that each mapping's logical state key is the one the
+    /// B-track PG capture trigger uses for this exact relation in the live capture generation
+    /// (`sync_pg_capture_layout`), so inbound row-state writes and capture-side lookups address the
+    /// same `sync_pg_row_state` rows. Fails closed when the ledger or a binding is missing.
+    async fn verify_capture_layout_bindings_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        deadline: std::time::Duration,
+        schema: &str,
+        live_target_gen: SourceGeneration,
+    ) -> SyncResult<()> {
+        let layout_present: bool = run_pg(
+            deadline,
+            "verify B-track capture layout ledger exists",
+            tx.query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p'))",
+                &[&schema, &CAPTURE_LAYOUT_TABLE],
+            ),
+        )
+        .await?
+        .get(0);
+        if !layout_present {
+            return Err(SyncError::SchemaMismatch(format!(
+                "missing B-track capture layout ledger {schema}.{CAPTURE_LAYOUT_TABLE}; bidirectional apply cannot bind row-state keys"
+            )));
+        }
+        let layout_q = quote_qualified_pg_table(schema, CAPTURE_LAYOUT_TABLE)?;
+        for spec in self.tables_by_source.values() {
+            let bound = run_pg(
+                deadline,
+                "verify mapping_name binding in capture layout ledger",
+                tx.query_opt(
+                    &format!(
+                        "SELECT 1 FROM {layout_q}
+                         WHERE \"source_generation\" = $1::text::numeric AND \"mapping_name\" = $2
+                           AND \"table_schema\" = $3 AND \"table_name\" = $4
+                         FOR SHARE"
+                    ),
+                    &[
+                        &live_target_gen.to_string(),
+                        &spec.mapping_name,
+                        &spec.target_schema,
+                        &spec.target_table,
+                    ],
+                ),
+            )
+            .await?;
+            if bound.is_none() {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "mapping {:?} is not bound to {}.{} in the live capture layout (generation {live_target_gen})",
+                    spec.mapping_name, spec.target_schema, spec.target_table
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn defer_unique_constraints_in_tx(
         &self,
         tx: &Transaction<'_>,
@@ -1566,6 +1867,217 @@ impl PgTargetApplier {
         PgCoordinatedCleanup::new(self.pool.clone())
             .purge_applied_events(context, &self.target_node_id, &self.holder_id, ack_proof)
             .await
+    }
+
+    /// GAP-04 target dedup cleanup for the MySQL -> PG direction, proven directly by the live MySQL
+    /// SOURCE rather than by a caller-built [`AckedEvents`]:
+    ///
+    /// 1. MySQL (REPEATABLE READ, locks held until PG commits): live `DATABASE()`/`server_id` equal
+    ///    `expected_source`; the optional source lease lock is held by this connection; outbox and
+    ///    meta are InnoDB; `sync_outbox_meta` (id = 1) is locked in the active source generation; and
+    ///    EVERY proven ID is locked as `status = 1`, `acked_at` past `retention_days`, and below the
+    ///    `MAX(id)` sentinel (the same predicate the MySQL Acker uses to delete it).
+    /// 2. PG: this direction's fence is locked and only ACK-ready dedup rows of exactly those IDs are
+    ///    deleted (any held row refuses the whole cleanup).
+    ///
+    /// Returns [`CleanedEvents`] for the MySQL Acker's own re-verified outbox purge.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn purge_applied_with_mysql_source(
+        &self,
+        context: &ApplyContext,
+        mysql_conn: &mut mysql_async::Conn,
+        mysql_config: &crate::config::NodeConfig,
+        expected_source: &MySqlEndpointIdentity,
+        mysql_lock_name: Option<&str>,
+        acked: &AckedEvents,
+    ) -> SyncResult<CleanedEvents> {
+        use mysql_async::prelude::Queryable;
+
+        if acked.context() != context
+            || expected_source.node_id() != context.scope.source_node_id
+            || mysql_config.driver != crate::config::DbDriver::Mysql55
+        {
+            return Err(SyncError::LeaseLost(
+                "MySQL source cleanup proof does not bind this direction's source endpoint".into(),
+            ));
+        }
+        let ids = acked.event_ids().to_vec();
+        if ids.is_empty() {
+            return Ok(CleanedEvents::from_committed_cleanup(acked));
+        }
+        let retention = acked.retention_days();
+        let deadline = self.pool.query_timeout();
+        let my_err = |what: &'static str| {
+            move |e: mysql_async::Error| SyncError::ConnectionError(format!("{what}: {e}"))
+        };
+        let my_timeout =
+            |what: &'static str| move |_| SyncError::ConnectionError(format!("timed out: {what}"));
+
+        tokio::time::timeout(
+            deadline,
+            mysql_conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+        )
+        .await
+        .map_err(my_timeout("set MySQL isolation"))?
+        .map_err(my_err("set MySQL isolation"))?;
+        let mut mtx = tokio::time::timeout(
+            deadline,
+            mysql_conn.start_transaction(mysql_async::TxOpts::default()),
+        )
+        .await
+        .map_err(my_timeout("start MySQL source proof tx"))?
+        .map_err(my_err("start MySQL source proof tx"))?;
+
+        let outcome: SyncResult<u64> = async {
+            if let Some(lock) = mysql_lock_name {
+                let held: Option<u64> = tokio::time::timeout(
+                    deadline,
+                    mtx.exec_first("SELECT IS_USED_LOCK(?) = CONNECTION_ID()", (lock,)),
+                )
+                .await
+                .map_err(my_timeout("check MySQL source lease lock"))?
+                .map_err(my_err("check MySQL source lease lock"))?;
+                if held != Some(1) {
+                    return Err(SyncError::LeaseLost(format!(
+                        "MySQL source connection does not hold lease lock {lock:?}"
+                    )));
+                }
+            }
+            let id_row: Option<(Option<String>, u64)> = tokio::time::timeout(
+                deadline,
+                mtx.query_first("SELECT DATABASE(), CAST(@@GLOBAL.server_id AS UNSIGNED)"),
+            )
+            .await
+            .map_err(my_timeout("read MySQL source identity"))?
+            .map_err(my_err("read MySQL source identity"))?;
+            let (live_db, server_id) = match id_row {
+                Some((Some(db), sid)) if !db.is_empty() => (db, sid),
+                _ => {
+                    return Err(SyncError::LeaseLost(
+                        "MySQL source connection has no active DATABASE()".into(),
+                    ));
+                }
+            };
+            if live_db != mysql_config.database {
+                return Err(SyncError::LeaseLost(format!(
+                    "live MySQL DATABASE() {live_db:?} differs from configured {:?}",
+                    mysql_config.database
+                )));
+            }
+            let live = MySqlEndpointIdentity::from_live_tx(
+                server_id,
+                mysql_config.host.clone(),
+                mysql_config.port,
+                live_db,
+                expected_source.managed_schema().to_owned(),
+                context.scope.source_node_id.clone(),
+            )?;
+            if &live != expected_source {
+                return Err(SyncError::LeaseLost(format!(
+                    "live MySQL source {live:?} differs from expected {expected_source:?}"
+                )));
+            }
+            let mschema = expected_source.managed_schema();
+            verify_mysql_innodb_tables_in_tx(
+                &mut mtx,
+                deadline,
+                mschema,
+                &[MYSQL_OUTBOX_TABLE, MYSQL_OUTBOX_META_TABLE],
+            )
+            .await?;
+            let meta_q = MySql55Dialect.qualified_name(mschema, MYSQL_OUTBOX_META_TABLE)?;
+            let outbox_q = MySql55Dialect.qualified_name(mschema, MYSQL_OUTBOX_TABLE)?;
+            let live_gen: Option<u64> = tokio::time::timeout(
+                deadline,
+                mtx.query_first(format!(
+                    "SELECT `source_generation` FROM {meta_q} WHERE `id` = 1 LOCK IN SHARE MODE"
+                )),
+            )
+            .await
+            .map_err(my_timeout("lock MySQL outbox meta"))?
+            .map_err(my_err("lock MySQL outbox meta"))?;
+            if live_gen != Some(context.scope.source_generation) {
+                return Err(SyncError::LeaseLost(format!(
+                    "MySQL source generation {live_gen:?} differs from cleanup generation {}",
+                    context.scope.source_generation
+                )));
+            }
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            let mut params: Vec<mysql_async::Value> = vec![mysql_async::Value::UInt(u64::from(retention))];
+            params.extend(ids.iter().map(|id| mysql_async::Value::UInt(*id)));
+            let eligible: Vec<u64> = tokio::time::timeout(
+                deadline,
+                mtx.exec(
+                    format!(
+                        "SELECT `o`.`id` FROM {outbox_q} AS `o`
+                         INNER JOIN (SELECT MAX(`id`) AS `max_id` FROM {outbox_q}) AS `sentinel`
+                           ON `o`.`id` < `sentinel`.`max_id`
+                         WHERE `o`.`status` = 1 AND `o`.`acked_at` IS NOT NULL
+                           AND `o`.`acked_at` <= DATE_SUB(NOW(), INTERVAL ? DAY)
+                           AND `o`.`id` IN ({placeholders})
+                         ORDER BY `o`.`id` LOCK IN SHARE MODE"
+                    ),
+                    mysql_async::Params::Positional(params),
+                ),
+            )
+            .await
+            .map_err(my_timeout("lock eligible MySQL ACKs"))?
+            .map_err(my_err("lock eligible MySQL ACKs"))?;
+            let mut want = ids.clone();
+            want.sort_unstable();
+            if eligible != want {
+                return Err(SyncError::ConflictPending(
+                    "MySQL source does not prove every event ACKed, past retention, and below the sentinel"
+                        .into(),
+                ));
+            }
+
+            // PG side under this direction's fence.
+            let schema = self.pool.managed_schema();
+            let mut client = self.pool.get_client_with_reconnect().await?;
+            let tx = run_pg(
+                deadline,
+                "begin PG target cleanup with MySQL source proof",
+                client.transaction(),
+            )
+            .await?;
+            lock_and_verify_target_fence_in_tx(
+                &tx,
+                deadline,
+                schema,
+                &self.pool.node_config().database,
+                context,
+                &self.target_node_id,
+                &self.holder_id,
+            )
+            .await?;
+            let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
+            let id_decimals: Vec<Decimal> = want.iter().copied().map(Decimal::from).collect();
+            let deleted = purge_pg_ack_ready_dedup_rows_in_tx(
+                &tx,
+                deadline,
+                &applied_table,
+                &context.scope,
+                &id_decimals,
+            )
+            .await?;
+            run_pg(deadline, "commit PG target cleanup", tx.commit()).await?;
+            Ok(deleted)
+        }
+        .await;
+        match outcome {
+            Ok(_) => {
+                tokio::time::timeout(deadline, mtx.commit())
+                    .await
+                    .map_err(my_timeout("release MySQL source locks"))?
+                    .map_err(my_err("release MySQL source locks"))?;
+                Ok(CleanedEvents::from_committed_cleanup(acked))
+            }
+            Err(error) => {
+                let _ = tokio::time::timeout(deadline, mtx.rollback()).await;
+                Err(error)
+            }
+        }
     }
 
     fn lookup_table_spec(
@@ -1859,6 +2371,7 @@ impl PgTargetApplier {
         policy_version: u64,
         mapping: &EventChangeMapping,
         events_by_id: &HashMap<u64, &OutboxEvent>,
+        pending_ids: &HashSet<u64>,
         clock: Option<ClockEvidence>,
         now: DateTime<Utc>,
     ) -> SyncResult<KeyDecision> {
@@ -1886,7 +2399,7 @@ impl PgTargetApplier {
                 ),
                 &[
                     &apply_ctx.scope.pipeline_id,
-                    &spec.source_table,
+                    &spec.mapping_name,
                     &encoded_pk.as_slice(),
                 ],
             ),
@@ -1898,7 +2411,14 @@ impl PgTargetApplier {
             read_pg_row_for_update(tx, deadline, spec, &mapping.change.pk_values).await?;
 
         // Sort ALL contributing events for this key in ascending event_id order and validate full chain (BLOCKER 5).
-        let mut contributing_ids = mapping.source_event_ids.clone();
+        // Only contributors whose write has not committed yet form the causal chain: events written by
+        // an earlier transaction are already reflected in the persisted peer baseline.
+        let mut contributing_ids: Vec<u64> = mapping
+            .source_event_ids
+            .iter()
+            .copied()
+            .filter(|eid| pending_ids.contains(eid))
+            .collect();
         contributing_ids.sort_unstable();
         contributing_ids.dedup();
         if contributing_ids.is_empty() {
@@ -2055,7 +2575,7 @@ impl PgTargetApplier {
 
         let (redacted_pk_id, resolution_id) = derive_conflict_identifiers(
             audit_key,
-            &spec.source_table,
+            &spec.mapping_name,
             &encoded_pk,
             origin_node_id,
             apply_ctx.scope.source_generation,
@@ -2095,7 +2615,7 @@ impl PgTargetApplier {
             let record = ConflictAuditRecord {
                 resolution_id,
                 pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                table_name: spec.source_table.clone(),
+                table_name: spec.mapping_name.clone(),
                 keys: vec![crate::core::conflict::ConflictAuditKey {
                     redacted_key_id: redacted_pk_id,
                     candidates,
@@ -2128,7 +2648,7 @@ impl PgTargetApplier {
                 cand_table,
                 &apply_ctx.scope.pipeline_id,
                 &resolution_id,
-                &spec.source_table,
+                &spec.mapping_name,
                 &encoded_pk,
                 origin_node_id,
                 apply_ctx.scope.source_generation,
@@ -2151,7 +2671,7 @@ impl PgTargetApplier {
             return Ok(KeyDecision {
                 dml_write: None,
                 row_state_write: None,
-                hold_for_repair_or_manual: true,
+                outcome: LegOutcome::HeldUnwritten,
                 unit_info: Some(unit_info),
             });
         }
@@ -2191,13 +2711,24 @@ impl PgTargetApplier {
         } else {
             false
         };
+        // Capture timestamps are only comparable with live clock evidence within the policy's skew
+        // bound; without it a local PG write is treated as diverged and resolution fails closed.
+        let clock_verified = clock.is_some_and(|c| {
+            policy
+                .max_clock_skew_ms
+                .is_some_and(|max| c.observed_skew_ms <= max && c.common_fractional_digits <= 9)
+        });
+        let pg_local_write = local_gen_opt == Some(target_gen) && live_local_version_u64 > 0;
         let timestamp_diverged = if policy.detect_type == ConflictDetectType::UseTimestamp {
-            match (pg_ts, live_row.is_some()) {
-                (Some(pt), _) => {
-                    pt.timestamp() > latest_ev.created_at.timestamp() || version_diverged
+            if !clock_verified {
+                version_diverged || pg_local_write
+            } else {
+                match pg_ts {
+                    Some(pt) => {
+                        pt.timestamp() >= latest_ev.created_at.timestamp() || version_diverged
+                    }
+                    None => version_diverged || pg_local_write,
                 }
-                (None, true) if live_local_version_u64 > 0 => true,
-                _ => false,
             }
         } else {
             false
@@ -2214,13 +2745,13 @@ impl PgTargetApplier {
                 }),
                 row_state_write: Some(RowStateWrite {
                     pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                    table_name: spec.source_table.clone(),
+                    table_name: spec.mapping_name.clone(),
                     key_payload: encoded_pk_from_spec_bytes(spec, &mapping.change.pk_values)?,
                     source_generation: target_gen,
                     peer_baseline: next_peer_baseline.to_vec(),
                     peer_row_payload: next_peer_row_bytes,
                 }),
-                hold_for_repair_or_manual: false,
+                outcome: LegOutcome::Clean,
                 unit_info: Some(unit_info),
             });
         }
@@ -2259,12 +2790,14 @@ impl PgTargetApplier {
         let origin_ts_trunc = DateTime::<Utc>::from_timestamp(latest_ev.created_at.timestamp(), 0);
         let pg_ts_trunc = pg_ts.and_then(|t| DateTime::<Utc>::from_timestamp(t.timestamp(), 0));
 
-        // Equal convergent result without DeleteModify / PK-move converges immediately on both sides!
+        // Equal result on both sides: PG already holds the converged row, but the peer has not yet
+        // incorporated PG's concurrent version, so the decision stays `Repairing` (PG committed, peer
+        // not) until a live dual-end convergence check proves both sides incorporated each other.
         if same_result && conflict_type != ConflictType::DeleteModify && !is_pk_move {
             let record = ConflictAuditRecord {
                 resolution_id,
                 pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                table_name: spec.source_table.clone(),
+                table_name: spec.mapping_name.clone(),
                 keys: vec![crate::core::conflict::ConflictAuditKey {
                     redacted_key_id: redacted_pk_id,
                     candidates,
@@ -2273,7 +2806,9 @@ impl PgTargetApplier {
                 policy: policy.clone(),
                 conflict_type,
                 resolution: ConflictResolution::Merge,
-                state: ConflictAuditState::Converged,
+                state: ConflictAuditState::Repairing {
+                    repaired_node: Some(origin_node_id.to_owned()),
+                },
                 operator: None,
                 recorded_at: now,
                 updated_at: now,
@@ -2297,7 +2832,7 @@ impl PgTargetApplier {
                 cand_table,
                 &apply_ctx.scope.pipeline_id,
                 &resolution_id,
-                &spec.source_table,
+                &spec.mapping_name,
                 &encoded_pk,
                 origin_node_id,
                 apply_ctx.scope.source_generation,
@@ -2309,12 +2844,12 @@ impl PgTargetApplier {
                 policy_version,
                 None,
                 "Merge",
-                true,
+                false,
                 true,
                 &next_peer_baseline,
                 next_peer_row_bytes.as_deref(),
                 mapping.change.op_type == OpType::Delete,
-                "Converged",
+                "Repairing",
             )
             .await?;
             // IMPORTANT (MAJOR 3): even on mutual DELETE where business DML is a no-op, update
@@ -2323,13 +2858,13 @@ impl PgTargetApplier {
                 dml_write: None,
                 row_state_write: Some(RowStateWrite {
                     pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                    table_name: spec.source_table.clone(),
+                    table_name: spec.mapping_name.clone(),
                     key_payload: encoded_pk,
                     source_generation: target_gen,
                     peer_baseline: next_peer_baseline.to_vec(),
                     peer_row_payload: next_peer_row_bytes,
                 }),
-                hold_for_repair_or_manual: false,
+                outcome: LegOutcome::AwaitingPeer,
                 unit_info: Some(unit_info),
             });
         }
@@ -2396,17 +2931,17 @@ impl PgTargetApplier {
                         spec.mapping_fingerprint,
                         final_digest,
                     );
-                    let audit_state = if peer_needs_repair {
-                        ConflictAuditState::Repairing {
-                            repaired_node: winner_node_id.clone(),
-                        }
-                    } else {
-                        ConflictAuditState::Converged
+                    // A concurrent PG version exists, so no per-column outcome is converged until the
+                    // peer durably incorporates PG's version (live dual-end convergence check).
+                    let audit_state = ConflictAuditState::Repairing {
+                        repaired_node: winner_node_id.clone(),
                     };
-                    let state_str = if peer_needs_repair {
-                        "Repairing"
+                    let state_str = "Repairing";
+                    // PG keeps winning columns without writing -> nothing committed on PG for this event.
+                    let resolved_outcome = if peer_needs_repair && !pg_needs_write {
+                        LegOutcome::HeldUnwritten
                     } else {
-                        "Converged"
+                        LegOutcome::AwaitingPeer
                     };
                     let outcome_str = match &resolution {
                         ConflictResolution::Merge => "Merge",
@@ -2416,7 +2951,7 @@ impl PgTargetApplier {
                     let record = ConflictAuditRecord {
                         resolution_id,
                         pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                        table_name: spec.source_table.clone(),
+                        table_name: spec.mapping_name.clone(),
                         keys: vec![crate::core::conflict::ConflictAuditKey {
                             redacted_key_id: redacted_pk_id,
                             candidates,
@@ -2449,7 +2984,7 @@ impl PgTargetApplier {
                         cand_table,
                         &apply_ctx.scope.pipeline_id,
                         &resolution_id,
-                        &spec.source_table,
+                        &spec.mapping_name,
                         &encoded_pk,
                         origin_node_id,
                         apply_ctx.scope.source_generation,
@@ -2461,7 +2996,7 @@ impl PgTargetApplier {
                         policy_version,
                         winner_node_id.as_deref(),
                         outcome_str,
-                        !peer_needs_repair,
+                        false,
                         true,
                         &cand_peer_baseline,
                         Some(&winning_payload_bytes),
@@ -2474,19 +3009,21 @@ impl PgTargetApplier {
                         encoded_pk: encoded_pk.clone(),
                         change: *merged_change,
                     });
+                    // PG incorporated the peer's version: record the peer's ACTUAL image, never the
+                    // merged one (the peer only holds the merged row after its own repair).
                     let row_state_write =
-                        (!peer_needs_repair || pg_needs_write).then(|| RowStateWrite {
+                        (resolved_outcome == LegOutcome::AwaitingPeer).then(|| RowStateWrite {
                             pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                            table_name: spec.source_table.clone(),
+                            table_name: spec.mapping_name.clone(),
                             key_payload: encoded_pk,
                             source_generation: target_gen,
-                            peer_baseline: cand_peer_baseline.to_vec(),
-                            peer_row_payload: Some(winning_payload_bytes),
+                            peer_baseline: next_peer_baseline.to_vec(),
+                            peer_row_payload: next_peer_row_bytes,
                         });
                     return Ok(KeyDecision {
                         dml_write,
                         row_state_write,
-                        hold_for_repair_or_manual: peer_needs_repair,
+                        outcome: resolved_outcome,
                         unit_info: Some(unit_info),
                     });
                 }
@@ -2496,7 +3033,7 @@ impl PgTargetApplier {
         // Row-level resolution (DeleteModify, ConcurrentInsert, PrimaryKeyChange, or UseVersion/UsePkData/UseOldData/UseTimestamp).
         // Under UseTimestamp, missing timestamps on either side fail safe to PendingManual.
         let resolution = if policy.detect_type == ConflictDetectType::UseTimestamp
-            && (origin_ts_trunc.is_none() || pg_ts_trunc.is_none())
+            && (origin_ts_trunc.is_none() || pg_ts_trunc.is_none() || !clock_verified)
         {
             ConflictResolution::PendingManual
         } else {
@@ -2544,7 +3081,7 @@ impl PgTargetApplier {
                 let record = ConflictAuditRecord {
                     resolution_id,
                     pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                    table_name: spec.source_table.clone(),
+                    table_name: spec.mapping_name.clone(),
                     keys: vec![crate::core::conflict::ConflictAuditKey {
                         redacted_key_id: redacted_pk_id,
                         candidates,
@@ -2579,7 +3116,7 @@ impl PgTargetApplier {
                     cand_table,
                     &apply_ctx.scope.pipeline_id,
                     &resolution_id,
-                    &spec.source_table,
+                    &spec.mapping_name,
                     &encoded_pk,
                     origin_node_id,
                     apply_ctx.scope.source_generation,
@@ -2607,13 +3144,13 @@ impl PgTargetApplier {
                     }),
                     row_state_write: Some(RowStateWrite {
                         pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                        table_name: spec.source_table.clone(),
+                        table_name: spec.mapping_name.clone(),
                         key_payload: encoded_pk,
                         source_generation: target_gen,
                         peer_baseline: next_peer_baseline.to_vec(),
                         peer_row_payload: next_peer_row_bytes,
                     }),
-                    hold_for_repair_or_manual: true,
+                    outcome: LegOutcome::AwaitingPeer,
                     unit_info: Some(unit_info),
                 })
             }
@@ -2637,7 +3174,7 @@ impl PgTargetApplier {
                 let record = ConflictAuditRecord {
                     resolution_id,
                     pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-                    table_name: spec.source_table.clone(),
+                    table_name: spec.mapping_name.clone(),
                     keys: vec![crate::core::conflict::ConflictAuditKey {
                         redacted_key_id: redacted_pk_id,
                         candidates,
@@ -2674,7 +3211,7 @@ impl PgTargetApplier {
                     cand_table,
                     &apply_ctx.scope.pipeline_id,
                     &resolution_id,
-                    &spec.source_table,
+                    &spec.mapping_name,
                     &encoded_pk,
                     origin_node_id,
                     apply_ctx.scope.source_generation,
@@ -2697,7 +3234,7 @@ impl PgTargetApplier {
                 Ok(KeyDecision {
                     dml_write: None,
                     row_state_write: None,
-                    hold_for_repair_or_manual: true,
+                    outcome: LegOutcome::HeldUnwritten,
                     unit_info: Some(unit_info),
                 })
             }
@@ -2820,8 +3357,12 @@ impl TargetApplier for PgTargetApplier {
         context: &BidirectionalApplyContext,
         batch: &BidirectionalApplyBatch,
     ) -> SyncResult<CommittedEvents> {
+        // Normal entry: first-touch absence is observed inside this guarded transaction, already
+        // committed events are recognised from the ledger first, and timestamp policies use live
+        // measured clock evidence (absent evidence fails closed to PendingManual).
+        let clock = self.peer_clock_evidence().await?;
         let receipt = self
-            .apply_bidirectional_fenced(context, batch, None)
+            .apply_bidirectional_with_live_observation(context, batch, clock)
             .await?;
         receipt.committed.ok_or_else(|| {
             SyncError::ConflictPending(format!(
@@ -3030,10 +3571,23 @@ struct RowStateWrite {
     peer_row_payload: Option<Vec<u8>>,
 }
 
+/// Outcome of one key leg (and so of its contributing events) inside a guarded apply transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LegOutcome {
+    /// Written without any conflict: ACK-ready.
+    Clean,
+    /// Written (or verified convergent) on PG, but the decision still needs the peer to durably
+    /// incorporate PG's conflicting version: write committed, NOT ACK-ready.
+    AwaitingPeer,
+    /// Nothing written on PG (missing predecessor, pending manual decision, PG kept its winning row,
+    /// or a blocked PK-move unit): re-adjudicated on every redelivery, NOT ACK-ready.
+    HeldUnwritten,
+}
+
 struct KeyDecision {
     dml_write: Option<ResolvedWrite>,
     row_state_write: Option<RowStateWrite>,
-    hold_for_repair_or_manual: bool,
+    outcome: LegOutcome,
     /// Direction-independent decision identity of this leg, used to re-record the whole atomic unit
     /// (e.g. both legs of a PK move) as `Pending` when another leg cannot be written.
     unit_info: Option<UnitLegInfo>,
@@ -3058,13 +3612,315 @@ impl KeyDecision {
     /// (Pending manual, missing evidence, or the local PG side won and keeps its row). Holding legs that
     /// still carry the winning DML (origin wins, held only for peer proof) do not block the unit.
     fn blocks_unit_writes(&self, is_multi_key_unit: bool) -> bool {
-        is_multi_key_unit && self.hold_for_repair_or_manual && self.dml_write.is_none()
+        is_multi_key_unit && self.outcome == LegOutcome::HeldUnwritten
     }
 
     fn with_unit_info(mut self, info: UnitLegInfo) -> Self {
         self.unit_info = Some(info);
         self
     }
+}
+
+/// One persisted `sync_applied_events` ledger row (locked `FOR UPDATE` in the apply transaction).
+#[derive(Debug, Clone, Copy)]
+struct LedgerRow {
+    write_committed: bool,
+    ack_ready: bool,
+    resolution_id: Option<[u8; 32]>,
+}
+
+async fn lock_ledger_rows_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    schema: &str,
+    scope: &EventScope,
+    event_ids: &[u64],
+) -> SyncResult<HashMap<u64, LedgerRow>> {
+    let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
+    let ids: Vec<String> = event_ids.iter().map(u64::to_string).collect();
+    let rows = run_pg(
+        deadline,
+        "lock exact sync_applied_events ledger rows",
+        tx.query(
+            &format!(
+                "SELECT \"event_id\"::text, \"write_committed\", \"ack_ready\", \"resolution_id\"
+                 FROM {applied_table}
+                 WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2
+                   AND \"source_generation\" = $3::text::numeric
+                   AND \"event_id\" = ANY($4::text[]::numeric[])
+                 ORDER BY \"event_id\" FOR UPDATE"
+            ),
+            &[
+                &scope.pipeline_id,
+                &scope.source_node_id,
+                &scope.source_generation.to_string(),
+                &ids,
+            ],
+        ),
+    )
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let eid = parse_u64_numeric(row.get::<_, String>(0).as_str(), "ledger.event_id")?;
+        let resolution_id = row
+            .get::<_, Option<Vec<u8>>>(3)
+            .map(|bytes| {
+                <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+                    SyncError::PayloadVerificationFailed(
+                        "sync_applied_events.resolution_id must be 32 bytes".into(),
+                    )
+                })
+            })
+            .transpose()?;
+        out.insert(
+            eid,
+            LedgerRow {
+                write_committed: row.get(1),
+                ack_ready: row.get::<_, i16>(2) == 1,
+                resolution_id,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Combines the outcomes of every leg an event contributes to: any unwritten leg holds the whole
+/// event unwritten; otherwise any leg awaiting the peer keeps it un-ACK-ready.
+fn merge_event_outcome(
+    outcomes: &mut BTreeMap<u64, (LegOutcome, Option<[u8; 32]>)>,
+    event_id: u64,
+    outcome: LegOutcome,
+    resolution: Option<[u8; 32]>,
+) {
+    let entry = outcomes.entry(event_id).or_insert((outcome, resolution));
+    if outcome > entry.0 {
+        *entry = (outcome, resolution.or(entry.1));
+    } else if entry.1.is_none() && outcome == entry.0 {
+        entry.1 = resolution;
+    }
+}
+
+fn events_by_id_table(batch: &BidirectionalApplyBatch, event_id: u64) -> SyncResult<String> {
+    batch
+        .batch
+        .events()
+        .iter()
+        .find(|e| e.event_id == event_id)
+        .map(|e| e.table_name.clone())
+        .ok_or_else(|| SyncError::ConflictPending(format!("event {event_id} missing from batch")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_ledger_row_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    schema: &str,
+    scope: &EventScope,
+    event_id: u64,
+    table_name: &str,
+    outcome: LegOutcome,
+    resolution_id: Option<&[u8; 32]>,
+) -> SyncResult<()> {
+    let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
+    let write_committed = outcome != LegOutcome::HeldUnwritten;
+    let ack_ready: i16 = i16::from(outcome == LegOutcome::Clean);
+    let resolution = resolution_id.map(|r| r.as_slice());
+    let updated = run_pg(
+        deadline,
+        "upsert exact sync_applied_events ledger row",
+        tx.execute(
+            &format!(
+                "INSERT INTO {applied_table} (\"pipeline_id\", \"source_node_id\", \"source_generation\",
+                    \"event_id\", \"table_name\", \"write_committed\", \"ack_ready\", \"resolution_id\")
+                 VALUES ($1, $2, $3::text::numeric, $4::text::numeric, $5, $6, $7, $8)
+                 ON CONFLICT (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\")
+                 DO UPDATE SET \"write_committed\" = EXCLUDED.\"write_committed\",
+                    \"ack_ready\" = EXCLUDED.\"ack_ready\",
+                    \"resolution_id\" = EXCLUDED.\"resolution_id\",
+                    \"applied_at\" = NOW()
+                 WHERE NOT {applied_table}.\"write_committed\""
+            ),
+            &[
+                &scope.pipeline_id,
+                &scope.source_node_id,
+                &scope.source_generation.to_string(),
+                &event_id.to_string(),
+                &table_name,
+                &write_committed,
+                &ack_ready,
+                &resolution,
+            ],
+        ),
+    )
+    .await?;
+    if updated != 1 {
+        return Err(SyncError::TransactionError {
+            kind: TransactionKind::Other,
+            message: format!(
+                "ledger row for event {event_id} was already write-committed; refusing to rewrite it"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Closes a replaced decision as `Superseded` once no ledger row references it any more.
+async fn supersede_resolution_if_unreferenced_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    schema: &str,
+    cand_table: &str,
+    audit_table: &str,
+    pipeline_id: &str,
+    resolution_id: &[u8; 32],
+) -> SyncResult<()> {
+    let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
+    let referenced: bool = run_pg(
+        deadline,
+        "check remaining ledger references to a replaced decision",
+        tx.query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {applied_table}
+                                WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2)"
+            ),
+            &[&pipeline_id, &resolution_id.as_slice()],
+        ),
+    )
+    .await?
+    .get(0);
+    if referenced {
+        return Ok(());
+    }
+    for table in [cand_table, audit_table] {
+        run_pg(
+            deadline,
+            "close replaced decision as Superseded",
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET \"audit_state\" = 'Superseded', \"updated_at\" = NOW()
+                     WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
+                       AND \"audit_state\" IN ('Pending', 'Repairing')"
+                ),
+                &[&pipeline_id, &resolution_id.as_slice()],
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn min_unready_event_in_tx(
+    tx: &Transaction<'_>,
+    deadline: std::time::Duration,
+    schema: &str,
+    scope: &EventScope,
+) -> SyncResult<Option<u64>> {
+    let applied_table = quote_qualified_pg_table(schema, APPLIED_EVENTS_TABLE)?;
+    let row = run_pg(
+        deadline,
+        "find earliest un-ACK-ready event of the active scope",
+        tx.query_one(
+            &format!(
+                "SELECT min(\"event_id\")::text FROM {applied_table}
+                 WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2
+                   AND \"source_generation\" = $3::text::numeric AND \"ack_ready\" = 0"
+            ),
+            &[
+                &scope.pipeline_id,
+                &scope.source_node_id,
+                &scope.source_generation.to_string(),
+            ],
+        ),
+    )
+    .await?;
+    row.get::<_, Option<String>>(0)
+        .map(|v| parse_u64_numeric(&v, "ledger.min_unready"))
+        .transpose()
+}
+
+async fn sample_mysql_unix_clock(
+    conn: &mut mysql_async::Conn,
+    deadline: std::time::Duration,
+) -> SyncResult<(DateTime<Utc>, i64, DateTime<Utc>)> {
+    use mysql_async::prelude::Queryable;
+    let before = Utc::now();
+    let v: Option<i64> =
+        tokio::time::timeout(deadline, conn.query_first("SELECT UNIX_TIMESTAMP()"))
+            .await
+            .map_err(|_| SyncError::ConnectionError("timed out reading MySQL clock".into()))?
+            .map_err(|e| SyncError::ConnectionError(format!("read MySQL clock: {e}")))?;
+    let after = Utc::now();
+    let v =
+        v.ok_or_else(|| SyncError::ConnectionError("MySQL clock query returned no row".into()))?;
+    Ok((before, v, after))
+}
+
+async fn measure_mysql_pg_clock_bound(
+    peer: &crate::config::NodeConfig,
+    pool: &PgPoolManager,
+) -> SyncResult<ClockEvidence> {
+    use crate::core::traits::DbConnector;
+
+    let connector = crate::connectors::mysql55::MySql55Connector::new(peer.clone())?;
+    connector.connect().await?;
+    let deadline = connector.query_timeout();
+    let result = async {
+        let mut conn = connector.get_conn().await?;
+        let (mut prev_before, mut prev_v, _) = sample_mysql_unix_clock(&mut conn, deadline).await?;
+        let started = std::time::Instant::now();
+        // Locate the MySQL second boundary: it lies after the previous sample started and before
+        // the first sample reporting the next second finished.
+        let (window_start, boundary_second, window_end) = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let (before, v, after) = sample_mysql_unix_clock(&mut conn, deadline).await?;
+            if v > prev_v {
+                break (prev_before, v, after);
+            }
+            prev_before = before;
+            prev_v = v;
+            if started.elapsed() > std::time::Duration::from_millis(2_500) {
+                return Err(SyncError::ConnectionError(
+                    "MySQL clock did not advance while measuring clock evidence".into(),
+                ));
+            }
+        };
+        drop(conn);
+        let width_us = (window_end - window_start)
+            .num_microseconds()
+            .unwrap_or(i64::MAX);
+        let mid_us = window_start.timestamp_micros() + width_us / 2;
+        let mysql_offset_us = boundary_second.saturating_mul(1_000_000) - mid_us;
+        let mysql_uncertainty_us = width_us / 2 + 1;
+
+        let client = pool.get_client_with_reconnect().await?;
+        let before = Utc::now();
+        let pg_now: DateTime<Utc> = run_pg(
+            pool.query_timeout(),
+            "read PostgreSQL clock for clock evidence",
+            client.query_one("SELECT clock_timestamp()", &[]),
+        )
+        .await?
+        .get(0);
+        let after = Utc::now();
+        let pg_width_us = (after - before).num_microseconds().unwrap_or(i64::MAX);
+        let pg_offset_us =
+            pg_now.timestamp_micros() - (before.timestamp_micros() + pg_width_us / 2);
+        let pg_uncertainty_us = pg_width_us / 2 + 1;
+
+        let bound_us = (mysql_offset_us - pg_offset_us)
+            .unsigned_abs()
+            .saturating_add(mysql_uncertainty_us.unsigned_abs())
+            .saturating_add(pg_uncertainty_us.unsigned_abs());
+        Ok(ClockEvidence {
+            observed_skew_ms: bound_us.div_ceil(1_000),
+            common_fractional_digits: 0,
+        })
+    }
+    .await;
+    let closed = connector.close().await;
+    let evidence = result?;
+    closed?;
+    Ok(evidence)
 }
 
 async fn lock_and_verify_pg_local_generation_in_tx(
@@ -3602,8 +4458,9 @@ async fn deduplicate_events_in_tx(
     let mut newly_applied = HashSet::new();
     let sql = format!(
         "INSERT INTO {applied_table}
-            (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\")
-         VALUES ($1, $2, $3, $4, $5)
+            (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\",
+             \"write_committed\", \"ack_ready\")
+         VALUES ($1, $2, $3, $4, $5, TRUE, 1)
          ON CONFLICT (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\")
          DO NOTHING"
     );
@@ -3880,41 +4737,143 @@ async fn upsert_conflict_candidate_in_tx(
     Ok(())
 }
 
-async fn mark_candidate_superseded_in_tx(
-    tx: &Transaction<'_>,
+/// Reads the live peer (MySQL) row of a mapping by its verified key, `FOR UPDATE`, in the spec's
+/// stable column order using the bound peer column names.
+async fn read_mysql_peer_row_for_update(
+    tx: &mut mysql_async::Transaction<'_>,
     deadline: std::time::Duration,
-    cand_table: &str,
-    audit_table: &str,
-    pipeline_id: &str,
-    resolution_id: &[u8; 32],
-) -> SyncResult<()> {
-    run_pg(
+    database: &str,
+    spec: &PgApplierTableSpec,
+    pk_values: &[SyncValue],
+) -> SyncResult<Option<Vec<mysql_async::Value>>> {
+    use mysql_async::prelude::Queryable;
+    let dialect = MySql55Dialect;
+    let table_q = dialect.qualified_name(database, &spec.peer_table)?;
+    let select_cols = spec
+        .peer_columns
+        .iter()
+        .map(|c| dialect.quote_identifier(c))
+        .collect::<SyncResult<Vec<_>>>()?;
+    let mut where_cols = Vec::with_capacity(spec.primary_key.len());
+    for pk in &spec.primary_key {
+        let pos = spec
+            .columns
+            .iter()
+            .position(|c| &c.name == pk)
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(format!("PK column {pk:?} missing in spec"))
+            })?;
+        where_cols.push(format!(
+            "{} = ?",
+            dialect.quote_identifier(&spec.peer_columns[pos])?
+        ));
+    }
+    let params = pk_values
+        .iter()
+        .map(sync_value_to_mysql)
+        .collect::<SyncResult<Vec<_>>>()?;
+    let row: Option<mysql_async::Row> = tokio::time::timeout(
         deadline,
-        "mark superseded PG conflict candidate",
-        tx.execute(
-            &format!(
-                "UPDATE {cand_table} SET \"audit_state\" = 'Superseded', \"updated_at\" = NOW()
-                 WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
-                   AND \"audit_state\" IN ('Pending', 'Repairing')"
+        tx.exec_first(
+            format!(
+                "SELECT {} FROM {table_q} WHERE {} FOR UPDATE",
+                select_cols.join(", "),
+                where_cols.join(" AND ")
             ),
-            &[&pipeline_id, &resolution_id.as_slice()],
+            mysql_async::Params::Positional(params),
         ),
     )
-    .await?;
-    run_pg(
-        deadline,
-        "mark superseded PG conflict audit row",
-        tx.execute(
-            &format!(
-                "UPDATE {audit_table} SET \"audit_state\" = 'Superseded', \"updated_at\" = NOW()
-                 WHERE \"pipeline_id\" = $1 AND \"resolution_id\" = $2
-                   AND \"audit_state\" IN ('Pending', 'Repairing')"
-            ),
-            &[&pipeline_id, &resolution_id.as_slice()],
+    .await
+    .map_err(|_| SyncError::ConnectionError("timed out reading live MySQL peer row".into()))?
+    .map_err(|e| SyncError::ConnectionError(format!("read live MySQL peer row: {e}")))?;
+    Ok(row.map(|r| r.unwrap()))
+}
+
+fn sync_value_to_mysql(value: &SyncValue) -> SyncResult<mysql_async::Value> {
+    Ok(match value {
+        SyncValue::Null => mysql_async::Value::NULL,
+        SyncValue::I64(v) => mysql_async::Value::Int(*v),
+        SyncValue::U64(v) => mysql_async::Value::UInt(*v),
+        SyncValue::String(s) => mysql_async::Value::Bytes(s.as_bytes().to_vec()),
+        SyncValue::Bytes(b) => mysql_async::Value::Bytes(b.clone()),
+        SyncValue::Decimal(d) => mysql_async::Value::Bytes(d.to_string().into_bytes()),
+        other => {
+            return Err(SyncError::UnsupportedOperation(format!(
+                "cannot bind {other:?} as a MySQL key for live convergence verification"
+            )));
+        }
+    })
+}
+
+/// Converts a live MySQL cell to the mapping's wire type. Types whose cross-engine textual form
+/// cannot be compared exactly fail closed, so convergence is never claimed for them.
+fn mysql_value_to_sync(value: mysql_async::Value, tag: RowTypeTag) -> SyncResult<SyncValue> {
+    use mysql_async::Value as V;
+    let unsupported = |tag: RowTypeTag| {
+        Err(SyncError::ConflictPending(format!(
+            "live convergence cannot compare MySQL value of wire type {tag:?}"
+        )))
+    };
+    let text = |b: Vec<u8>| {
+        String::from_utf8(b).map_err(|_| {
+            SyncError::DataConversionError("MySQL text cell is not valid UTF-8".into())
+        })
+    };
+    Ok(match (value, tag) {
+        (V::NULL, _) => SyncValue::Null,
+        (V::Int(v), RowTypeTag::I64) => SyncValue::I64(v),
+        (V::UInt(v), RowTypeTag::I64) => SyncValue::I64(i64::try_from(v).map_err(|_| {
+            SyncError::DataConversionError("MySQL unsigned value overflows i64".into())
+        })?),
+        (V::Int(v), RowTypeTag::U64) => SyncValue::U64(u64::try_from(v).map_err(|_| {
+            SyncError::DataConversionError("negative MySQL value for unsigned column".into())
+        })?),
+        (V::UInt(v), RowTypeTag::U64) => SyncValue::U64(v),
+        (V::Bytes(b), RowTypeTag::I64) => SyncValue::I64(text(b)?.parse().map_err(|_| {
+            SyncError::DataConversionError("MySQL integer cell is not numeric".into())
+        })?),
+        (V::Bytes(b), RowTypeTag::U64) => SyncValue::U64(text(b)?.parse().map_err(|_| {
+            SyncError::DataConversionError("MySQL integer cell is not numeric".into())
+        })?),
+        (V::Bytes(b), RowTypeTag::Text) => SyncValue::String(text(b)?),
+        (V::Bytes(b), RowTypeTag::Bytes) => SyncValue::Bytes(b),
+        (V::Bytes(b), RowTypeTag::Decimal) => SyncValue::Decimal(
+            text(b)?
+                .parse::<Decimal>()
+                .map_err(|_| SyncError::DataConversionError("MySQL decimal cell".into()))?,
         ),
-    )
-    .await?;
-    Ok(())
+        (V::Int(v), RowTypeTag::Bool) => SyncValue::Bool(v != 0),
+        (_, tag) => return unsupported(tag),
+    })
+}
+
+/// Column-by-column equality of the live PG row and the live MySQL row (both absent also counts).
+fn live_rows_equal(
+    spec: &PgApplierTableSpec,
+    pg_row: Option<&IndexMap<String, SyncValue>>,
+    mysql_row: Option<&Vec<mysql_async::Value>>,
+) -> SyncResult<bool> {
+    match (pg_row, mysql_row) {
+        (None, None) => Ok(true),
+        (Some(_), None) | (None, Some(_)) => Ok(false),
+        (Some(pg), Some(my)) => {
+            if my.len() != spec.columns.len() {
+                return Ok(false);
+            }
+            for (col, my_v) in spec.columns.iter().zip(my.iter()) {
+                let pg_v = pg.get(&col.name).unwrap_or(&SyncValue::Null);
+                let my_v = mysql_value_to_sync(my_v.clone(), col.type_tag)?;
+                let pg_v = match (pg_v, col.type_tag) {
+                    (SyncValue::Bool(b), RowTypeTag::Bool) => SyncValue::Bool(*b),
+                    (other, _) => other.clone(),
+                };
+                if !sync_values_equivalent(&pg_v, &my_v) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
 }
 
 async fn lookup_pg_outbox_created_at_in_tx(
@@ -4008,6 +4967,9 @@ fn verify_mapping_spec_alignment(
                 spec.target_schema, spec.target_table
             )));
         }
+    }
+    if mapping.change.op_type != OpType::Delete {
+        validated_row_values(spec, &mapping.change)?;
     }
     Ok(())
 }
@@ -4236,7 +5198,7 @@ async fn record_pending_manual_decision(
     let record = ConflictAuditRecord {
         resolution_id,
         pipeline_id: apply_ctx.scope.pipeline_id.clone(),
-        table_name: spec.source_table.clone(),
+        table_name: spec.mapping_name.clone(),
         keys: vec![crate::core::conflict::ConflictAuditKey {
             redacted_key_id: redacted_pk_id,
             candidates,
@@ -4269,7 +5231,7 @@ async fn record_pending_manual_decision(
         cand_table,
         &apply_ctx.scope.pipeline_id,
         &resolution_id,
-        &spec.source_table,
+        &spec.mapping_name,
         encoded_pk,
         origin_node_id,
         apply_ctx.scope.source_generation,
@@ -4292,7 +5254,7 @@ async fn record_pending_manual_decision(
     Ok(KeyDecision {
         dml_write: None,
         row_state_write: None,
-        hold_for_repair_or_manual: true,
+        outcome: LegOutcome::HeldUnwritten,
         unit_info: None,
     })
 }
@@ -4596,19 +5558,78 @@ fn decode_pg_cell(row: &tokio_postgres::Row, idx: usize, udt_name: &str) -> Sync
     })
 }
 
+/// Derives every column value of a write from ONE verified mapping, in the spec's stable column order.
+/// Key columns come only from the verified key (`pk_values`); a same-named entry in `values` must agree.
+/// Every non-key mapped column must be present (never defaulted to NULL) and no unmapped column may
+/// appear, so the business SQL, the row-state key, and the fingerprinted layout cannot diverge.
+fn validated_row_values<'a>(
+    spec: &PgApplierTableSpec,
+    change: &'a ChangeRow,
+) -> SyncResult<Vec<&'a SyncValue>> {
+    if change.pk_values.len() != spec.primary_key.len() {
+        return Err(SyncError::SchemaMismatch(format!(
+            "write for {}.{} carries {} key values for a {}-column primary key",
+            spec.target_schema,
+            spec.target_table,
+            change.pk_values.len(),
+            spec.primary_key.len()
+        )));
+    }
+    let known: HashSet<&str> = spec.columns.iter().map(|c| c.name.as_str()).collect();
+    if let Some(extra) = change.values.keys().find(|k| !known.contains(k.as_str())) {
+        return Err(SyncError::SchemaMismatch(format!(
+            "write for {}.{} carries unmapped column {extra:?}",
+            spec.target_schema, spec.target_table
+        )));
+    }
+    let mut out = Vec::with_capacity(spec.columns.len());
+    for col in &spec.columns {
+        if let Some(pk_pos) = spec.primary_key.iter().position(|k| k == &col.name) {
+            let key_value = &change.pk_values[pk_pos];
+            if let Some(v) = change.values.get(&col.name)
+                && !sync_values_equivalent(v, key_value)
+            {
+                return Err(SyncError::SchemaMismatch(format!(
+                    "value for key column {:?} on {}.{} disagrees with the verified key",
+                    col.name, spec.target_schema, spec.target_table
+                )));
+            }
+            out.push(key_value);
+        } else {
+            let value = change.values.get(&col.name).ok_or_else(|| {
+                SyncError::SchemaMismatch(format!(
+                    "write for {}.{} omits mapped column {:?}",
+                    spec.target_schema, spec.target_table, col.name
+                ))
+            })?;
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+fn sync_values_equivalent(a: &SyncValue, b: &SyncValue) -> bool {
+    match (a, b) {
+        (SyncValue::I64(x), SyncValue::U64(y)) | (SyncValue::U64(y), SyncValue::I64(x)) => {
+            u64::try_from(*x).is_ok_and(|x| x == *y)
+        }
+        (SyncValue::Decimal(x), SyncValue::Decimal(y)) => x.normalize() == y.normalize(),
+        _ => a == b,
+    }
+}
+
 fn build_update_params(
     spec: &PgApplierTableSpec,
     change: &ChangeRow,
 ) -> SyncResult<Vec<PgParamValue>> {
+    let values = validated_row_values(spec, change)?;
     let pk_set: HashSet<&str> = spec.primary_key.iter().map(String::as_str).collect();
     let pk_cols = spec.pk_column_specs()?;
     let mut params = Vec::with_capacity(spec.columns.len());
-    for col in &spec.columns {
-        if pk_set.contains(col.name.as_str()) {
-            continue;
+    for (col, val) in spec.columns.iter().zip(values.iter()) {
+        if !pk_set.contains(col.name.as_str()) {
+            params.push(sync_value_to_pg_param(val, &col.udt_name)?);
         }
-        let val = change.values.get(&col.name).unwrap_or(&SyncValue::Null);
-        params.push(sync_value_to_pg_param(val, &col.udt_name)?);
     }
     for (v, col) in change.pk_values.iter().zip(pk_cols.iter()) {
         params.push(sync_value_to_pg_param(v, &col.udt_name)?);
@@ -4620,22 +5641,12 @@ fn build_upsert_params(
     spec: &PgApplierTableSpec,
     change: &ChangeRow,
 ) -> SyncResult<Vec<PgParamValue>> {
-    let pk_index: HashMap<&str, &SyncValue> = spec
-        .primary_key
+    let values = validated_row_values(spec, change)?;
+    spec.columns
         .iter()
-        .zip(change.pk_values.iter())
-        .map(|(k, v)| (k.as_str(), v))
-        .collect();
-    let mut params = Vec::with_capacity(spec.columns.len());
-    for col in &spec.columns {
-        let val = change
-            .values
-            .get(&col.name)
-            .or_else(|| pk_index.get(col.name.as_str()).copied())
-            .unwrap_or(&SyncValue::Null);
-        params.push(sync_value_to_pg_param(val, &col.udt_name)?);
-    }
-    Ok(params)
+        .zip(values)
+        .map(|(col, val)| sync_value_to_pg_param(val, &col.udt_name))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -4837,6 +5848,9 @@ mod tests {
             mapping_fingerprint: MappingFingerprint([0x11; 32]),
             depends_on: deps.into_iter().map(str::to_owned).collect(),
             deferrable_unique_constraints: vec![],
+            mapping_name: name.into(),
+            peer_table: name.into(),
+            peer_columns: vec!["id".into(), "label".into()],
         }
     }
 

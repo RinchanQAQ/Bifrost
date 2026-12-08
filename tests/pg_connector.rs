@@ -1622,8 +1622,8 @@ async fn pg_system_tables_constraints_drift_and_unforgeable_gap04_cleanup() -> R
                     .execute(
                         &format!(
                             "INSERT INTO {applied_q} \
-                             (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\") \
-                             VALUES ($1, $2, $3, $4, 'orders')"
+                             (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\", \"table_name\", \"write_committed\", \"ack_ready\") \
+                             VALUES ($1, $2, $3, $4, 'orders', TRUE, 1)"
                         ),
                         &[&pipeline_id, &source_node, &gen_dec, &Decimal::from(eid)],
                     )
@@ -2475,13 +2475,19 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
             .await?;
         mysql_conn
             .query_drop(format!(
+                // Same ledger DDL as the MySQL target applier (`target_schema.rs`), including `ack_ready`.
                 "CREATE TABLE `{mysql_db}`.`sync_applied_events` (
                     `pipeline_id` VARCHAR(128) NOT NULL,
                     `source_node_id` VARCHAR(128) NOT NULL,
                     `source_generation` BIGINT UNSIGNED NOT NULL,
                     `event_id` BIGINT UNSIGNED NOT NULL,
-                    PRIMARY KEY (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`)
-                 ) ENGINE=InnoDB"
+                    `table_name` VARCHAR(128) NOT NULL,
+                    `ack_ready` TINYINT(1) NOT NULL DEFAULT 0,
+                    `resolution_id` BINARY(32) NULL,
+                    `applied_at` DATETIME NOT NULL,
+                    PRIMARY KEY (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`),
+                    KEY `idx_applied_ack_ready` (`pipeline_id`, `source_node_id`, `source_generation`, `ack_ready`, `event_id`)
+                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
             ))
             .await?;
         mysql_conn
@@ -2498,8 +2504,8 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
             .exec_drop(
                 format!(
                     "INSERT INTO `{mysql_db}`.`sync_applied_events`
-                     (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`)
-                     VALUES (?, ?, ?, 1), (?, ?, ?, 2)"
+                     (`pipeline_id`, `source_node_id`, `source_generation`, `event_id`, `table_name`, `ack_ready`, `applied_at`)
+                     VALUES (?, ?, ?, 1, 'items', 1, UTC_TIMESTAMP()), (?, ?, ?, 2, 'items', 0, UTC_TIMESTAMP())"
                 ),
                 (
                     pipeline_id,
@@ -2547,6 +2553,56 @@ async fn pg_to_mysql_live_fence_cleanup_and_rotation_rejection() -> Result<()> {
             )
             .await?;
         ensure!(candidates.event_ids() == [1, 2]);
+
+        // B1 (round 2): event 2 is still `ack_ready = 0` on the MySQL target (held conflict). The
+        // target cleanup must refuse under lock, issue NO receipt, and keep every dedup row.
+        let unready = cleanup
+            .purge_mysql_applied_with_proof(
+                &mut mysql_conn,
+                &mysql_cfg,
+                Some(&mysql_lock),
+                &ctx,
+                target_node,
+                holder_id,
+                candidates.proof(),
+            )
+            .await;
+        ensure!(
+            matches!(unready, Err(SyncError::ConflictPending(_))),
+            "unready MySQL dedup row must block cleanup, got {unready:?}"
+        );
+        let remaining: Vec<u64> = mysql_conn
+            .exec(
+                format!("SELECT `event_id` FROM `{mysql_db}`.`sync_applied_events` ORDER BY `event_id`"),
+                (),
+            )
+            .await?;
+        ensure!(remaining == vec![1, 2], "unready cleanup must keep all dedup rows");
+
+        // A non-InnoDB fence table cannot provide `FOR UPDATE` locking -> fail closed.
+        mysql_conn
+            .query_drop(format!("ALTER TABLE `{mysql_db}`.`sync_pipeline_state` ENGINE=MyISAM"))
+            .await?;
+        mysql_conn
+            .query_drop(format!(
+                "UPDATE `{mysql_db}`.`sync_applied_events` SET `ack_ready` = 1 WHERE `event_id` = 2"
+            ))
+            .await?;
+        let myisam = cleanup
+            .purge_mysql_applied_with_proof(
+                &mut mysql_conn,
+                &mysql_cfg,
+                Some(&mysql_lock),
+                &ctx,
+                target_node,
+                holder_id,
+                candidates.proof(),
+            )
+            .await;
+        ensure!(myisam.is_err(), "MyISAM fence table must be rejected");
+        mysql_conn
+            .query_drop(format!("ALTER TABLE `{mysql_db}`.`sync_pipeline_state` ENGINE=InnoDB"))
+            .await?;
 
         // Commit real MySQL target cleanup -> non-empty PgTargetCleanupReceipt bound to target_fence_seq = 5.
         let mysql_receipt = cleanup

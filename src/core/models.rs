@@ -608,6 +608,34 @@ impl BidirectionalApplyContext {
         self.validate_event_inner(event, Some(authority))
     }
 
+    /// Validates a redelivered event whose committed write the guarded target transaction found in
+    /// its applied-event ledger under the locked fence. Origin, generation, and images are still
+    /// checked; causal baselines were verified by the transaction that wrote the event.
+    pub(crate) fn validate_previously_applied_event(&self, event: &OutboxEvent) -> SyncResult<()> {
+        self.validate_origin_and_generation(event)?;
+        event.validate_images()
+    }
+
+    fn validate_origin_and_generation(&self, event: &OutboxEvent) -> SyncResult<()> {
+        match event.origin_node_id.as_deref() {
+            Some(origin) if origin == self.target_node_id => Err(SyncError::LoopGuardViolation(
+                format!("event {} originated at the target", event.event_id),
+            )),
+            Some(origin) if origin == self.origin_node_id() => {
+                if event.source_generation != self.apply.scope.source_generation {
+                    return Err(SyncError::LeaseLost(
+                        "event belongs to a stale source generation".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(SyncError::InvalidEventOrigin(format!(
+                "event {} lacks the expected source origin",
+                event.event_id
+            ))),
+        }
+    }
+
     fn validate_event_inner(
         &self,
         event: &OutboxEvent,
@@ -865,6 +893,10 @@ pub(crate) struct GuardedVerifiedEvent {
     pub(crate) event: OutboxEvent,
     pub(crate) target_table: String,
     pub(crate) mapping_fingerprint: crate::core::metadata::MappingFingerprint,
+    /// Set only by a guarded target transaction that found this exact event's committed write in
+    /// its own applied-event ledger under the locked fence (a redelivery after a lost ACK). Such an
+    /// event is not re-observed: its absence proof belonged to the transaction that wrote it.
+    pub(crate) previously_applied: bool,
 }
 
 /// Proof that a guarded target transaction committed. Produced only by the connector after its
@@ -941,6 +973,9 @@ impl BidirectionalApplyBatch {
                     "event {} was not verified and written in the committed guarded transaction",
                     event.event_id
                 )));
+            }
+            if entry.previously_applied {
+                return context.validate_previously_applied_event(event);
             }
             context.validate_event_in_guarded_txn(
                 event,
@@ -1683,6 +1718,7 @@ mod tests {
             Err(SyncError::ConflictPending(_))
         ));
         let verified = |event: &OutboxEvent| GuardedVerifiedEvent {
+            previously_applied: false,
             event: event.clone(),
             target_table: "tgt.items".into(),
             mapping_fingerprint: MappingFingerprint([0; 32]),

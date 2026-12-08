@@ -13,14 +13,15 @@ use bifrost::connectors::mysql55::MySql55Connector;
 use bifrost::connectors::mysql55::apply_guard::{
     GuardedApplyTxn, GuardedTargetMapping, GuardedWrite,
 };
+use bifrost::connectors::mysql55::dialect::MySql55Dialect;
 use bifrost::connectors::postgres::schema::{
     APPLIED_EVENTS_TABLE, CONFLICT_AUDIT_TABLE, DEAD_LETTER_TABLE, OUTBOX_META_TABLE, OUTBOX_TABLE,
     PIPELINE_STATE_TABLE, quote_pg_identifier, quote_qualified_pg_table,
 };
 use bifrost::connectors::postgres::{
-    CONFLICT_CANDIDATES_TABLE, CleanupTargetEndpoint, PEER_BASELINE_BYTES, PgApplierTableSpec,
-    PgPoolManager, PgTargetApplier, PostgresConnector, ROW_STATE_TABLE, decode_peer_baseline,
-    encode_peer_baseline, encode_pk_hex, pg_pipeline_advisory_lock_key,
+    CONFLICT_CANDIDATES_TABLE, CleanupTargetEndpoint, MySqlEndpointIdentity, PEER_BASELINE_BYTES,
+    PgApplierTableSpec, PgPoolManager, PgTargetApplier, PostgresConnector, ROW_STATE_TABLE,
+    decode_peer_baseline, encode_peer_baseline, encode_pk_hex, pg_pipeline_advisory_lock_key,
 };
 use bifrost::core::conflict::{
     AuditKey, ClockEvidence, ConflictAuditKey, ConflictAuditRecord, ConflictAuditState,
@@ -37,6 +38,7 @@ use bifrost::core::models::{
 use bifrost::core::row_payload::{
     RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
 };
+use bifrost::core::traits::DdlDialect;
 use bifrost::core::traits::{DbConnector, TargetApplier};
 use bifrost::poc::PocDbConfig;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -89,14 +91,21 @@ fn pg_node_config(local: &PocDbConfig, schema: &str) -> NodeConfig {
     }
 }
 
+/// Caps concurrently live fixtures in this binary: every fixture opens several pools against the
+/// shared PG/MySQL containers, and an 11-way simultaneous connect burst fails client-side.
+static FIXTURE_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(6)));
+
 struct IsolatedPgApplierFixture {
     schema: String,
     admin: PostgresConnector,
     pool: PgPoolManager,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl IsolatedPgApplierFixture {
     async fn new(prefix: &str) -> Result<Self> {
+        let slot = FIXTURE_SLOTS.clone().acquire_owned().await?;
         let local = PocDbConfig::from_env();
         let token = unique_token()?;
         let schema = format!("bifrost_m3_pgapply_{prefix}_{token}");
@@ -119,6 +128,7 @@ impl IsolatedPgApplierFixture {
             schema,
             admin,
             pool,
+            _slot: slot,
         };
         fixture.create_business_tables().await?;
         Ok(fixture)
@@ -167,6 +177,11 @@ impl IsolatedPgApplierFixture {
             BEFORE INSERT ON {qschema}."skip_target"
             FOR EACH ROW
             EXECUTE FUNCTION {qschema}."skip_before_row_noop"();
+            CREATE TABLE {qschema}."opt_items" (
+                "id" bigint PRIMARY KEY,
+                "label" text COLLATE "C.utf8" NOT NULL,
+                "note" text COLLATE "C.utf8" NULL
+            );
             CREATE TABLE {qschema}."capture_log" (
                 "seq" bigserial PRIMARY KEY,
                 "op" text NOT NULL,
@@ -194,6 +209,50 @@ impl IsolatedPgApplierFixture {
                 &[&gen_s],
             )
             .await?;
+        Ok(())
+    }
+
+    /// Registers every managed business table in B-track's generation-bound capture layout ledger
+    /// (`sync_pg_capture_layout`, DDL copied from the B-track trigger installer) under its own
+    /// relation name as `mapping_name`, as the B-track capture trigger installer does.
+    async fn register_capture_layouts(&self, capture_generation: u64) -> Result<()> {
+        let layout_q = quote_qualified_pg_table(&self.schema, "sync_pg_capture_layout")?;
+        let client = self.pool.get_client_with_reconnect().await?;
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE IF NOT EXISTS {layout_q} (
+                    source_generation numeric(20,0) NOT NULL,
+                    mapping_name text NOT NULL, table_schema text NOT NULL, table_name text NOT NULL,
+                    layout_digest bytea NOT NULL CHECK (octet_length(layout_digest) = 32),
+                    PRIMARY KEY (source_generation, mapping_name),
+                    UNIQUE (source_generation, table_schema, table_name)
+                 )"
+            ))
+            .await?;
+        for table in [
+            "parents",
+            "children",
+            "comp_items",
+            "swap_imm",
+            "skip_target",
+            "opt_items",
+        ] {
+            client
+                .execute(
+                    &format!(
+                        "INSERT INTO {layout_q} (source_generation, mapping_name, table_schema, table_name, layout_digest)
+                         VALUES ($1::text::numeric, $2, $3, $2, $4)
+                         ON CONFLICT DO NOTHING"
+                    ),
+                    &[
+                        &capture_generation.to_string(),
+                        &table,
+                        &self.schema,
+                        &vec![0_u8; 32],
+                    ],
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -263,6 +322,9 @@ impl IsolatedPgApplierFixture {
         let skip_meta = inspector
             .inspect_table_detail(&self.schema, "skip_target")
             .await?;
+        let opt_meta = inspector
+            .inspect_table_detail(&self.schema, "opt_items")
+            .await?;
 
         let mut p_tags = HashMap::new();
         p_tags.insert("id".into(), RowTypeTag::I64);
@@ -289,7 +351,19 @@ impl IsolatedPgApplierFixture {
         skip_tags.insert("id".into(), RowTypeTag::I64);
         skip_tags.insert("val".into(), RowTypeTag::Text);
 
+        let mut opt_tags = HashMap::new();
+        opt_tags.insert("id".into(), RowTypeTag::I64);
+        opt_tags.insert("label".into(), RowTypeTag::Text);
+        opt_tags.insert("note".into(), RowTypeTag::Text);
+
         let specs = vec![
+            PgApplierTableSpec::from_pg_metadata(
+                "opt_items",
+                &opt_meta,
+                &opt_tags,
+                MappingFingerprint([0x66; 32]),
+                vec![],
+            )?,
             PgApplierTableSpec::from_pg_metadata(
                 "children",
                 &children_meta,
@@ -1432,12 +1506,34 @@ fn make_bidi_event(
     })
 }
 
-/// Restores the MySQL repair fixture row `parents(2)` to its pre-repair (losing) image.
-async fn mc_reset_parent(pool: &mysql_async::Pool, db: &str) -> Result<()> {
-    let mut mc = pool.get_conn().await?;
-    mc.query_drop(format!(
-        "UPDATE `{db}`.`parents` SET `name` = 'mysql_loser_val', `score` = 77 WHERE `id` = 2"
-    ))
+/// Seeds MySQL `sync_capture_versions` for `parents(key)` as the MySQL capture triggers maintain it.
+async fn seed_mysql_capture_version(
+    conn: &mut mysql_async::Conn,
+    db: &str,
+    key: &PkPayload,
+    mysql_gen: u64,
+    local_version: u64,
+    peer_baseline: [u8; PEER_BASELINE_BYTES],
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let key_payload = key.encode()?;
+    let key_digest: [u8; 32] = Sha256::digest(&key_payload).into();
+    conn.exec_drop(
+        format!(
+            "INSERT INTO `{db}`.`sync_capture_versions`
+             (`table_name`, `key_digest`, `key_payload`, `source_generation`, `local_version`, `current_image`, `peer_baseline`)
+             VALUES ('parents', ?, ?, ?, ?, 0, ?)
+             ON DUPLICATE KEY UPDATE `source_generation` = VALUES(`source_generation`),
+                `local_version` = VALUES(`local_version`), `peer_baseline` = VALUES(`peer_baseline`)"
+        ),
+        (
+            key_digest.to_vec(),
+            key_payload,
+            mysql_gen,
+            local_version,
+            peer_baseline.to_vec(),
+        ),
+    )
     .await?;
     Ok(())
 }
@@ -1521,6 +1617,7 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
         .seed_pipeline_fence(pipeline_id, mysql_node, pg_node, mysql_gen, 1, holder_id)
         .await?;
     fixture.seed_outbox_meta(pg_gen).await?;
+    fixture.register_capture_layouts(pg_gen).await?;
     let applier = fixture
         .build_applier(pipeline_id, pg_node, holder_id)
         .await?;
@@ -1997,7 +2094,7 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             )],
         )?,
         policy_version: 3,
-        policies: BTreeMap::from([("parents".into(), pg_wins_policy)]),
+        policies: BTreeMap::from([("parents".into(), pg_wins_policy.clone())]),
     };
     let rc = applier
         .apply_bidirectional_fenced(&bidi_ctx, &batch_c, None)
@@ -2117,7 +2214,8 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             ],
         )?,
         policy_version: 3,
-        policies: BTreeMap::from([("parents".into(), fast_policy.clone())]),
+        // Same policy_version as event 103's first delivery -> same policy.
+        policies: BTreeMap::from([("parents".into(), pg_wins_policy.clone())]),
     };
     let r_mix = applier
         .apply_bidirectional_fenced(&bidi_ctx, &mixed_batch, None)
@@ -2156,7 +2254,8 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             )],
         )?,
         policy_version: 3,
-        policies: BTreeMap::from([("parents".into(), fast_policy.clone())]),
+        // Same policy_version as event 103's first delivery -> same policy.
+        policies: BTreeMap::from([("parents".into(), pg_wins_policy.clone())]),
     };
     let r_108 = applier
         .apply_bidirectional_fenced(&bidi_ctx, &clean_108, None)
@@ -2239,25 +2338,26 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             .clone();
         assert!(cand_103.target_committed && !cand_103.source_committed);
         assert!(cand_103.winning_row_payload.is_some());
+        let cand_109 = open_cands
+            .iter()
+            .find(|c| c.source_event_id == 109 && c.table_name == "parents")
+            .context("expected persisted Repairing candidate for event 109")?
+            .clone();
 
         let token = unique_token()?;
         let repair_mysql_db = format!("bifrost_m3_pgrepair_{token}");
         let local = PocDbConfig::from_env();
         let mysql_root = local.mysql_root_pool();
+        // The reverse (PG -> MySQL) direction holds its OWN lease epoch (7), independent of this
+        // direction's epoch (1).
+        let reverse_epoch = 7_u64;
         {
             let mut mc = mysql_root.get_conn().await?;
             mc.query_drop(format!("CREATE DATABASE `{repair_mysql_db}`"))
                 .await?;
-            mc.query_drop(format!(
-                "CREATE TABLE `{repair_mysql_db}`.`sync_pipeline_state` (
-                    `pipeline_id` VARCHAR(128) NOT NULL,
-                    `source_generation` BIGINT UNSIGNED NOT NULL,
-                    `lease_epoch` BIGINT UNSIGNED NOT NULL,
-                    `fence_seq` BIGINT UNSIGNED NOT NULL DEFAULT 1,
-                    PRIMARY KEY (`pipeline_id`)
-                 ) ENGINE=InnoDB"
-            ))
-            .await?;
+            for stmt in MySql55Dialect.create_bidirectional_system_tables_sql(&repair_mysql_db)? {
+                mc.query_drop(stmt).await?;
+            }
             mc.query_drop(format!(
                 "CREATE TABLE `{repair_mysql_db}`.`parents` (
                     `id` BIGINT NOT NULL PRIMARY KEY,
@@ -2270,15 +2370,15 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
                 format!(
                     "INSERT INTO `{repair_mysql_db}`.`sync_pipeline_state`
                      (`pipeline_id`, `source_generation`, `lease_epoch`, `fence_seq`)
-                     VALUES (?, ?, 1, 1)"
+                     VALUES (?, ?, ?, 1)"
                 ),
-                (pipeline_id, mysql_gen),
+                (pipeline_id, mysql_gen, reverse_epoch),
             )
             .await?;
-            mc.exec_drop(
-                format!("INSERT INTO `{repair_mysql_db}`.`parents` (`id`, `name`, `score`) VALUES (2, 'mysql_loser_val', 77)"),
-                (),
-            )
+            mc.query_drop(format!(
+                "INSERT INTO `{repair_mysql_db}`.`parents` (`id`, `name`, `score`)
+                 VALUES (2, 'mysql_loser_val', 77), (5, 'stale_mysql_row', 1)"
+            ))
             .await?;
         }
 
@@ -2298,7 +2398,40 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             timeouts: TimeoutConfig::default(),
             install_credentials: None,
         };
-        let mysql_conn_mgr = MySql55Connector::new(mysql_node_cfg)?;
+        let expected_mysql =
+            MySqlEndpointIdentity::inspect_live(&mysql_node_cfg, &repair_mysql_db, mysql_node)
+                .await?;
+        let reverse_ctx = ApplyContext {
+            scope: EventScope {
+                pipeline_id: pipeline_id.into(),
+                source_node_id: pg_node.into(),
+                source_generation: pg_gen,
+            },
+            lease_epoch: LeaseEpoch(reverse_epoch),
+        };
+        let mut mconn = mysql_root.get_conn().await?;
+        mconn.query_drop(format!("USE `{repair_mysql_db}`")).await?;
+        let pg_win_payload = parent_row_payload(2, "pg_winner_val", 55)?;
+        let pg_win_digest = pg_win_payload.digest(RowPayloadLimits::UNBOUNDED)?;
+
+        // (a) MySQL still holds its losing row and recorded no PG baseline -> NOT converged.
+        let not_yet = applier
+            .complete_repair_with_live_mysql(
+                &bidi_ctx,
+                cand_103.resolution_id,
+                &mut mconn,
+                &mysql_node_cfg,
+                &expected_mysql,
+                &reverse_ctx,
+            )
+            .await;
+        assert!(
+            matches!(not_yet, Err(SyncError::ConflictPending(_))),
+            "{not_yet:?}"
+        );
+
+        // Real guarded MySQL repair (PG -> MySQL direction, epoch 7) writes PG's winning image.
+        let mysql_conn_mgr = MySql55Connector::new(mysql_node_cfg.clone())?;
         mysql_conn_mgr.connect().await?;
         let target_mapping = GuardedTargetMapping::inspect(
             &mysql_conn_mgr.metadata(),
@@ -2308,28 +2441,16 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
             fp,
         )
         .await?;
-        let pg_to_mysql_ctx = BidirectionalApplyContext::new(
-            ApplyContext {
-                scope: EventScope {
-                    pipeline_id: pipeline_id.into(),
-                    source_node_id: pg_node.into(),
-                    source_generation: pg_gen,
-                },
-                lease_epoch: LeaseEpoch(1),
-            },
-            mysql_node.into(),
-        )?
-        .with_target_authority(mysql_gen, proof_key.clone())?;
-
-        let raw_mysql_conn = mysql_root.get_conn().await?;
+        let pg_to_mysql_ctx =
+            BidirectionalApplyContext::new(reverse_ctx.clone(), mysql_node.into())?
+                .with_target_authority(mysql_gen, proof_key.clone())?;
         let guarded_txn = GuardedApplyTxn::begin(
-            raw_mysql_conn,
+            mysql_root.get_conn().await?,
             &repair_mysql_db,
             &pg_to_mysql_ctx,
-            [target_mapping.clone()],
+            [target_mapping],
         )
         .await?;
-        let pg_win_payload = parent_row_payload(2, "pg_winner_val", 55)?;
         let mysql_base_payload = parent_row_payload(2, "mysql_loser_val", 77)?;
         let repair_ev = OutboxEvent {
             event_id: 2,
@@ -2385,83 +2506,170 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
                 },
             )
             .await?;
-        let (repaired_mysql_conn, mysql_commit_receipt) = guarded_txn.commit().await?;
-        drop(repaired_mysql_conn);
-
-        // Negative: a REAL committed MySQL receipt for the same PG-origin key/version whose written image
-        // is NOT the persisted PG winning image must NOT converge the candidate.
-        {
-            mc_reset_parent(&mysql_root, &repair_mysql_db).await?;
-            let bogus_txn = GuardedApplyTxn::begin(
-                mysql_root.get_conn().await?,
-                &repair_mysql_db,
-                &pg_to_mysql_ctx,
-                [target_mapping.clone()],
-            )
-            .await?;
-            let mut bogus_ev = repair_ev.clone();
-            bogus_ev.event_id = 3;
-            bogus_ev.new_row_payload = Some(parent_row_payload(2, "not_the_pg_winner", 56)?);
-            let bogus_proofs = bogus_txn.observe_absent(&bogus_ev).await?;
-            let bogus_verified = bogus_txn.verify(&bogus_ev, bogus_proofs).await?;
-            bogus_txn
-                .execute(
-                    &bogus_verified,
-                    GuardedWrite::Update {
-                        columns: &[
-                            ("name", mysql_async::Value::from("not_the_pg_winner")),
-                            ("score", mysql_async::Value::Int(56)),
-                        ],
-                    },
-                )
-                .await?;
-            let (bogus_conn, bogus_receipt) = bogus_txn.commit().await?;
-            drop(bogus_conn);
-            assert!(matches!(
-                applier
-                    .complete_repair_with_mysql_receipt(
-                        &bidi_ctx,
-                        cand_103.resolution_id,
-                        &bogus_receipt,
-                        "parents",
-                        &single_pk(2),
-                    )
-                    .await,
-                Err(SyncError::PayloadVerificationFailed(_))
-            ));
-            // A receipt that covers a different key must not converge the candidate either.
-            assert!(matches!(
-                applier
-                    .complete_repair_with_mysql_receipt(
-                        &bidi_ctx,
-                        cand_103.resolution_id,
-                        &mysql_commit_receipt,
-                        "parents",
-                        &single_pk(7),
-                    )
-                    .await,
-                Err(SyncError::PayloadVerificationFailed(_))
-            ));
-            let still_open = applier.inspect_pending_repairs(pipeline_id).await?;
-            assert!(
-                still_open
-                    .iter()
-                    .any(|c| c.resolution_id == cand_103.resolution_id),
-                "rejected repair receipts must leave the candidate open"
-            );
-        }
+        let (repaired_conn, _receipt) = guarded_txn.commit().await?;
+        drop(repaired_conn);
         mysql_conn_mgr.close().await?;
 
-        applier
-            .complete_repair_with_mysql_receipt(
+        // (b) MySQL recorded a STALE PG version (1) instead of PG's current local version (2).
+        seed_mysql_capture_version(
+            &mut mconn,
+            &repair_mysql_db,
+            &single_pk(2),
+            mysql_gen,
+            2,
+            encode_peer_baseline(pg_gen, 1, fp, pg_win_digest),
+        )
+        .await?;
+        let stale = applier
+            .complete_repair_with_live_mysql(
                 &bidi_ctx,
                 cand_103.resolution_id,
-                &mysql_commit_receipt,
-                "parents",
-                &single_pk(2),
+                &mut mconn,
+                &mysql_node_cfg,
+                &expected_mysql,
+                &reverse_ctx,
             )
+            .await;
+        assert!(
+            matches!(stale, Err(SyncError::ConflictPending(_))),
+            "{stale:?}"
+        );
+
+        // (c) Versions are mutually incorporated but the live MySQL row is NOT PG's winning image.
+        seed_mysql_capture_version(
+            &mut mconn,
+            &repair_mysql_db,
+            &single_pk(2),
+            mysql_gen,
+            2,
+            encode_peer_baseline(pg_gen, 2, fp, pg_win_digest),
+        )
+        .await?;
+        mconn
+            .query_drop(format!(
+                "UPDATE `{repair_mysql_db}`.`parents` SET `name` = 'not_the_pg_winner', `score` = 56 WHERE `id` = 2"
+            ))
+            .await?;
+        let differs = applier
+            .complete_repair_with_live_mysql(
+                &bidi_ctx,
+                cand_103.resolution_id,
+                &mut mconn,
+                &mysql_node_cfg,
+                &expected_mysql,
+                &reverse_ctx,
+            )
+            .await;
+        assert!(
+            matches!(differs, Err(SyncError::ConflictPending(_))),
+            "{differs:?}"
+        );
+        mconn
+            .query_drop(format!(
+                "UPDATE `{repair_mysql_db}`.`parents` SET `name` = 'pg_winner_val', `score` = 55 WHERE `id` = 2"
+            ))
             .await?;
 
+        // (d) The reverse fence is checked with the reverse direction's OWN epoch: claiming this
+        //     direction's epoch (1) for the PG -> MySQL lease is rejected.
+        let wrong_epoch = ApplyContext {
+            lease_epoch: LeaseEpoch(1),
+            ..reverse_ctx.clone()
+        };
+        assert!(matches!(
+            applier
+                .complete_repair_with_live_mysql(
+                    &bidi_ctx,
+                    cand_103.resolution_id,
+                    &mut mconn,
+                    &mysql_node_cfg,
+                    &expected_mysql,
+                    &wrong_epoch,
+                )
+                .await,
+            Err(SyncError::LeaseLost(_))
+        ));
+        assert!(
+            applier
+                .inspect_pending_repairs(pipeline_id)
+                .await?
+                .iter()
+                .any(|c| c.resolution_id == cand_103.resolution_id),
+            "rejected convergence checks must leave the decision open"
+        );
+
+        // Positive: live rows equal, both versions mutually incorporated, independent epochs.
+        applier
+            .complete_repair_with_live_mysql(
+                &bidi_ctx,
+                cand_103.resolution_id,
+                &mut mconn,
+                &mysql_node_cfg,
+                &expected_mysql,
+                &reverse_ctx,
+            )
+            .await
+            .context("event 103 converges once both ends are proven equal")?;
+        let rs2 = pg_client
+            .query_one(
+                &format!(
+                    "SELECT \"peer_baseline\" FROM {qrow_state} WHERE \"pipeline_id\" = $1 AND \"key_payload\" = $2"
+                ),
+                &[&pipeline_id, &single_pk(2).encode()?.as_slice()],
+            )
+            .await?;
+        let d2 = decode_peer_baseline(&rs2.get::<_, Vec<u8>>(0))?;
+        assert_eq!(
+            (d2.0, d2.1),
+            (mysql_gen, 2),
+            "PG incorporates MySQL's current version"
+        );
+
+        // MySQL-wins decision (event 109, PG already holds the MySQL image): MySQL's live row must
+        // equal it; a stale MySQL row is NOT converged even with matching versions.
+        let pg5_digest =
+            parent_row_payload(5, "mysql_wins_name", 88)?.digest(RowPayloadLimits::UNBOUNDED)?;
+        seed_mysql_capture_version(
+            &mut mconn,
+            &repair_mysql_db,
+            &single_pk(5),
+            mysql_gen,
+            2,
+            encode_peer_baseline(pg_gen, 2, fp, pg5_digest),
+        )
+        .await?;
+        let stale_row = applier
+            .complete_repair_with_live_mysql(
+                &bidi_ctx,
+                cand_109.resolution_id,
+                &mut mconn,
+                &mysql_node_cfg,
+                &expected_mysql,
+                &reverse_ctx,
+            )
+            .await;
+        assert!(
+            matches!(stale_row, Err(SyncError::ConflictPending(_))),
+            "{stale_row:?}"
+        );
+        mconn
+            .query_drop(format!(
+                "UPDATE `{repair_mysql_db}`.`parents` SET `name` = 'mysql_wins_name', `score` = 88 WHERE `id` = 5"
+            ))
+            .await?;
+        applier
+            .complete_repair_with_live_mysql(
+                &bidi_ctx,
+                cand_109.resolution_id,
+                &mut mconn,
+                &mysql_node_cfg,
+                &expected_mysql,
+                &reverse_ctx,
+            )
+            .await
+            .context("event 109 converges once MySQL holds the winning row")?;
+
+        drop(mconn);
         {
             let mut mc = mysql_root.get_conn().await?;
             mc.query_drop(format!("DROP DATABASE IF EXISTS `{repair_mysql_db}`"))
@@ -2469,18 +2677,20 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
         }
         mysql_root.disconnect().await?;
 
-        let audit_after_repair: String = pg_client
-            .query_one(
-                &format!(
-                    "SELECT \"audit_state\" FROM {qaudit} WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = 103"
-                ),
-                &[&pipeline_id],
-            )
-            .await?
-            .get(0);
-        assert_eq!(audit_after_repair, "Converged");
+        for eid in [103_i64, 109] {
+            let state: String = pg_client
+                .query_one(
+                    &format!(
+                        "SELECT \"audit_state\" FROM {qaudit} WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = $2::bigint::numeric"
+                    ),
+                    &[&pipeline_id, &eid],
+                )
+                .await?
+                .get(0);
+            assert_eq!(state, "Converged", "event {eid}");
+        }
 
-        // Replaying event 103 now unblocks cleanly (all conflicts converged on 103)!
+        // Replaying event 103 now ACKs: its ledger row became ACK-ready on convergence.
         let rc_converged = applier
             .apply_bidirectional_fenced(&bidi_ctx, &batch_c, None)
             .await?;
@@ -2938,7 +3148,21 @@ async fn bidirectional_row_state_and_conflict_policies() -> Result<()> {
         let re2 = applier
             .apply_bidirectional_fenced(&bidi_ctx, &batch_e2, None)
             .await?;
-        assert_eq!(re2.ackable_event_ids(), &[110]);
+        // B3 (round 2): an equal result is NOT converged until MySQL has durably incorporated PG's
+        // concurrent version, so the event stays held in `Repairing` (PG committed, peer not).
+        assert_eq!(re2.held_conflict_event_ids(), &[110]);
+        let qcand_e2 = quote_qualified_pg_table(&fixture.schema, CONFLICT_CANDIDATES_TABLE)?;
+        let cand_e2 = pg_client
+            .query_one(
+                &format!(
+                    "SELECT \"audit_state\", \"target_committed\", \"source_committed\" FROM {qcand_e2}
+                     WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = 110"
+                ),
+                &[&pipeline_id],
+            )
+            .await?;
+        assert_eq!(cand_e2.get::<_, String>(0), "Repairing");
+        assert!(cand_e2.get::<_, bool>(1) && !cand_e2.get::<_, bool>(2));
         let rs6 = pg_client
             .query_one(
                 &format!(
@@ -3294,6 +3518,7 @@ async fn bidirectional_predecessor_chain_live_absent_and_newer_wins() -> Result<
         .seed_pipeline_fence(pipeline_id, mysql_node, pg_node, mysql_gen, 1, holder_id)
         .await?;
     fixture.seed_outbox_meta(pg_gen).await?;
+    fixture.register_capture_layouts(pg_gen).await?;
     let applier = fixture
         .build_applier(pipeline_id, pg_node, holder_id)
         .await?;
@@ -3764,4 +3989,879 @@ async fn bidirectional_predecessor_chain_live_absent_and_newer_wins() -> Result<
 
     fixture.cleanup().await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round-2 review counterexamples (4f3f050). Each test reproduces a failure scenario reported by
+// the second independent review and asserts the fail-closed / recoverable behaviour.
+// ---------------------------------------------------------------------------------------------
+
+const R2_MYSQL: &str = "mysql_r2";
+const R2_PG: &str = "pg_r2";
+const R2_MYSQL_GEN: u64 = 5;
+const R2_PG_GEN: u64 = 11;
+const R2_HOLDER: &str = "r2-worker";
+
+struct R2Env {
+    fixture: IsolatedPgApplierFixture,
+    applier: PgTargetApplier,
+    scope: EventScope,
+    ctx: BidirectionalApplyContext,
+    pipeline_id: &'static str,
+}
+
+async fn r2_env(prefix: &str, pipeline_id: &'static str) -> Result<R2Env> {
+    let fixture = IsolatedPgApplierFixture::new(prefix).await?;
+    fixture
+        .seed_pipeline_fence(pipeline_id, R2_MYSQL, R2_PG, R2_MYSQL_GEN, 1, R2_HOLDER)
+        .await?;
+    fixture.seed_outbox_meta(R2_PG_GEN).await?;
+    fixture.register_capture_layouts(R2_PG_GEN).await?;
+    let applier = fixture.build_applier(pipeline_id, R2_PG, R2_HOLDER).await?;
+    applier.ensure_applier_tables().await?;
+    let scope = EventScope {
+        pipeline_id: pipeline_id.into(),
+        source_node_id: R2_MYSQL.into(),
+        source_generation: R2_MYSQL_GEN,
+    };
+    let mut key_bytes = [0_u8; 32];
+    key_bytes.copy_from_slice(b"bifrost-m3-pg-applier-audit-key!");
+    let ctx = BidirectionalApplyContext::new(
+        ApplyContext {
+            scope: scope.clone(),
+            lease_epoch: LeaseEpoch(1),
+        },
+        R2_PG.into(),
+    )?
+    .with_target_authority(R2_PG_GEN, AuditKey::for_pipeline(&key_bytes, pipeline_id)?)?;
+    Ok(R2Env {
+        fixture,
+        applier,
+        scope,
+        ctx,
+        pipeline_id,
+    })
+}
+
+impl R2Env {
+    async fn client(&self) -> Result<deadpool_postgres::Object> {
+        Ok(self.fixture.pool.get_client_with_reconnect().await?)
+    }
+
+    /// Seeds PG `parents(id)` plus `sync_pg_row_state` with a `shared_base` peer image at
+    /// `(mysql_gen, peer_ver)` and PG `local_version = local_ver` in the PG generation.
+    async fn seed_parent(
+        &self,
+        id: i64,
+        name: &str,
+        score: i64,
+        local_ver: i64,
+        peer_ver: u64,
+    ) -> Result<()> {
+        let client = self.client().await?;
+        let qparents = quote_qualified_pg_table(&self.fixture.schema, "parents")?;
+        let qrow_state = quote_qualified_pg_table(&self.fixture.schema, ROW_STATE_TABLE)?;
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {qparents} (\"id\", \"name\", \"score\") VALUES ($1, $2, $3)"
+                ),
+                &[&id, &name, &score],
+            )
+            .await?;
+        let base_row = parent_row_payload(id, "shared_base", 10)?;
+        let peer_baseline = encode_peer_baseline(
+            R2_MYSQL_GEN,
+            peer_ver,
+            MappingFingerprint([0x11; 32]),
+            base_row.digest(RowPayloadLimits::UNBOUNDED)?,
+        );
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {qrow_state} (\"pipeline_id\", \"table_name\", \"key_payload\", \"source_generation\",
+                        \"local_version\", \"current_digest\", \"peer_baseline\", \"peer_row_payload\")
+                     VALUES ($1, 'parents', $2, $3::text::numeric(20,0), $4, NULL, $5, $6)"
+                ),
+                &[
+                    &self.pipeline_id,
+                    &single_pk(id).encode()?.as_slice(),
+                    &R2_PG_GEN.to_string(),
+                    &local_ver,
+                    &peer_baseline.as_slice(),
+                    &base_row.wire_bytes().unwrap().to_vec().as_slice(),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn parent(&self, id: i64) -> Result<Option<(String, i64)>> {
+        let qparents = quote_qualified_pg_table(&self.fixture.schema, "parents")?;
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                &format!("SELECT \"name\", \"score\" FROM {qparents} WHERE \"id\" = $1"),
+                &[&id],
+            )
+            .await?;
+        Ok(row.map(|r| (r.get(0), r.get(1))))
+    }
+
+    /// `(event_id, ack_ready)` rows of the PG applied-event ledger for the active scope.
+    async fn ledger(&self) -> Result<Vec<(i64, i16)>> {
+        let qapplied = quote_qualified_pg_table(&self.fixture.schema, APPLIED_EVENTS_TABLE)?;
+        let rows = self
+            .client()
+            .await?
+            .query(
+                &format!(
+                    "SELECT \"event_id\"::bigint, \"ack_ready\" FROM {qapplied}
+                     WHERE \"pipeline_id\" = $1 AND \"source_node_id\" = $2 ORDER BY \"event_id\""
+                ),
+                &[&self.pipeline_id, &R2_MYSQL],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    async fn watermark(&self) -> Result<u64> {
+        Ok(self
+            .applier
+            .event_watermark(self.pipeline_id)
+            .await?
+            .map_or(0, |w| w.event_id_high_watermark))
+    }
+
+    async fn audit_state(&self, event_id: i64) -> Result<Vec<(String, String)>> {
+        let qaudit = quote_qualified_pg_table(&self.fixture.schema, CONFLICT_AUDIT_TABLE)?;
+        let rows = self
+            .client()
+            .await?
+            .query(
+                &format!(
+                    "SELECT \"audit_state\", \"conflict_type\" FROM {qaudit}
+                     WHERE \"pipeline_id\" = $1 AND \"source_event_id\" = $2::bigint::numeric"
+                ),
+                &[&self.pipeline_id, &event_id],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+}
+
+fn r2_policy(
+    detect: ConflictDetectType,
+    resolve: ConflictResolveType,
+    preferred: &str,
+) -> ConflictPolicy {
+    ConflictPolicy {
+        detect_type: detect,
+        resolve_type: resolve,
+        node_priority: NodePriority {
+            preferred_node: preferred.into(),
+        },
+        max_clock_skew_ms: Some(1_000),
+    }
+}
+
+fn r2_batch(
+    scope: &EventScope,
+    events: Vec<OutboxEvent>,
+    mappings: Vec<EventChangeMapping>,
+    table: &str,
+    policy: ConflictPolicy,
+) -> Result<BidirectionalApplyBatch> {
+    Ok(BidirectionalApplyBatch {
+        batch: ApplyBatch::new(scope.clone(), events, mappings)?,
+        policy_version: 1,
+        policies: BTreeMap::from([(table.to_owned(), policy)]),
+    })
+}
+
+fn r2_first_touch_insert(
+    scope: &EventScope,
+    event_id: u64,
+    id: i64,
+    name: &str,
+    score: i64,
+) -> Result<OutboxEvent> {
+    Ok(OutboxEvent {
+        event_id,
+        source_generation: scope.source_generation,
+        origin_node_id: Some(scope.source_node_id.clone()),
+        table_name: "parents".into(),
+        op_type: OpType::Insert,
+        old_pk: None,
+        new_pk: Some(single_pk(id)),
+        old_row_payload: None,
+        new_row_payload: Some(parent_row_payload(id, name, score)?),
+        causality: Some(EventCausality {
+            keys: vec![KeyVersionEvidence {
+                key: single_pk(id),
+                baseline: BTreeMap::from([(
+                    scope.source_node_id.clone(),
+                    RowVersion {
+                        generation: scope.source_generation,
+                        version: 0,
+                    },
+                )]),
+                peer_image: None,
+                new_version: 1,
+            }],
+            changed_columns: vec![0, 1, 2],
+        }),
+        created_at: Utc::now(),
+    })
+}
+
+/// B5: a successor that arrives before its predecessor is held WITHOUT being marked applied, so
+/// after the predecessor lands, redelivering the successor re-verifies it and applies it atomically.
+#[tokio::test]
+async fn r2_b5_successor_first_then_predecessor_then_successor_replay() -> Result<()> {
+    let env = r2_env("r2b5", "pipe_r2b5").await?;
+    env.seed_parent(70, "shared_base", 10, 1, 1).await?;
+    let policy = r2_policy(
+        ConflictDetectType::UseVersion,
+        ConflictResolveType::NodePriority,
+        R2_MYSQL,
+    );
+    let pred = make_bidi_event(
+        &env.scope,
+        R2_PG,
+        R2_PG_GEN,
+        11,
+        70,
+        "p_v2",
+        20,
+        1,
+        2,
+        vec![1, 2],
+    )?;
+    let succ = make_bidi_event(
+        &env.scope,
+        R2_PG,
+        R2_PG_GEN,
+        12,
+        70,
+        "s_v3",
+        30,
+        1,
+        3,
+        vec![1, 2],
+    )?;
+    let succ_batch = r2_batch(
+        &env.scope,
+        vec![succ],
+        vec![mapping(
+            "parents",
+            single_pk(70),
+            parent_change(OpType::Update, 70, "s_v3", 30),
+            vec![12],
+        )],
+        "parents",
+        policy.clone(),
+    )?;
+
+    // Successor first: missing predecessor -> held, NOT applied.
+    let r1 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &succ_batch, None)
+        .await?;
+    assert_eq!(r1.held_conflict_event_ids(), &[12]);
+    assert_eq!(env.parent(70).await?, Some(("shared_base".into(), 10)));
+    assert_eq!(
+        env.ledger().await?,
+        vec![(12, 0)],
+        "held successor is seen but not ACK-ready"
+    );
+
+    // Predecessor lands cleanly.
+    let pred_batch = r2_batch(
+        &env.scope,
+        vec![pred],
+        vec![mapping(
+            "parents",
+            single_pk(70),
+            parent_change(OpType::Update, 70, "p_v2", 20),
+            vec![11],
+        )],
+        "parents",
+        policy,
+    )?;
+    let r2 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &pred_batch, None)
+        .await?;
+    assert_eq!(r2.ackable_event_ids(), &[11]);
+    assert_eq!(env.parent(70).await?, Some(("p_v2".into(), 20)));
+
+    // Successor redelivered alone: re-verified against the now-present predecessor and applied.
+    let r3 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &succ_batch, None)
+        .await?;
+    assert_eq!(
+        r3.ackable_event_ids(),
+        &[12],
+        "redelivered successor must be re-adjudicated, not skipped"
+    );
+    assert!(r3.held_conflict_event_ids().is_empty());
+    assert!(
+        r3.committed_events()
+            .context("successor receipt")?
+            .is_guarded()
+    );
+    assert_eq!(env.parent(70).await?, Some(("s_v3".into(), 30)));
+    assert_eq!(env.ledger().await?, vec![(11, 1), (12, 1)]);
+    let states = env.audit_state(12).await?;
+    assert!(
+        states.iter().all(|(s, _)| s == "Superseded"),
+        "MissingEvidence decision must be closed by the covering re-adjudication: {states:?}"
+    );
+    assert_eq!(env.watermark().await?, 12);
+    env.fixture.cleanup().await
+}
+
+/// B2: every contributing event of a held key is tracked individually, so an early contributor caps
+/// the high watermark even when a later clean event from another key is ACKed.
+#[tokio::test]
+async fn r2_b2_held_contributors_cap_watermark_individually() -> Result<()> {
+    let env = r2_env("r2b2", "pipe_r2b2").await?;
+    env.seed_parent(71, "pg_local_edit", 11, 2, 1).await?;
+    env.seed_parent(72, "shared_base", 10, 1, 1).await?;
+    let manual = r2_policy(
+        ConflictDetectType::UseVersion,
+        ConflictResolveType::Manual,
+        R2_MYSQL,
+    );
+    let e30 = make_bidi_event(
+        &env.scope,
+        R2_PG,
+        R2_PG_GEN,
+        30,
+        71,
+        "m_v2",
+        20,
+        1,
+        2,
+        vec![1],
+    )?;
+    let e32 = make_bidi_event(
+        &env.scope,
+        R2_PG,
+        R2_PG_GEN,
+        32,
+        71,
+        "m_v3",
+        30,
+        1,
+        3,
+        vec![2],
+    )?;
+    let held = r2_batch(
+        &env.scope,
+        vec![e30, e32],
+        vec![mapping(
+            "parents",
+            single_pk(71),
+            parent_change(OpType::Update, 71, "m_v3", 30),
+            vec![30, 32],
+        )],
+        "parents",
+        manual.clone(),
+    )?;
+    let r1 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &held, None)
+        .await?;
+    assert_eq!(r1.held_conflict_event_ids(), &[30, 32]);
+    assert_eq!(env.ledger().await?, vec![(30, 0), (32, 0)]);
+
+    let e31 = make_bidi_event(
+        &env.scope,
+        R2_PG,
+        R2_PG_GEN,
+        31,
+        72,
+        "clean_v2",
+        22,
+        1,
+        2,
+        vec![1],
+    )?;
+    let clean = r2_batch(
+        &env.scope,
+        vec![e31],
+        vec![mapping(
+            "parents",
+            single_pk(72),
+            parent_change(OpType::Update, 72, "clean_v2", 22),
+            vec![31],
+        )],
+        "parents",
+        manual,
+    )?;
+    let r2 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &clean, None)
+        .await?;
+    assert_eq!(r2.ackable_event_ids(), &[31]);
+    assert!(
+        env.watermark().await? < 30,
+        "high watermark must not pass the earliest held contributor (event 30)"
+    );
+    assert_eq!(env.ledger().await?, vec![(30, 0), (31, 1), (32, 0)]);
+
+    // Pure replay of the held batch re-adjudicates (still Pending) and stays held.
+    let r3 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &held, None)
+        .await?;
+    assert_eq!(r3.held_conflict_event_ids(), &[30, 32]);
+    assert!(r3.committed_events().is_none());
+    assert_eq!(env.parent(71).await?, Some(("pg_local_edit".into(), 11)));
+
+    // A decision whose audit/candidate rows are marked `Superseded` (e.g. by a later local write)
+    // does NOT release its events: only the persisted ACK-ready ledger does.
+    for table in [CONFLICT_AUDIT_TABLE, CONFLICT_CANDIDATES_TABLE] {
+        let q = quote_qualified_pg_table(&env.fixture.schema, table)?;
+        env.client()
+            .await?
+            .execute(
+                &format!(
+                    "UPDATE {q} SET \"audit_state\" = 'Superseded' WHERE \"pipeline_id\" = $1"
+                ),
+                &[&env.pipeline_id],
+            )
+            .await?;
+    }
+    let r4 = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &held, None)
+        .await?;
+    assert_eq!(
+        r4.held_conflict_event_ids(),
+        &[30, 32],
+        "a superseded decision must not release ACK"
+    );
+    assert!(env.watermark().await? < 30);
+    env.fixture.cleanup().await
+}
+
+/// M2: the default trait entry observes first-touch absence inside its own guarded transaction,
+/// and a redelivery after a committed-but-unacknowledged first apply is recognised as persistently
+/// applied BEFORE any absence observation, so it ACKs instead of failing on the now-present row.
+#[tokio::test]
+async fn r2_m2_default_entry_first_touch_and_lost_ack_replay() -> Result<()> {
+    let env = r2_env("r2m2", "pipe_r2m2").await?;
+    let policy = r2_policy(
+        ConflictDetectType::UseVersion,
+        ConflictResolveType::NodePriority,
+        R2_MYSQL,
+    );
+    let batch = r2_batch(
+        &env.scope,
+        vec![r2_first_touch_insert(&env.scope, 41, 90, "first_touch", 9)?],
+        vec![mapping(
+            "parents",
+            single_pk(90),
+            parent_change(OpType::Insert, 90, "first_touch", 9),
+            vec![41],
+        )],
+        "parents",
+        policy,
+    )?;
+    let first = env
+        .applier
+        .apply_bidirectional_batch(&env.ctx, &batch)
+        .await?;
+    assert!(first.is_guarded());
+    assert_eq!(first.event_ids(), &[41]);
+    assert_eq!(env.parent(90).await?, Some(("first_touch".into(), 9)));
+
+    // ACK lost: the identical batch is redelivered.
+    let replay = env
+        .applier
+        .apply_bidirectional_batch(&env.ctx, &batch)
+        .await?;
+    assert!(replay.is_guarded());
+    assert_eq!(replay.event_ids(), &[41]);
+    assert_eq!(env.parent(90).await?, Some(("first_touch".into(), 9)));
+    assert_eq!(env.ledger().await?, vec![(41, 1)]);
+    env.fixture.cleanup().await
+}
+
+/// M3: business SQL derives the key only from the verified mapping: `ChangeRow.values` can neither
+/// override the primary key nor silently omit a mapped column (which would be written as NULL).
+#[tokio::test]
+async fn r2_m3_change_values_cannot_override_pk_or_omit_columns() -> Result<()> {
+    let env = r2_env("r2m3", "pipe_r2m3").await?;
+    let policy = r2_policy(
+        ConflictDetectType::UseVersion,
+        ConflictResolveType::NodePriority,
+        R2_MYSQL,
+    );
+    // Values carry id = 96 while the verified key is 95.
+    let mut forged = parent_change(OpType::Insert, 95, "forged", 1);
+    forged.values.insert("id".into(), SyncValue::I64(96));
+    let batch = r2_batch(
+        &env.scope,
+        vec![r2_first_touch_insert(&env.scope, 51, 95, "forged", 1)?],
+        vec![mapping("parents", single_pk(95), forged, vec![51])],
+        "parents",
+        policy,
+    )?;
+    assert!(
+        env.applier
+            .apply_bidirectional_with_live_observation(&env.ctx, &batch, None)
+            .await
+            .is_err(),
+        "a value for a key column that disagrees with the verified key must be rejected"
+    );
+    assert_eq!(env.parent(95).await?, None);
+    assert_eq!(env.parent(96).await?, None);
+
+    // One-way insert that omits the nullable `note` column must not write NULL silently.
+    let one_way_ctx = env.ctx.apply_context().clone();
+    let mut values = IndexMap::new();
+    values.insert("id".into(), SyncValue::I64(1));
+    values.insert("label".into(), SyncValue::String("no_note".into()));
+    let missing = ChangeRow {
+        table_name: "opt_items".into(),
+        op_type: OpType::Insert,
+        pk_values: vec![SyncValue::I64(1)],
+        values,
+    };
+    let one_way = ApplyBatch::new(
+        env.scope.clone(),
+        vec![make_one_way_event(
+            &env.scope,
+            52,
+            "opt_items",
+            OpType::Insert,
+            None,
+            Some(single_pk(1)),
+        )],
+        vec![mapping("opt_items", single_pk(1), missing, vec![52])],
+    )?;
+    assert!(
+        env.applier
+            .apply_one_way_fenced(&one_way_ctx, &one_way)
+            .await
+            .is_err(),
+        "a mapped column missing from ChangeRow must be rejected, not written as NULL"
+    );
+    let qopt = quote_qualified_pg_table(&env.fixture.schema, "opt_items")?;
+    let n: i64 = env
+        .client()
+        .await?
+        .query_one(&format!("SELECT count(*) FROM {qopt}"), &[])
+        .await?
+        .get(0);
+    assert_eq!(n, 0);
+    env.fixture.cleanup().await
+}
+
+fn r2_mysql_probe_config() -> NodeConfig {
+    let local = PocDbConfig::from_env();
+    NodeConfig {
+        driver: DbDriver::Mysql55,
+        host: local.mysql_host.clone(),
+        port: local.mysql_port,
+        database: local.mysql_database.clone(),
+        username: "root".into(),
+        password: Some(SecretString::new(local.mysql_root_password.clone())),
+        password_env: None,
+        schema: None,
+        timezone: Some("+00:00".into()),
+        charset: Some("utf8mb4".into()),
+        pool: PoolConfig::default(),
+        tls: TlsConfig::default(),
+        timeouts: TimeoutConfig::default(),
+        install_credentials: None,
+    }
+}
+
+/// M3: the row-state key used by inbound writes must be the `mapping_name` the B-track capture trigger
+/// registered for this exact relation in the live PG generation; otherwise the apply fails closed.
+#[tokio::test]
+async fn r2_m3_unbound_capture_mapping_fails_closed() -> Result<()> {
+    let env = r2_env("r2m3b", "pipe_r2m3b").await?;
+    env.seed_parent(73, "shared_base", 10, 1, 1).await?;
+    let policy = r2_policy(
+        ConflictDetectType::UseVersion,
+        ConflictResolveType::NodePriority,
+        R2_MYSQL,
+    );
+    let ev = make_bidi_event(
+        &env.scope,
+        R2_PG,
+        R2_PG_GEN,
+        61,
+        73,
+        "bound_v2",
+        20,
+        1,
+        2,
+        vec![1, 2],
+    )?;
+    let batch = r2_batch(
+        &env.scope,
+        vec![ev],
+        vec![mapping(
+            "parents",
+            single_pk(73),
+            parent_change(OpType::Update, 73, "bound_v2", 20),
+            vec![61],
+        )],
+        "parents",
+        policy,
+    )?;
+    let layout_q = quote_qualified_pg_table(&env.fixture.schema, "sync_pg_capture_layout")?;
+    // The capture trigger keys `parents` under another logical mapping name.
+    env.client()
+        .await?
+        .execute(
+            &format!(
+                "UPDATE {layout_q} SET mapping_name = 'parents_v2' WHERE mapping_name = 'parents'"
+            ),
+            &[],
+        )
+        .await?;
+    let unbound = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &batch, None)
+        .await;
+    assert!(
+        matches!(unbound, Err(SyncError::SchemaMismatch(_))),
+        "{unbound:?}"
+    );
+    assert_eq!(env.parent(73).await?, Some(("shared_base".into(), 10)));
+    assert!(
+        env.ledger().await?.is_empty(),
+        "rejected apply must not record ledger rows"
+    );
+
+    env.client()
+        .await?
+        .execute(
+            &format!(
+                "UPDATE {layout_q} SET mapping_name = 'parents' WHERE mapping_name = 'parents_v2'"
+            ),
+            &[],
+        )
+        .await?;
+    let bound = env
+        .applier
+        .apply_bidirectional_fenced(&env.ctx, &batch, None)
+        .await?;
+    assert_eq!(bound.ackable_event_ids(), &[61]);
+    assert_eq!(env.parent(73).await?, Some(("bound_v2".into(), 20)));
+    env.fixture.cleanup().await
+}
+
+/// M5: the default trait entry feeds LIVE measured clock evidence into timestamp policies. With a
+/// probe, an older MySQL write loses to a newer PG write under NewerWins; without one the same
+/// conflict fails closed to a Pending manual decision.
+#[tokio::test]
+async fn r2_m5_default_entry_newer_wins_uses_measured_clock() -> Result<()> {
+    let env = r2_env("r2m5", "pipe_r2m5").await?;
+    let qoutbox = quote_qualified_pg_table(&env.fixture.schema, OUTBOX_TABLE)?;
+    let qrow_state = quote_qualified_pg_table(&env.fixture.schema, ROW_STATE_TABLE)?;
+    let newer_wins = r2_policy(
+        ConflictDetectType::UseTimestamp,
+        ConflictResolveType::NewerWins,
+        R2_MYSQL,
+    );
+    // Two keys, each with a fresh LOCAL PG write (local_version = PG outbox id stamped NOW()).
+    for id in [74_i64, 75] {
+        env.seed_parent(id, "pg_newer_local", 1, 1, 1).await?;
+        let client = env.client().await?;
+        let outbox_id: i64 = client
+            .query_one(
+                &format!(
+                    "INSERT INTO {qoutbox} (\"table_name\", \"op_type\", \"capture_generation\", \"created_at\")
+                     VALUES ('parents', 'U', $1::text::numeric(20,0), NOW()) RETURNING \"id\""
+                ),
+                &[&R2_PG_GEN.to_string()],
+            )
+            .await?
+            .get(0);
+        client
+            .execute(
+                &format!(
+                    "UPDATE {qrow_state} SET \"local_version\" = $1
+                     WHERE \"pipeline_id\" = $2 AND \"key_payload\" = $3"
+                ),
+                &[
+                    &outbox_id,
+                    &env.pipeline_id,
+                    &single_pk(id).encode()?.as_slice(),
+                ],
+            )
+            .await?;
+    }
+    let older_mysql = |eid: u64, id: i64| -> Result<BidirectionalApplyBatch> {
+        let mut ev = make_bidi_event(
+            &env.scope,
+            R2_PG,
+            R2_PG_GEN,
+            eid,
+            id,
+            "mysql_older",
+            2,
+            1,
+            2,
+            vec![1, 2],
+        )?;
+        ev.created_at = Utc::now() - ChronoDuration::seconds(30);
+        r2_batch(
+            &env.scope,
+            vec![ev],
+            vec![mapping(
+                "parents",
+                single_pk(id),
+                parent_change(OpType::Update, id, "mysql_older", 2),
+                vec![eid],
+            )],
+            "parents",
+            newer_wins.clone(),
+        )
+    };
+
+    // No clock probe configured: timestamps are not comparable -> Pending manual, nothing written.
+    let no_clock = env
+        .applier
+        .apply_bidirectional_batch(&env.ctx, &older_mysql(71, 74)?)
+        .await;
+    assert!(
+        matches!(no_clock, Err(SyncError::ConflictPending(_))),
+        "{no_clock:?}"
+    );
+    assert_eq!(
+        env.audit_state(71).await?,
+        vec![("Pending".into(), "ConcurrentUpdate".into())]
+    );
+
+    // Measured clock evidence through the default entry: PG's newer write wins.
+    let probed = env
+        .fixture
+        .build_applier(env.pipeline_id, R2_PG, R2_HOLDER)
+        .await?
+        .with_peer_clock_probe(r2_mysql_probe_config())?;
+    let evidence = probed
+        .peer_clock_evidence()
+        .await?
+        .context("measured clock evidence")?;
+    assert!(evidence.observed_skew_ms <= 1_000, "{evidence:?}");
+    let with_clock = probed
+        .apply_bidirectional_batch(&env.ctx, &older_mysql(72, 75)?)
+        .await;
+    assert!(
+        matches!(with_clock, Err(SyncError::ConflictPending(_))),
+        "{with_clock:?}"
+    );
+    let states = env.audit_state(72).await?;
+    assert_eq!(states.len(), 1);
+    assert_eq!(
+        states[0].0, "Repairing",
+        "NewerWins must resolve with measured clock: {states:?}"
+    );
+    assert_eq!(env.parent(75).await?, Some(("pg_newer_local".into(), 1)));
+    env.fixture.cleanup().await
+}
+
+/// M1: MySQL -> PG target dedup cleanup is proven by the LIVE MySQL source (ACKed, past retention,
+/// below the `MAX(id)` sentinel, active generation) instead of a caller-built `AckedEvents`, and a
+/// held PG ledger row refuses the cleanup.
+#[tokio::test]
+async fn r2_m1_mysql_source_proof_gates_target_dedup_purge() -> Result<()> {
+    let env = r2_env("r2m1", "pipe_r2m1").await?;
+    let ctx = env.ctx.apply_context().clone();
+    let qapplied = quote_qualified_pg_table(&env.fixture.schema, APPLIED_EVENTS_TABLE)?;
+    for (eid, ready) in [(1_i64, 1_i16), (2, 1), (3, 1), (4, 0), (5, 1)] {
+        env.client()
+            .await?
+            .execute(
+                &format!(
+                    "INSERT INTO {qapplied} (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\",
+                        \"table_name\", \"write_committed\", \"ack_ready\")
+                     VALUES ($1, $2, $3::text::numeric, $4::bigint::numeric, 'parents', TRUE, $5)"
+                ),
+                &[&env.pipeline_id, &R2_MYSQL, &R2_MYSQL_GEN.to_string(), &eid, &ready],
+            )
+            .await?;
+    }
+
+    let token = unique_token()?;
+    let db = format!("bifrost_m3_r2m1_{token}");
+    let local = PocDbConfig::from_env();
+    let root = local.mysql_root_pool();
+    let outcome: Result<()> = async {
+        let mut mc = root.get_conn().await?;
+        mc.query_drop(format!("CREATE DATABASE `{db}`")).await?;
+        for stmt in MySql55Dialect.create_bidirectional_system_tables_sql(&db)? {
+            mc.query_drop(stmt).await?;
+        }
+        mc.query_drop(format!(
+            "INSERT INTO `{db}`.`sync_outbox_meta` (`id`, `source_generation`, `high_water_mark`) VALUES (1, {R2_MYSQL_GEN}, 0)"
+        ))
+        .await?;
+        // 1: ACKed 10 days ago; 2: still pending; 3: ACKed 1 day ago; 4: ACKed 10 days ago (PG still
+        // holds it); 5: ACKed 10 days ago; 6: newest row = sentinel.
+        for (id, status, acked_days) in [(1, 1, Some(10)), (2, 0, None), (3, 1, Some(1)), (4, 1, Some(10)), (5, 1, Some(10)), (6, 1, Some(10))] {
+            let acked = acked_days.map_or("NULL".to_owned(), |d| format!("DATE_SUB(NOW(), INTERVAL {d} DAY)"));
+            mc.query_drop(format!(
+                "INSERT INTO `{db}`.`sync_outbox` (`id`, `table_name`, `op_type`, `status`, `created_at`, `next_attempt_at`, `acked_at`)
+                 VALUES ({id}, 'parents', 'U', {status}, NOW(), NOW(), {acked})"
+            ))
+            .await?;
+        }
+        mc.query_drop(format!("USE `{db}`")).await?;
+        let mut cfg = r2_mysql_probe_config();
+        cfg.database = db.clone();
+        let expected = MySqlEndpointIdentity::inspect_live(&cfg, &db, R2_MYSQL).await?;
+        let purge = |ids: Vec<u64>| AckedEvents::new(ctx.clone(), 7, ids);
+
+        for (ids, why) in [
+            (vec![1, 2], "event 2 is not ACKed on the MySQL source"),
+            (vec![3], "event 3 is within the retention window"),
+            (vec![6], "event 6 is the MAX(id) sentinel"),
+            (vec![4], "event 4 is still held (ack_ready = 0) on PG"),
+        ] {
+            let res = env
+                .applier
+                .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &purge(ids)?)
+                .await;
+            ensure!(matches!(res, Err(SyncError::ConflictPending(_))), "{why}: {res:?}");
+        }
+        ensure!(
+            env.ledger().await?.len() == 5,
+            "refused cleanups must keep every PG dedup row"
+        );
+        // The unverified trait entry stays closed.
+        ensure!(matches!(
+            env.applier.purge_applied(&ctx, &purge(vec![1])?).await,
+            Err(SyncError::UnsupportedOperation(_))
+        ));
+
+        let cleaned = env
+            .applier
+            .purge_applied_with_mysql_source(&ctx, &mut mc, &cfg, &expected, None, &purge(vec![1, 5])?)
+            .await?;
+        ensure!(cleaned.acked().event_ids() == [1, 5]);
+        ensure!(env.ledger().await?.iter().map(|(id, _)| *id).collect::<Vec<_>>() == vec![2, 3, 4]);
+        Ok(())
+    }
+    .await;
+    {
+        let mut mc = root.get_conn().await?;
+        mc.query_drop(format!("DROP DATABASE IF EXISTS `{db}`"))
+            .await?;
+    }
+    root.disconnect().await?;
+    outcome?;
+    env.fixture.cleanup().await
 }

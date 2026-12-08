@@ -92,8 +92,17 @@ impl PostgresSystemSchema {
                     \"event_id\" NUMERIC(20, 0) NOT NULL CHECK (\"event_id\" > 0 AND \"event_id\" <= {U64_MAX_STR}),
                     \"table_name\" TEXT NOT NULL,
                     \"applied_at\" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    \"ack_ready\" SMALLINT NOT NULL DEFAULT 0 CHECK (\"ack_ready\" IN (0, 1)),
+                    \"resolution_id\" BYTEA NULL CHECK (\"resolution_id\" IS NULL OR octet_length(\"resolution_id\") = 32),
+                    \"write_committed\" BOOLEAN NOT NULL DEFAULT FALSE,
+                    CHECK (\"ack_ready\" = 0 OR \"write_committed\"),
                     PRIMARY KEY (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"event_id\")
                 )"
+            ),
+            // Cross-track ACK-readiness ledger index (`ack_ready = 0` holds cap the high watermark).
+            format!(
+                "CREATE INDEX IF NOT EXISTS \"idx_sync_applied_events_ack_ready\"
+                    ON {applied} (\"pipeline_id\", \"source_node_id\", \"source_generation\", \"ack_ready\", \"event_id\")"
             ),
             // 2. Per-direction persistent watermark + monotonic lease_epoch / fence state.
             format!(
@@ -243,7 +252,7 @@ impl PostgresSystemSchema {
     /// `sync_dead_letter`, `sync_bootstrap_state`) for `DdlDialect::create_system_tables_sql`.
     pub fn one_way_target_tables_sql(&self, schema_name: &str) -> SyncResult<Vec<String>> {
         let all = self.all_system_tables_sql(schema_name)?;
-        Ok(all.into_iter().take(5).collect())
+        Ok(all.into_iter().take(6).collect())
     }
 }
 
@@ -348,6 +357,9 @@ const EXPECTED_SYSTEM_TABLES: &[ExpectedSystemTable] = &[
             col("event_id", "numeric(20,0)", true),
             col("table_name", "text", true),
             col("applied_at", "timestamp with time zone", true),
+            col("ack_ready", "smallint", true),
+            col("resolution_id", "bytea", false),
+            col("write_committed", "boolean", true),
         ],
         primary_key: &[
             "pipeline_id",

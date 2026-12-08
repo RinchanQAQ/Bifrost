@@ -971,6 +971,7 @@ impl GuardedApplyTxn {
             None => {
                 state.writes.push(EventWrites {
                     verified: GuardedVerifiedEvent {
+                        previously_applied: false,
                         event: verified.clone(),
                         target_table: mapping.qualified_target.clone(),
                         mapping_fingerprint: mapping.fingerprint,
@@ -1294,6 +1295,7 @@ mod tests {
         };
         let entry = |deleted_old, wrote_new| EventWrites {
             verified: GuardedVerifiedEvent {
+                previously_applied: false,
                 event: event.clone(),
                 target_table: "tgt.peer_items".into(),
                 mapping_fingerprint: MappingFingerprint([0; 32]),
