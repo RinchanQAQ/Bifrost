@@ -13,6 +13,7 @@ use crate::core::errors::{SyncError, SyncResult};
 use crate::core::models::EventScope;
 use crate::core::traits::DdlDialect;
 
+use super::acker::mysql_identifier_eq;
 use super::dialect::{MySql55Dialect, PIPELINE_STATE_TABLE};
 use super::{MySql55Connector, run};
 
@@ -746,34 +747,130 @@ impl MySql55TargetSchemaManager {
     }
 }
 
+/// Resolves `(schema, table_name)` from `INFORMATION_SCHEMA.TABLES` using the server's live
+/// `@@lower_case_table_names` rule (review m1). Returns `Ok(None)` when no matching table exists,
+/// or fails closed on ambiguous matches or unsupported `lower_case_table_names`.
+pub(crate) async fn lookup_table_with_lctn(
+    conn: &mut Conn,
+    deadline: Duration,
+    schema: &str,
+    table_name: &str,
+) -> SyncResult<Option<(String, String, Option<String>, String)>> {
+    let lctn: u64 = run(
+        deadline,
+        "read MySQL lower_case_table_names",
+        conn.query_first("SELECT @@lower_case_table_names"),
+    )
+    .await?
+    .ok_or_else(|| {
+        SyncError::SchemaMismatch("MySQL did not report @@lower_case_table_names".into())
+    })?;
+    let candidates: Vec<(String, String, Option<String>, String)> = run(
+        deadline,
+        "resolve MySQL table in information_schema.TABLES",
+        conn.exec(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_TYPE \
+             FROM information_schema.TABLES \
+             WHERE LOWER(TABLE_SCHEMA) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)",
+            (schema, table_name),
+        ),
+    )
+    .await?;
+    let mut matched = Vec::new();
+    for (stored_schema, stored_table, engine, table_type) in candidates {
+        if mysql_identifier_eq(&stored_schema, schema, lctn)?
+            && mysql_identifier_eq(&stored_table, table_name, lctn)?
+        {
+            matched.push((stored_schema, stored_table, engine, table_type));
+        }
+    }
+    match matched.len() {
+        0 => Ok(None),
+        1 => Ok(matched.into_iter().next()),
+        n => Err(SyncError::SchemaMismatch(format!(
+            "ambiguous MySQL table `{schema}`.`{table_name}` under lower_case_table_names={lctn} ({n} matches)"
+        ))),
+    }
+}
+
+/// Verifies `SELECT DATABASE()` matches `configured_db` under `@@lower_case_table_names` and
+/// returns `(live_database, server_id)` inside the active transaction (review B6 & m1).
+pub(crate) async fn verify_live_database_and_server_id(
+    conn: &mut Conn,
+    deadline: Duration,
+    configured_db: &str,
+) -> SyncResult<(String, u64)> {
+    let row: Option<(Option<String>, u64, u64)> = run(
+        deadline,
+        "verify live MySQL DATABASE(), server_id, and lower_case_table_names",
+        conn.query_first(
+            "SELECT DATABASE(), CAST(@@GLOBAL.server_id AS UNSIGNED), @@lower_case_table_names",
+        ),
+    )
+    .await?;
+    let (live_db_opt, server_id, lctn) = row.ok_or_else(|| {
+        SyncError::LeaseLost("MySQL failed to report live database and server_id".into())
+    })?;
+    let live_db = live_db_opt
+        .ok_or_else(|| SyncError::LeaseLost("MySQL connection has no active DATABASE()".into()))?;
+    if !mysql_identifier_eq(&live_db, configured_db, lctn)? {
+        return Err(SyncError::LeaseLost(format!(
+            "MySQL live DATABASE() {live_db:?} does not match configured database {configured_db:?} (lower_case_table_names={lctn})"
+        )));
+    }
+    Ok((live_db, server_id))
+}
+
+/// Acquires transaction-scoped shared metadata locks (MDL) on every participating table FIRST
+/// via `SELECT 1 FROM {qualified} WHERE 1 = 0`, and ONLY THEN verifies every table is an InnoDB
+/// `BASE TABLE` (review B2). Because the MDL is held until COMMIT/ROLLBACK on the same connection,
+/// concurrent `ALTER TABLE ... ENGINE=MyISAM` is blocked for the transaction's lifetime, and any
+/// prior engine drift fails closed before the first write DML.
+pub(crate) async fn acquire_mdl_and_verify_innodb_tables(
+    conn: &mut Conn,
+    deadline: Duration,
+    tables: &[(&str, &str)],
+) -> SyncResult<()> {
+    // Deduplicate while preserving deterministic order to avoid self-deadlock on MDL order.
+    let mut ordered: std::collections::BTreeSet<(&str, &str)> = std::collections::BTreeSet::new();
+    for &(schema, table) in tables {
+        ordered.insert((schema, table));
+    }
+    // Phase 1: Acquire shared MDL on every table inside the active transaction.
+    for &(schema, table) in &ordered {
+        let qualified = MySql55Dialect.qualified_name(schema, table)?;
+        let _: Option<u8> = run(
+            deadline,
+            "acquire transaction MDL on MySQL table",
+            conn.query_first(format!("SELECT 1 FROM {qualified} WHERE 1 = 0")),
+        )
+        .await?;
+    }
+    // Phase 2: While holding MDL, verify every table is an InnoDB BASE TABLE.
+    for &(schema, table) in &ordered {
+        verify_innodb_table_on_conn(conn, deadline, schema, table).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn verify_innodb_table_on_conn(
     conn: &mut Conn,
     deadline: Duration,
     schema: &str,
     table_name: &str,
 ) -> SyncResult<()> {
-    let row: Option<(Option<String>, String)> = run(
-        deadline,
-        "verify MySQL target system table engine",
-        conn.exec_first(
-            "SELECT ENGINE, TABLE_TYPE FROM information_schema.TABLES \
-             WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?",
-            (schema, table_name),
-        ),
-    )
-    .await?;
-    match row {
-        Some((Some(engine), table_type))
+    match lookup_table_with_lctn(conn, deadline, schema, table_name).await? {
+        Some((_, _, Some(engine), table_type))
             if engine.eq_ignore_ascii_case("InnoDB")
                 && table_type.eq_ignore_ascii_case("BASE TABLE") =>
         {
             Ok(())
         }
-        Some((engine, table_type)) => Err(SyncError::SchemaMismatch(format!(
-            "MySQL target system table `{schema}`.`{table_name}` must be an InnoDB BASE TABLE, got engine={engine:?}, type={table_type:?}"
+        Some((_, _, engine, table_type)) => Err(SyncError::SchemaMismatch(format!(
+            "MySQL table `{schema}`.`{table_name}` must be an InnoDB BASE TABLE, got engine={engine:?}, type={table_type:?}"
         ))),
         None => Err(SyncError::SchemaMismatch(format!(
-            "missing MySQL target system table `{schema}`.`{table_name}`"
+            "missing MySQL table `{schema}`.`{table_name}`"
         ))),
     }
 }
@@ -787,9 +884,26 @@ pub(crate) async fn verify_target_system_tables_on_conn(
     MySql55Dialect.quote_identifier(schema)?;
 
     for spec in EXPECTED_TABLES {
-        verify_innodb_table_on_conn(conn, deadline, schema, spec.name).await?;
+        let Some((stored_schema, stored_table, engine, table_type)) =
+            lookup_table_with_lctn(conn, deadline, schema, spec.name).await?
+        else {
+            return Err(SyncError::SchemaMismatch(format!(
+                "missing MySQL target system table `{schema}`.`{}`",
+                spec.name
+            )));
+        };
+        if !engine
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("InnoDB"))
+            || !table_type.eq_ignore_ascii_case("BASE TABLE")
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "MySQL target system table `{schema}`.`{}` must be an InnoDB BASE TABLE, got engine={engine:?}, type={table_type:?}",
+                spec.name
+            )));
+        }
 
-        // Read all columns of this table from INFORMATION_SCHEMA.COLUMNS.
+        // Read all columns using the resolved stored (TABLE_SCHEMA, TABLE_NAME).
         let col_rows: Vec<(String, String, String, String)> = run(
             deadline,
             "inspect MySQL target system table columns",
@@ -798,7 +912,7 @@ pub(crate) async fn verify_target_system_tables_on_conn(
                  FROM information_schema.COLUMNS \
                  WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
                  ORDER BY ORDINAL_POSITION",
-                (schema, spec.name),
+                (&stored_schema, &stored_table),
             ),
         )
         .await?;
@@ -843,7 +957,7 @@ pub(crate) async fn verify_target_system_tables_on_conn(
             }
         }
 
-        // Verify PRIMARY KEY columns and exact order.
+        // Verify PRIMARY KEY columns and exact order using resolved stored identifiers.
         let pk_rows: Vec<(u32, String)> = run(
             deadline,
             "inspect MySQL target system table primary key",
@@ -853,7 +967,7 @@ pub(crate) async fn verify_target_system_tables_on_conn(
                  WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? \
                    AND INDEX_NAME = 'PRIMARY' \
                  ORDER BY SEQ_IN_INDEX",
-                (schema, spec.name),
+                (&stored_schema, &stored_table),
             ),
         )
         .await?;

@@ -7,30 +7,35 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use bifrost::config::{DbDriver, NodeConfig, SecretString, TlsMode};
+use bifrost::config::{
+    DbDriver, InstallCredentialsConfig, NodeConfig, PayloadConfig, SecretString, SyncConfig,
+    SyncMode, TlsMode,
+};
 use bifrost::connectors::mysql55::{
-    MySql55Connector,
+    CapturePools, MySql55Connector,
     applier::{
         ApplierFault, BidirectionalApplyOptions, MySql55TargetApplier, MySqlTargetTableSpec,
-        compute_resolution_id, compute_topological_order, read_target_row_version,
-        seed_target_row_version,
+        PgCommittedConflictProof, PgRepairRowExpectation, compute_resolution_id,
+        compute_topological_order, primary_key_move_repair_images, read_target_row_version,
     },
     apply_guard::{
         GuardedApplyTxn, GuardedTargetMapping, GuardedWrite, ResolvedExternalColumns,
         build_non_key_columns_from_row_payload,
     },
+    dialect::{MySql55Dialect, MySql55RowLayout},
+    metadata::BidirectionalPreflightOptions,
     target_schema::{
-        APPLIED_EVENTS_TABLE, CONFLICT_HANDOFF_TABLE, MySql55TargetSchemaManager,
-        TARGET_PIPELINE_STATE_TABLE, TargetRowVersionRecord,
+        APPLIED_EVENTS_TABLE, CONFLICT_HANDOFF_TABLE, ConflictHandoffRecord,
+        MySql55TargetSchemaManager, TARGET_PIPELINE_STATE_TABLE,
     },
+    trigger::{BidirectionalCapture, TriggerManager},
 };
 use bifrost::core::conflict::{
-    AuditKey, ClockEvidence, ConflictAuditKey, ConflictAuditRecord, ConflictAuditState,
-    ConflictDetectType, ConflictPolicy, ConflictResolution, ConflictResolveType, ConflictType,
+    AuditKey, ClockEvidence, ConflictDetectType, ConflictPolicy, ConflictResolveType,
     EventCausality, KeyVersionEvidence, NodePriority, PeerImageEvidence, RowVersion,
 };
 use bifrost::core::errors::SyncError;
-use bifrost::core::metadata::MappingFingerprint;
+use bifrost::core::metadata::{MappingFingerprint, MysqlPayloadBudget, PrimaryKeyGeneration};
 use bifrost::core::models::{
     AckedEvents, AffectedKey, ApplyBatch, ApplyContext, BidirectionalApplyBatch,
     BidirectionalApplyContext, ChangeRow, EventChangeMapping, EventScope, LeaseEpoch, OpType,
@@ -39,7 +44,7 @@ use bifrost::core::models::{
 use bifrost::core::row_payload::{
     RowColumn, RowColumnValue, RowPayload, RowPayloadLimits, RowTypeTag,
 };
-use bifrost::core::traits::{DbConnector, TargetApplier};
+use bifrost::core::traits::{DbConnector, DdlDialect, TargetApplier};
 use bifrost::poc::PocDbConfig;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use indexmap::IndexMap;
@@ -52,6 +57,7 @@ struct IsolatedMySqlDb {
     admin_opts: mysql_async::Opts,
     db_name: String,
     node_config: NodeConfig,
+    writer_name: Option<String>,
 }
 
 impl IsolatedMySqlDb {
@@ -105,6 +111,7 @@ timezone = \"+00:00\"",
             admin_opts,
             db_name,
             node_config,
+            writer_name: None,
         })
     }
 
@@ -112,6 +119,114 @@ timezone = \"+00:00\"",
         let conn = MySql55Connector::new(self.node_config.clone())?;
         conn.connect().await?;
         Ok(conn)
+    }
+
+    async fn capture(
+        &mut self,
+        table_name: &str,
+        columns: &[&str],
+        pipeline: &str,
+        generation: u64,
+    ) -> Result<(MySql55Connector, MySqlTargetTableSpec, MappingFingerprint)> {
+        let suffix = self
+            .db_name
+            .rsplit('_')
+            .next()
+            .context("missing fixture suffix")?;
+        let writer_name = format!("m3c{suffix}");
+        let mut install = self.connector().await?.installation_conn().await?;
+        let writer_password = format!("{writer_name}_fixture");
+        install
+            .query_drop(format!(
+                "CREATE USER '{writer_name}'@'%' IDENTIFIED BY '{writer_password}'",
+            ))
+            .await?;
+        self.writer_name = Some(writer_name.clone());
+        install
+            .query_drop(format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON {}.* TO '{writer_name}'@'%'",
+                MySql55Dialect.quote_identifier(&self.db_name)?,
+            ))
+            .await?;
+        let mut writer_cfg = self.node_config.clone();
+        writer_cfg.username = writer_name.clone();
+        writer_cfg.password = Some(SecretString::new(writer_password));
+        writer_cfg.install_credentials = Some(InstallCredentialsConfig {
+            username: "root".into(),
+            password: self.node_config.password.clone(),
+            password_env: None,
+        });
+        let writer = MySql55Connector::new(writer_cfg)?;
+        writer.connect().await?;
+        for ddl in MySql55Dialect.create_bidirectional_system_tables_sql(&self.db_name)? {
+            install.query_drop(ddl).await?;
+        }
+        install
+            .exec_drop(
+                "UPDATE sync_outbox_meta SET source_generation = ? WHERE id = 1",
+                (generation,),
+            )
+            .await?;
+        install.disconnect().await?;
+        let (mapping, _) = GuardedTargetMapping::inspect_ordered(
+            &writer.metadata(),
+            table_name,
+            &self.db_name,
+            table_name,
+            columns.iter().map(|column| (*column).to_owned()).collect(),
+        )
+        .await?;
+        let fingerprint = mapping.fingerprint();
+        let mut config = SyncConfig::load_from_str(include_str!("../config.example.toml"))?;
+        config.pipeline.id = pipeline.into();
+        config.pipeline.mode = SyncMode::Bidirectional;
+        config.pipeline.acknowledge_shared_pk_collision_risk = true;
+        let payload = PayloadConfig::default();
+        config.payload = payload.clone();
+        let budget = writer
+            .metadata()
+            .check_bidirectional_preflight_with_side_effects(
+                &config,
+                mapping.target(),
+                &PrimaryKeyGeneration {
+                    generated_columns: Vec::new(),
+                },
+                MysqlPayloadBudget {
+                    encoded_row_bytes: 4096,
+                    trigger_intermediate_bytes: 4096,
+                    outbox_packet_bytes: 8192,
+                    external_read_packet_bytes: None,
+                    target_write_packet_bytes: 4096,
+                },
+                BidirectionalPreflightOptions {
+                    outbox_schema: &self.db_name,
+                    allowed_side_effect_tables: &Default::default(),
+                    allowed_routines: &Default::default(),
+                    write_connector: None,
+                    source_generation: None,
+                },
+            )
+            .await?;
+        let layout =
+            MySql55RowLayout::new(mapping.target(), columns, fingerprint, payload, budget)?;
+        let installed = TriggerManager::new(&self.db_name)?
+            .with_bidirectional_capture(BidirectionalCapture {
+                layout,
+                peer_node_id: "pg".into(),
+                apply_username: writer_name,
+                pools: CapturePools::new(&writer, &writer),
+            })
+            .install_capture(
+                mapping.target(),
+                &EventScope {
+                    pipeline_id: pipeline.into(),
+                    source_node_id: "mysql".into(),
+                    source_generation: generation,
+                },
+            )
+            .await?;
+        let spec = MySqlTargetTableSpec::from_installed_capture(mapping, installed, vec![])?;
+        Ok((writer, spec, fingerprint))
     }
 
     async fn exec_ddl(&self, sql: &str) -> Result<()> {
@@ -129,6 +244,11 @@ timezone = \"+00:00\"",
         admin
             .query_drop(format!("DROP DATABASE IF EXISTS `{}`", self.db_name))
             .await?;
+        if let Some(writer) = self.writer_name {
+            admin
+                .query_drop(format!("DROP USER '{writer}'@'%'"))
+                .await?;
+        }
         admin.disconnect().await?;
         Ok(())
     }
@@ -253,6 +373,19 @@ async fn target_system_tables_idempotent_install_and_fail_closed_drift() -> Resu
 
         // Idempotent installation twice.
         mgr.ensure_system_tables().await?;
+        let mut conn = connector.get_conn().await?;
+        let identifier_mode: u64 = conn.query_first("SELECT @@lower_case_table_names")
+            .await?.context("missing MySQL identifier mode")?;
+        drop(conn);
+        let alternate_schema = db.db_name.to_ascii_uppercase();
+        let alternate = MySql55TargetSchemaManager::new(connector.clone(), &alternate_schema)?;
+        let observed = alternate.verify_system_tables().await;
+        if identifier_mode == 0 {
+            ensure!(matches!(observed, Err(SyncError::SchemaMismatch(_))));
+        } else {
+            observed?;
+        }
+
         mgr.ensure_system_tables().await?;
         mgr.verify_system_tables().await?;
 
@@ -333,7 +466,7 @@ async fn target_system_tables_idempotent_install_and_fail_closed_drift() -> Resu
 
 #[tokio::test]
 async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppression() -> Result<()> {
-    let db = IsolatedMySqlDb::create("idemp").await?;
+    let mut db = IsolatedMySqlDb::create("idemp").await?;
     let test_res = async {
         db.exec_ddl(
             "CREATE TABLE items (
@@ -343,46 +476,17 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
         )
         .await?;
-        db.exec_ddl(
-            "CREATE TABLE local_capture_log (
-                seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                item_id BIGINT NOT NULL,
-                op CHAR(1) NOT NULL,
-                origin VARCHAR(64) NULL
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-        )
-        .await?;
-        // Local business trigger that suppresses when @bifrost_applying = 1.
-        db.exec_ddl(
-            "CREATE TRIGGER trg_items_ai AFTER INSERT ON items FOR EACH ROW
-             BEGIN
-                IF COALESCE(@bifrost_applying, 0) = 0 THEN
-                    INSERT INTO local_capture_log (item_id, op, origin)
-                    VALUES (NEW.id, 'I', @bifrost_origin_node);
-                END IF;
-             END",
-        )
-        .await?;
-        db.exec_ddl(
-            "CREATE TRIGGER trg_items_au AFTER UPDATE ON items FOR EACH ROW
-             BEGIN
-                IF COALESCE(@bifrost_applying, 0) = 0 THEN
-                    INSERT INTO local_capture_log (item_id, op, origin)
-                    VALUES (NEW.id, 'U', @bifrost_origin_node);
-                END IF;
-             END",
-        )
-        .await?;
-
-        let connector = db.connector().await?;
-        let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
+        let admin = db.connector().await?;
+        let mgr = MySql55TargetSchemaManager::new(admin.clone(), &db.db_name)?;
         mgr.ensure_system_tables().await?;
-
-        let fp = MappingFingerprint([0x11; 32]);
-        let inspector = connector.metadata();
-        let mapping =
-            GuardedTargetMapping::inspect(&inspector, "items", &db.db_name, "items", fp).await?;
-        let spec = MySqlTargetTableSpec::new(mapping, vec!["id".into(), "val".into()], vec![])?;
+        let (connector, spec, fp) = db.capture("items", &["id", "val"], "pipe-bi", 2).await?;
+        let wrong_writer = MySql55TargetApplier::new(
+            admin.clone(),
+            &db.db_name,
+            "mysql",
+            "holder-a",
+            vec![spec.clone()],
+        )?;
         let applier = MySql55TargetApplier::new(
             connector.clone(),
             &db.db_name,
@@ -517,7 +621,7 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
                 .await
                 .is_err()
         );
-        let mut check_conn = connector.get_conn().await?;
+        let mut check_conn = admin.get_conn().await?;
         let count_after_rb: Option<u64> =
             check_conn.query_first("SELECT COUNT(*) FROM items").await?;
         ensure!(count_after_rb == Some(0));
@@ -537,9 +641,26 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
         ensure!(receipt.ack_ready_event_ids() == [10, 20]);
         ensure!(receipt.committed_events().is_guarded());
 
-        // Loop suppression proof: local_capture_log must have 0 rows!
+        let rejected_batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![make_ins_event(21, 21, "wrong writer", Some("pg"))],
+            vec![dummy_change("items", OpType::Insert, 21, vec![21])],
+            policies.clone(),
+        );
+        ensure!(matches!(
+            wrong_writer
+                .apply_bidirectional_batch_detailed(
+                    &bidi_ctx,
+                    &rejected_batch,
+                    &BidirectionalApplyOptions::default()
+                )
+                .await,
+            Err(SyncError::LoopGuardViolation(_))
+        ));
+
+        // Loop suppression proof: sync_outbox must have 0 rows!
         let cap_count: Option<u64> = check_conn
-            .query_first("SELECT COUNT(*) FROM local_capture_log")
+            .query_first("SELECT COUNT(*) FROM sync_outbox")
             .await?;
         ensure!(
             cap_count == Some(0),
@@ -559,7 +680,7 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
             .query_drop("INSERT INTO items (id, val) VALUES (999, 'local_biz')")
             .await?;
         let cap_after_local: Option<u64> = check_conn
-            .query_first("SELECT COUNT(*) FROM local_capture_log WHERE item_id = 999")
+            .query_first("SELECT COUNT(*) FROM sync_outbox")
             .await?;
         ensure!(
             cap_after_local == Some(1),
@@ -671,7 +792,7 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
             &apply_ctx.scope,
             vec![make_ins_event(41, 6, "uncertain", Some("pg"))],
             vec![dummy_change("items", OpType::Insert, 6, vec![41])],
-            policies,
+            policies.clone(),
         );
         ensure!(matches!(
             applier
@@ -695,6 +816,283 @@ async fn fenced_idempotent_apply_dedup_gap02_gap03_watermark_and_loop_suppressio
         ensure!(recovered.deduplicated_event_ids == vec![41]);
         ensure!(recovered.ack_ready_receipt.unwrap().ack_ready_event_ids() == [41]);
 
+        let item_row = |id: i64, value: &str| {
+            make_row_payload(
+                fp,
+                vec![
+                    (
+                        RowTypeTag::I64,
+                        RowColumnValue::Inline(id.to_string().into_bytes()),
+                    ),
+                    (
+                        RowTypeTag::Text,
+                        RowColumnValue::Inline(value.as_bytes().to_vec()),
+                    ),
+                ],
+            )
+        };
+        let change_event = |event_id,
+                            op,
+                            before: (i64, &str, u64),
+                            after: Option<(i64, &str)>|
+         -> Result<OutboxEvent> {
+            let (id, value, prior) = before;
+            let old = item_row(id, value);
+            let mut keys = vec![KeyVersionEvidence {
+                key: pk_i64(id),
+                baseline: BTreeMap::from([
+                    (
+                        "pg".into(),
+                        RowVersion {
+                            generation: 5,
+                            version: prior,
+                        },
+                    ),
+                    (
+                        "mysql".into(),
+                        RowVersion {
+                            generation: 2,
+                            version: 0,
+                        },
+                    ),
+                ]),
+                peer_image: Some(PeerImageEvidence {
+                    mapping_fingerprint: fp,
+                    image_digest: old.digest(RowPayloadLimits::UNBOUNDED)?,
+                    row: Some(old.clone()),
+                    absent_proof: None,
+                }),
+                new_version: event_id,
+            }];
+            if let Some((new_id, _)) = after
+                && new_id != id
+            {
+                keys.push(KeyVersionEvidence {
+                    key: pk_i64(new_id),
+                    baseline: BTreeMap::from([(
+                        "pg".into(),
+                        RowVersion {
+                            generation: 5,
+                            version: 0,
+                        },
+                    )]),
+                    peer_image: None,
+                    new_version: event_id,
+                });
+            }
+            Ok(OutboxEvent {
+                event_id,
+                source_generation: 5,
+                origin_node_id: Some("pg".into()),
+                table_name: "items".into(),
+                op_type: op,
+                old_pk: Some(pk_i64(id)),
+                new_pk: after.map(|(id, _)| pk_i64(id)),
+                old_row_payload: Some(old),
+                new_row_payload: after.map(|(id, value)| item_row(id, value)),
+                causality: Some(EventCausality {
+                    keys,
+                    changed_columns: vec![0, 1],
+                }),
+                created_at: Utc::now(),
+            })
+        };
+
+        let mut malformed = change_event(49, OpType::Update, (2, "beta", 20), Some((2, "bad")))?;
+        let evidence = &mut malformed.causality.as_mut().unwrap().keys[0];
+        evidence.baseline.clear();
+        evidence.peer_image = None;
+        let malformed = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![malformed],
+            vec![dummy_change("items", OpType::Update, 2, vec![49])],
+            policies.clone(),
+        );
+        ensure!(matches!(
+            applier
+                .apply_bidirectional_batch_detailed(&bidi_ctx, &malformed, &Default::default())
+                .await,
+            Err(SyncError::ConflictPending(_))
+        ));
+        let malformed_applied: Option<u64> = check_conn
+            .query_first("SELECT COUNT(*) FROM sync_applied_events WHERE event_id = 49")
+            .await?;
+        ensure!(malformed_applied == Some(0));
+
+        let outbox_before: Option<u64> = check_conn
+            .query_first("SELECT COUNT(*) FROM sync_outbox")
+            .await?;
+        let update = change_event(50, OpType::Update, (2, "beta", 20), Some((2, "new beta")))?;
+        let delete = change_event(51, OpType::Delete, (2, "new beta", 50), None)?;
+        let update_delete = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![update.clone(), delete.clone()],
+            vec![dummy_change("items", OpType::Delete, 2, vec![50, 51])],
+            policies.clone(),
+        );
+        let result = applier
+            .apply_bidirectional_batch_detailed(&bidi_ctx, &update_delete, &Default::default())
+            .await?;
+        ensure!(result.stats.deleted_rows == 1 && result.stats.upserted_rows == 0);
+        ensure!(result.ack_ready_receipt.unwrap().ack_ready_event_ids() == [50, 51]);
+
+        let insert = make_ins_event(52, 52, "transient", Some("pg"));
+        let remove = change_event(53, OpType::Delete, (52, "transient", 52), None)?;
+        let batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![insert, remove],
+            vec![dummy_change("items", OpType::Delete, 52, vec![52, 53])],
+            policies.clone(),
+        );
+        let result = applier
+            .apply_bidirectional_batch_detailed(&bidi_ctx, &batch, &Default::default())
+            .await?;
+        ensure!(result.stats.deleted_rows == 0 && result.stats.upserted_rows == 0);
+        ensure!(result.ack_ready_receipt.unwrap().ack_ready_event_ids() == [52, 53]);
+
+        let first_move = change_event(
+            54,
+            OpType::Update,
+            (3, "gamma", 30),
+            Some((54, "intermediate")),
+        )?;
+        let second_move = change_event(
+            55,
+            OpType::Update,
+            (54, "intermediate", 54),
+            Some((55, "final")),
+        )?;
+        let batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![first_move, second_move],
+            vec![
+                dummy_change("items", OpType::Delete, 3, vec![54]),
+                dummy_change("items", OpType::Delete, 54, vec![54, 55]),
+                dummy_change("items", OpType::Insert, 55, vec![55]),
+            ],
+            policies.clone(),
+        );
+        let result = applier
+            .apply_bidirectional_batch_detailed(&bidi_ctx, &batch, &Default::default())
+            .await?;
+        ensure!(result.stats.deleted_rows == 1 && result.stats.upserted_rows == 1);
+        ensure!(result.ack_ready_receipt.unwrap().ack_ready_event_ids() == [54, 55]);
+
+        let reinstall = make_ins_event(56, 2, "recreated", Some("pg"));
+        let batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![update, delete, reinstall],
+            vec![dummy_change("items", OpType::Insert, 2, vec![50, 51, 56])],
+            policies,
+        );
+        let result = applier
+            .apply_bidirectional_batch_detailed(&bidi_ctx, &batch, &Default::default())
+            .await?;
+        ensure!(
+            result.deduplicated_event_ids == [50, 51] && result.newly_applied_event_ids == [56]
+        );
+        ensure!(result.ack_ready_receipt.unwrap().ack_ready_event_ids() == [50, 51, 56]);
+
+        let rows: Vec<(i64, String)> = check_conn
+            .query("SELECT id, val FROM items WHERE id IN (2, 3, 52, 54, 55) ORDER BY id")
+            .await?;
+        ensure!(rows == vec![(2, "recreated".into()), (55, "final".into())]);
+        for id in [3, 52, 54] {
+            ensure!(
+                read_target_row_version(&connector, &db.db_name, "pipe-bi", "items", &pk_i64(id))
+                    .await?
+                    .context("missing coalesced key version")?
+                    .is_tombstone
+            );
+        }
+        let outbox_after: Option<u64> = check_conn
+            .query_first("SELECT COUNT(*) FROM sync_outbox")
+            .await?;
+        ensure!(outbox_after == outbox_before);
+        let ddl_batch = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![change_event(57, OpType::Update, (55, "final", 55), Some((55, "rollback")))?],
+            vec![dummy_change("items", OpType::Update, 55, vec![57])],
+            BTreeMap::from([("items".into(), default_policy("mysql"))]),
+        );
+        let mut ddl_conn = admin.get_conn().await?;
+        ddl_conn.query_drop("SET SESSION lock_wait_timeout = 1").await?;
+        let apply_options = BidirectionalApplyOptions::default();
+        let apply = applier.apply_bidirectional_batch_with_fault(
+            &bidi_ctx, &ddl_batch, &apply_options, Some(ApplierFault::PauseThenFailBeforeCommit),
+        );
+        let observe_ddl = async {
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                loop {
+                    let waiting: Option<bool> = ddl_conn.exec_first(
+                        "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST \
+                         WHERE USER = ? AND DB = ? AND INFO = 'SELECT SLEEP(3) AS bifrost_mdl_probe')",
+                        (db.writer_name.as_deref(), &db.db_name),
+                    ).await?;
+                    if waiting == Some(true) {
+                        return Ok::<_, mysql_async::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }).await.context("apply did not pause with pending business DML")??;
+            let altered = ddl_conn.query_drop(
+                "ALTER TABLE sync_target_row_versions ADD COLUMN mdl_probe INT NULL",
+            ).await;
+            ensure!(matches!(altered, Err(mysql_async::Error::Server(server)) if server.code == 1205),
+                "concurrent DDL must time out while the apply transaction holds MDL");
+            Ok::<_, anyhow::Error>(())
+        };
+        let (apply_result, ddl_result) = tokio::join!(apply, observe_ddl);
+        ddl_result.with_context(|| format!("apply result during DDL check: {apply_result:?}"))?;
+        ensure!(matches!(apply_result, Err(SyncError::TransactionError { .. })));
+        let row: Option<String> = check_conn.query_first("SELECT val FROM items WHERE id = 55").await?;
+        ensure!(row.as_deref() == Some("final"));
+        ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[57]).await?.is_empty());
+        drop(ddl_conn);
+
+        check_conn.query_drop("UPDATE items SET val = 'locally edited' WHERE id = 55").await?;
+        let old_key_drift = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![change_event(58, OpType::Update, (55, "final", 55), Some((58, "moved")))?],
+            vec![
+                dummy_change("items", OpType::Delete, 55, vec![58]),
+                dummy_change("items", OpType::Insert, 58, vec![58]),
+            ],
+            BTreeMap::from([("items".into(), default_policy("mysql"))]),
+        );
+        let result = applier.apply_bidirectional_batch_detailed(
+            &bidi_ctx, &old_key_drift, &Default::default(),
+        ).await?;
+        ensure!(result.ack_ready_receipt.is_none());
+        ensure!(result.pending_handoffs.len() == 1);
+        ensure!(result.pending_handoffs[0].conflict_type == "primary_key_change");
+        ensure!(result.pending_handoffs[0].handoff_state == "REPAIRING");
+        let [new_key, old_key] = primary_key_move_repair_images(&result.pending_handoffs[0])?;
+        ensure!(new_key.key == pk_i64(58) && new_key.row_payload.is_none());
+        ensure!(old_key.key == pk_i64(55));
+        let old_image = RowPayload::decode(&old_key.row_payload.context("missing old key image")?,
+            &fp, RowPayloadLimits::UNBOUNDED)?;
+        ensure!(old_image == item_row(55, "locally edited"));
+        let rows: Vec<(i64, String)> = check_conn.query(
+            "SELECT id, val FROM items WHERE id IN (55, 58) ORDER BY id",
+        ).await?;
+        ensure!(rows == vec![(55, "locally edited".into())]);
+
+
+        check_conn.query_drop("DELETE FROM items WHERE id = 4").await?;
+        let before_restore: Option<u64> = check_conn.query_first("SELECT COUNT(*) FROM sync_outbox").await?;
+        let restore = make_bidi_batch(
+            &apply_ctx.scope,
+            vec![change_event(59, OpType::Update, (4, "delta", 15), Some((4, "restored")))?],
+            vec![dummy_change("items", OpType::Update, 4, vec![59])],
+            BTreeMap::from([("items".into(), default_policy("pg"))]),
+        );
+        let result = applier.apply_bidirectional_batch_detailed(&bidi_ctx, &restore, &Default::default()).await?;
+        ensure!(result.stats.upserted_rows == 1 && result.ack_ready_receipt.is_none());
+        let restored: Option<String> = check_conn.query_first("SELECT val FROM items WHERE id = 4").await?;
+        ensure!(restored.as_deref() == Some("restored"));
+        let after_restore: Option<u64> = check_conn.query_first("SELECT COUNT(*) FROM sync_outbox").await?;
+        ensure!(after_restore == before_restore);
         drop(check_conn);
         connector.close().await?;
         Ok(())
@@ -744,7 +1142,6 @@ async fn topological_order_pk_move_and_secondary_unique_violation() -> Result<()
 
         let inspector = connector.metadata();
         let fp_p = MappingFingerprint([0x21; 32]);
-        let fp_c = MappingFingerprint([0x22; 32]);
         let fp_bad = MappingFingerprint([0x23; 32]);
 
         // Fail-closed: CASCADE FK table (outbound) AND its referenced parent (inbound) are both
@@ -768,19 +1165,26 @@ async fn topological_order_pk_move_and_secondary_unique_violation() -> Result<()
         // Drop the invalid cascading child table before testing valid RESTRICT parent/child topology.
         db.exec_ddl("DROP TABLE bad_cascade_children").await?;
 
-        let p_map =
-            GuardedTargetMapping::inspect(&inspector, "parents", &db.db_name, "parents", fp_p)
-                .await?;
-        let c_map =
-            GuardedTargetMapping::inspect(&inspector, "children", &db.db_name, "children", fp_c)
-                .await?;
-        let p_spec =
-            MySqlTargetTableSpec::new(p_map.clone(), vec!["id".into(), "code".into()], vec![])?;
-        let c_spec = MySqlTargetTableSpec::new(
-            c_map.clone(),
+        let (p_map, p_columns) = GuardedTargetMapping::inspect_ordered(
+            &inspector,
+            "parents",
+            &db.db_name,
+            "parents",
+            vec!["id".into(), "code".into()],
+        )
+        .await?;
+        let (c_map, c_columns) = GuardedTargetMapping::inspect_ordered(
+            &inspector,
+            "children",
+            &db.db_name,
+            "children",
             vec!["id".into(), "parent_id".into(), "label".into()],
-            vec!["parents".into()],
-        )?;
+        )
+        .await?;
+        let fp_p = p_map.fingerprint();
+        let fp_c = c_map.fingerprint();
+        let p_spec = MySqlTargetTableSpec::new(p_map.clone(), p_columns, vec![])?;
+        let c_spec = MySqlTargetTableSpec::new(c_map, c_columns, vec!["parents".into()])?;
 
         // Fail-closed: cyclic FK rejected.
         let cyclic_p = MySqlTargetTableSpec::new(
@@ -1197,7 +1601,8 @@ async fn topological_order_pk_move_and_secondary_unique_violation() -> Result<()
 /// supported types, NULL, raw binary (`0x00`, non-UTF-8), and verified external large columns.
 #[tokio::test]
 async fn full_business_columns_and_external_large_column_roundtrip() -> Result<()> {
-    let db = IsolatedMySqlDb::create("cols").await?;
+    let mut db = IsolatedMySqlDb::create("cols").await?;
+    db.node_config.timezone = Some("+08:00".into());
     let test_res = async {
         db.exec_ddl(
             "CREATE TABLE rich_rows (
@@ -1221,11 +1626,6 @@ async fn full_business_columns_and_external_large_column_roundtrip() -> Result<(
         let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
         mgr.ensure_system_tables().await?;
 
-        let fp = MappingFingerprint([0x55; 32]);
-        let inspector = connector.metadata();
-        let mapping =
-            GuardedTargetMapping::inspect(&inspector, "rich_rows", &db.db_name, "rich_rows", fp)
-                .await?;
         let mapped_cols: Vec<String> = vec![
             "id", "u_max", "active", "amount", "ratio", "note", "raw_bin", "big_doc", "d_val",
             "dt_val", "ts_val",
@@ -1233,6 +1633,15 @@ async fn full_business_columns_and_external_large_column_roundtrip() -> Result<(
         .into_iter()
         .map(String::from)
         .collect();
+        let (mapping, mapped_cols) = GuardedTargetMapping::inspect_ordered(
+            &connector.metadata(),
+            "rich_rows",
+            &db.db_name,
+            "rich_rows",
+            mapped_cols,
+        )
+        .await?;
+        let fp = mapping.fingerprint();
         let spec = MySqlTargetTableSpec::new(mapping.clone(), mapped_cols.clone(), vec![])?;
         let applier = MySql55TargetApplier::new(
             connector.clone(),
@@ -1382,6 +1791,42 @@ async fn full_business_columns_and_external_large_column_roundtrip() -> Result<(
             external_columns: BTreeMap::from([(500, good_ext.clone())]),
             ..Default::default()
         };
+        for table in [
+            "rich_rows",
+            "sync_target_row_versions",
+            "sync_conflict_handoff",
+        ] {
+            if table != "rich_rows" {
+                db.exec_ddl(&format!(
+                    "ALTER TABLE {table} CONVERT TO CHARACTER SET latin1"
+                ))
+                .await?;
+            }
+            db.exec_ddl(&format!("ALTER TABLE {table} ENGINE=MyISAM"))
+                .await?;
+            ensure!(
+                matches!(
+                    applier
+                        .apply_bidirectional_batch_detailed(&bidi_ctx, &batch, &ok_opts)
+                        .await,
+                    Err(SyncError::SchemaMismatch(_))
+                ),
+                "engine drift must fail closed for {table}"
+            );
+            let mut conn = connector.get_conn().await?;
+            let business: Option<u64> = conn.query_first("SELECT COUNT(*) FROM rich_rows").await?;
+            let applied: Option<u64> = conn
+                .query_first("SELECT COUNT(*) FROM sync_applied_events")
+                .await?;
+            ensure!(business == Some(0) && applied == Some(0));
+            drop(conn);
+            if table == "rich_rows" {
+                db.exec_ddl("ALTER TABLE rich_rows ENGINE=InnoDB").await?;
+            } else {
+                db.exec_ddl(&format!("DROP TABLE {table}")).await?;
+                mgr.ensure_system_tables().await?;
+            }
+        }
         let out = applier
             .apply_bidirectional_batch_detailed(&bidi_ctx, &batch, &ok_opts)
             .await?;
@@ -1513,6 +1958,34 @@ async fn full_business_columns_and_external_large_column_roundtrip() -> Result<(
     test_res
 }
 
+async fn persist_pg_audit(
+    tx: &tokio_postgres::Transaction<'_>,
+    schema: &str,
+    handoff: &ConflictHandoffRecord,
+) -> Result<()> {
+    tx.execute(
+        &format!(
+            "INSERT INTO \"{schema}\".sync_conflict_audit \
+             (pipeline_id, resolution_id, table_name, redacted_pk_id, source_node_id, \
+              source_generation, source_event_id, source_version, peer_node_id, peer_generation, \
+              peer_version, detect_type, resolve_type, conflict_type, resolution_outcome, \
+              winner_node_id, audit_state, repaired_node) \
+             VALUES ($1,$2,$3,$4,$5,$6::text::numeric,$7::text::numeric,$8::text::numeric, \
+                     'mysql',$9::text::numeric,$10::text::numeric,$11,$12,$13,$14,$15,'converged',$5) \
+             ON CONFLICT (pipeline_id, resolution_id) DO UPDATE SET audit_state = EXCLUDED.audit_state"
+        ),
+        &[
+            &handoff.pipeline_id, &handoff.resolution_id.as_slice(), &handoff.table_name,
+            &handoff.redacted_key_id.as_slice(), &handoff.source_node_id,
+            &handoff.source_generation.to_string(), &handoff.event_id.to_string(),
+            &handoff.peer_version.to_string(), &handoff.local_generation.to_string(),
+            &handoff.local_version.to_string(), &handoff.detect_type, &handoff.resolve_type,
+            &handoff.conflict_type, &handoff.resolution_outcome, &handoff.winner_node_id,
+        ],
+    ).await?;
+    Ok(())
+}
+
 /// M2.5 carry-over item (b) M4 + Cross-track Contract 1:
 /// MySQL commits conflict resolution with `ack_ready = 0`, process crashes (all in-memory state
 /// dropped), restarts from durable tables only, finishes peer repair + real PostgreSQL 18.7
@@ -1520,7 +1993,7 @@ async fn full_business_columns_and_external_large_column_roundtrip() -> Result<(
 /// passes the exact B-track `PgAcker` `ack_ready = 1` query.
 #[tokio::test]
 async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<()> {
-    let db = IsolatedMySqlDb::create("m4").await?;
+    let mut db = IsolatedMySqlDb::create("m4").await?;
     let local = PocDbConfig::from_env();
     let pg_schema = format!("{}_pg", db.db_name);
 
@@ -1529,7 +2002,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
         "host={} port={} dbname={} user={} password={}",
         local.pg_host, local.pg_port, local.pg_database, local.pg_user, local.pg_password
     );
-    let (pg_client, pg_conn) = tokio_postgres::connect(&pg_dsn, tokio_postgres::NoTls)
+    let (mut pg_client, pg_conn) = tokio_postgres::connect(&pg_dsn, tokio_postgres::NoTls)
         .await
         .context("connect to PostgreSQL 18.7 for unified conflict audit")?;
     let pg_task = tokio::spawn(async move {
@@ -1538,13 +2011,24 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
     pg_client
         .batch_execute(&format!(
             "CREATE SCHEMA \"{pg_schema}\";
+             CREATE TABLE \"{pg_schema}\".accounts (id BIGINT PRIMARY KEY, col_a TEXT, col_b TEXT);
+             INSERT INTO \"{pg_schema}\".accounts VALUES (1, 'pg_a', 'orig_b');
+             CREATE TABLE \"{pg_schema}\".sync_pg_row_state (
+                 pipeline_id TEXT NOT NULL, table_name TEXT NOT NULL, key_payload BYTEA NOT NULL,
+                 source_generation NUMERIC(20,0) NOT NULL, current_digest BYTEA,
+                 PRIMARY KEY (pipeline_id, table_name, key_payload)
+             );
              CREATE TABLE \"{pg_schema}\".sync_conflict_audit (
-                 resolution_id BYTEA PRIMARY KEY,
-                 pipeline_id TEXT NOT NULL,
-                 table_name TEXT NOT NULL,
-                 policy_version BIGINT NOT NULL,
-                 audit_state TEXT NOT NULL,
-                 recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                 pipeline_id TEXT NOT NULL, resolution_id BYTEA NOT NULL,
+                 table_name TEXT NOT NULL, redacted_pk_id BYTEA NOT NULL,
+                 source_node_id TEXT NOT NULL, source_generation NUMERIC(20,0) NOT NULL,
+                 source_event_id NUMERIC(20,0) NOT NULL, source_version NUMERIC(20,0) NOT NULL,
+                 peer_node_id TEXT NOT NULL, peer_generation NUMERIC(20,0) NOT NULL,
+                 peer_version NUMERIC(20,0) NOT NULL, detect_type TEXT NOT NULL,
+                 resolve_type TEXT NOT NULL, conflict_type TEXT NOT NULL,
+                 resolution_outcome TEXT NOT NULL, winner_node_id TEXT,
+                 audit_state TEXT NOT NULL, repaired_node TEXT, operator_id TEXT,
+                 PRIMARY KEY (pipeline_id, resolution_id)
              );"
         ))
         .await?;
@@ -1559,23 +2043,20 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
         )
         .await?;
-        db.exec_ddl("INSERT INTO accounts (id, col_a, col_b) VALUES (1, 'orig_a', 'mysql_b')")
-            .await?;
-
-        let connector = db.connector().await?;
-        let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
+        let admin = db.connector().await?;
+        let mgr = MySql55TargetSchemaManager::new(admin.clone(), &db.db_name)?;
         mgr.ensure_system_tables().await?;
 
-        let fp = MappingFingerprint([0x66; 32]);
-        let inspector = connector.metadata();
-        let mapping =
-            GuardedTargetMapping::inspect(&inspector, "accounts", &db.db_name, "accounts", fp)
-                .await?;
-        let spec = MySqlTargetTableSpec::new(
-            mapping,
+        let (mapping, mut columns) = GuardedTargetMapping::inspect_ordered(
+            &admin.metadata(), "accounts", &db.db_name, "accounts",
             vec!["id".into(), "col_a".into(), "col_b".into()],
-            vec![],
-        )?;
+        ).await?;
+        columns.swap(1, 2);
+        ensure!(MySqlTargetTableSpec::new(mapping, columns, vec![]).is_err());
+
+        let (connector, spec, fp) = db.capture("accounts", &["id", "col_a", "col_b"], "pipe-m4", 4).await?;
+        db.exec_ddl("INSERT INTO accounts VALUES (1, 'orig_a', 'orig_b')").await?;
+        db.exec_ddl("UPDATE accounts SET col_b = 'mysql_b' WHERE id = 1").await?;
         let applier_before_crash = MySql55TargetApplier::new(
             connector.clone(),
             &db.db_name,
@@ -1593,7 +2074,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
             .advance_lease_epoch(&apply_ctx.scope, "holder-m4")
             .await?;
 
-        // Seed MySQL target row version: local_version = 2 (MySQL concurrently modified col_b -> 'mysql_b').
+        // Production capture records the local insert and concurrent change (local version 2).
         let orig_row = make_row_payload(
             fp,
             vec![
@@ -1610,29 +2091,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
                 (RowTypeTag::Text, RowColumnValue::Inline(b"mysql_b".to_vec())),
             ],
         );
-        let mysql_cur_bytes = mysql_cur_row.encode(RowPayloadLimits::UNBOUNDED)?;
         let pk1_bytes = pk_i64(1).encode()?;
-        seed_target_row_version(
-            &connector,
-            &db.db_name,
-            &TargetRowVersionRecord {
-                pipeline_id: "pipe-m4".into(),
-                table_name: "accounts".into(),
-                key_digest: Sha256::digest(&pk1_bytes).into(),
-                key_payload: pk1_bytes.clone(),
-                local_generation: 4,
-                local_version: 2,
-                peer_generation: 3,
-                peer_version: 1,
-                is_tombstone: false,
-                mapping_fingerprint: fp.0,
-                row_digest: Sha256::digest(&mysql_cur_bytes).into(),
-                row_payload: Some(mysql_cur_bytes),
-                last_origin_node_id: "mysql".into(),
-                last_event_timestamp_ms: 1_700_000_000_000,
-            },
-        )
-        .await?;
 
         // Incoming PG event modified col_a -> 'pg_a' from baseline (pg=1, mysql=1) -> independent column merge!
         let pg_new_row = make_row_payload(
@@ -1703,7 +2162,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
         ensure!(out.pending_handoffs[0].mysql_applied);
 
         // Verify MySQL row already has merged columns (col_a='pg_a', col_b='mysql_b').
-        let mut check_conn = connector.get_conn().await?;
+        let mut check_conn = admin.get_conn().await?;
         let merged: Option<(String, String)> = check_conn
             .query_first("SELECT col_a, col_b FROM accounts WHERE id = 1")
             .await?;
@@ -1725,7 +2184,7 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
             &db.db_name,
             "mysql",
             "holder-m4",
-            vec![spec],
+            vec![spec.clone()],
         )?;
 
         // Redelivery after crash: deduplicates, skips business DML, still returns ack_ready_receipt = None!
@@ -1766,90 +2225,39 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
         ensure!(handoff.resolution_id == expected_res_id);
         ensure!(handoff.repair_payload.is_some());
 
-        // Construct Converged PG conflict audit record.
-        let audit_rec = ConflictAuditRecord {
-            resolution_id: handoff.resolution_id,
-            pipeline_id: "pipe-m4".into(),
-            table_name: "accounts".into(),
-            keys: vec![ConflictAuditKey {
-                redacted_key_id: audit_key.redact("accounts", &pk1_bytes),
-                candidates: BTreeMap::from([
-                    ("pg".into(), RowVersion { generation: 3, version: 2 }),
-                    ("mysql".into(), RowVersion { generation: 4, version: 2 }),
-                ]),
-            }],
-            policy_version: 1,
-            policy: default_policy("mysql"),
-            conflict_type: ConflictType::ConcurrentUpdate,
-            resolution: ConflictResolution::Merge,
-            state: ConflictAuditState::Converged,
-            operator: None,
-            recorded_at: Utc::now(),
-            updated_at: Utc::now(),
+        let expectation = PgRepairRowExpectation {
+            pg_business_schema: pg_schema.clone(),
+            key: pk_i64(1),
         };
-
-        // Fail-closed: cannot mark ack_ready = 1 before peer repair is recorded!
-        ensure!(matches!(
-            applier_restarted
-                .complete_handoff_and_mark_ack_ready(
-                    &apply_ctx,
-                    4,
-                    &[700],
-                    std::slice::from_ref(&audit_rec),
-                )
-                .await,
-            Err(SyncError::ConflictPending(_))
-        ));
-
-        // Step 1 of recovery: peer (PG) repair completes; ack_ready must STILL be 0.
-        applier_restarted
-            .record_peer_repair_completed(&apply_ctx, 700, handoff.resolution_id)
-            .await?;
-        let ready_mid = b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?;
-        ensure!(ready_mid.is_empty(), "ack_ready must remain 0 until PG audit completes");
-
-        // Fail-closed: non-Converged PG audit record must be rejected!
-        let mut non_converged = audit_rec.clone();
-        non_converged.state = ConflictAuditState::Repairing {
-            repaired_node: Some("mysql".into()),
-        };
-        ensure!(matches!(
-            applier_restarted
-                .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[700], &[non_converged])
-                .await,
-            Err(SyncError::ConflictPending(_))
-        ));
-
-        // Step 2 of recovery: persist unified conflict audit in real PostgreSQL 18.7!
-        pg_client
-            .execute(
-                &format!(
-                    "INSERT INTO \"{pg_schema}\".sync_conflict_audit \
-                     (resolution_id, pipeline_id, table_name, policy_version, audit_state) \
-                     VALUES ($1, $2, $3, $4, 'converged')"
-                ),
-                &[
-                    &handoff.resolution_id.as_slice(),
-                    &audit_rec.pipeline_id,
-                    &audit_rec.table_name,
-                    &(audit_rec.policy_version as i64),
-                ],
-            )
-            .await?;
-        let pg_state: String = pg_client
-            .query_one(
-                &format!(
-                    "SELECT audit_state FROM \"{pg_schema}\".sync_conflict_audit WHERE resolution_id = $1"
-                ),
-                &[&handoff.resolution_id.as_slice()],
-            )
-            .await?
-            .get(0);
-        ensure!(pg_state == "converged");
-
-        // Step 3 of recovery: complete handoff under MySQL fence -> sets ack_ready = 1 and issues receipt!
+        for (repair, commit) in [(true, false), (false, true), (true, true)] {
+            let pg_tx = pg_client.transaction().await?;
+            if repair {
+            pg_tx.execute(
+                &format!("UPDATE \"{pg_schema}\".accounts SET col_b = 'mysql_b' WHERE id = 1"),
+                &[],
+            ).await?;
+            }
+            persist_pg_audit(&pg_tx, &pg_schema, handoff).await?;
+            if commit {
+                pg_tx.commit().await?;
+            } else {
+                pg_tx.rollback().await?;
+            }
+            if !repair || !commit {
+                ensure!(matches!(
+                    PgCommittedConflictProof::inspect_committed_pg(
+                        &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
+                    ).await,
+                    Err(SyncError::ConflictPending(_))
+                ));
+                ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[700]).await?.is_empty());
+            }
+        }
+        let proof = PgCommittedConflictProof::inspect_committed_pg(
+            &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
+        ).await?;
         let final_receipt = applier_restarted
-            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[700], &[audit_rec])
+            .complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof])
             .await?;
         ensure!(final_receipt.ack_ready_event_ids() == [700]);
         ensure!(final_receipt.committed_events().is_guarded());
@@ -2003,6 +2411,72 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
             .unwrap();
         ensure!(tomb.is_tombstone);
 
+        check_conn.query_drop("INSERT INTO accounts VALUES (10, 'mysql_a', 'mysql_b')").await?;
+        pg_client.batch_execute(&format!(
+            "INSERT INTO \"{pg_schema}\".accounts VALUES (11, 'pg_a', 'orig_b')"
+        )).await?;
+        let image = |id: i64, a: &str, b: &str| make_row_payload(fp, vec![
+            (RowTypeTag::I64, RowColumnValue::Inline(id.to_string().into_bytes())),
+            (RowTypeTag::Text, RowColumnValue::Inline(a.as_bytes().to_vec())),
+            (RowTypeTag::Text, RowColumnValue::Inline(b.as_bytes().to_vec())),
+        ]);
+        let pk_move = OutboxEvent {
+            event_id: 703, source_generation: 3, origin_node_id: Some("pg".into()),
+            table_name: "accounts".into(), op_type: OpType::Update,
+            old_pk: Some(pk_i64(10)), new_pk: Some(pk_i64(11)),
+            old_row_payload: Some(image(10, "orig_a", "orig_b")),
+            new_row_payload: Some(image(11, "pg_a", "orig_b")),
+            causality: Some(EventCausality {
+                keys: [10, 11].into_iter().map(|id| KeyVersionEvidence {
+                    key: pk_i64(id),
+                    baseline: BTreeMap::from([("pg".into(), RowVersion { generation: 3, version: 0 })]),
+                    peer_image: None, new_version: 703,
+                }).collect(),
+                changed_columns: vec![0, 1],
+            }),
+            created_at: Utc::now(),
+        };
+        let moved = make_bidi_batch(
+            &apply_ctx.scope, vec![pk_move], vec![
+                dummy_change("accounts", OpType::Delete, 10, vec![703]),
+                dummy_change("accounts", OpType::Insert, 11, vec![703]),
+            ], BTreeMap::from([("accounts".into(), default_policy("mysql"))]),
+        );
+        let result = applier_restarted.apply_bidirectional_batch_detailed(&bidi_ctx, &moved, &Default::default()).await?;
+        ensure!(result.ack_ready_receipt.is_none());
+        let [handoff] = result.pending_handoffs.as_slice() else {
+            anyhow::bail!("expected one PK move handoff");
+        };
+        ensure!(handoff.conflict_type == "primary_key_change" && handoff.peer_repair_required);
+        let expectation = PgRepairRowExpectation { pg_business_schema: pg_schema.clone(), key: pk_i64(11) };
+        for both_keys in [false, true] {
+            let pg_tx = pg_client.transaction().await?;
+            pg_tx.batch_execute(&format!(
+                "INSERT INTO \"{pg_schema}\".accounts VALUES (10, 'mysql_a', 'mysql_b') \
+                 ON CONFLICT (id) DO UPDATE SET col_b = EXCLUDED.col_b"
+            )).await?;
+            if both_keys {
+                pg_tx.batch_execute(&format!("DELETE FROM \"{pg_schema}\".accounts WHERE id = 11")).await?;
+                pg_tx.execute(
+                    &format!("INSERT INTO \"{pg_schema}\".sync_pg_row_state \
+                         (pipeline_id, table_name, key_payload, source_generation) VALUES ('pipe-m4', 'accounts', $1, 3)"),
+                    &[&pk_i64(11).encode()?],
+                ).await?;
+            }
+            persist_pg_audit(&pg_tx, &pg_schema, handoff).await?;
+            pg_tx.commit().await?;
+            let proof = PgCommittedConflictProof::inspect_committed_pg(
+                &mut pg_client, &pg_schema, handoff, &spec, &audit_key, Some(&expectation),
+            ).await;
+            if both_keys {
+                let receipt = applier_restarted.complete_handoff_and_mark_ack_ready(&apply_ctx, 4, &[proof?]).await?;
+                ensure!(receipt.ack_ready_event_ids() == [703]);
+            } else {
+                ensure!(matches!(proof, Err(SyncError::ConflictPending(_))));
+                ensure!(b_track_query_ack_ready(&mut check_conn, &apply_ctx.scope, &[703]).await?.is_empty());
+            }
+        }
+
         drop(check_conn);
         connector.close().await?;
         Ok(())
@@ -2018,8 +2492,104 @@ async fn conflict_resolution_crash_recovery_m4_and_pg_unified_audit() -> Result<
     test_res
 }
 
-/// Cross-track Contract 2 (GAP-04): MySQL target fenced cleanup + unforgeable receipt isomorphic
-/// with A-track `ff18477` `cleanup.rs`, plus dead-letter persistence under the same fence.
+#[tokio::test]
+async fn timestamp_keys_and_values_roundtrip_in_non_utc_session() -> Result<()> {
+    let mut db = IsolatedMySqlDb::create("timestamp").await?;
+    db.node_config.timezone = Some("+08:00".into());
+    let result = async {
+        db.exec_ddl(
+            "CREATE TABLE timed (id TIMESTAMP NOT NULL DEFAULT 0 PRIMARY KEY, \
+             observed TIMESTAMP NULL DEFAULT NULL) ENGINE=InnoDB",
+        )
+        .await?;
+        let connector = db.connector().await?;
+        let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
+        mgr.ensure_system_tables().await?;
+        let (mapping, columns) = GuardedTargetMapping::inspect_ordered(
+            &connector.metadata(),
+            "timed",
+            &db.db_name,
+            "timed",
+            vec!["id".into(), "observed".into()],
+        )
+        .await?;
+        let spec = MySqlTargetTableSpec::new(mapping, columns, vec![])?;
+        let applier = MySql55TargetApplier::new(
+            connector.clone(),
+            &db.db_name,
+            "mysql",
+            "holder-timed",
+            vec![spec],
+        )?;
+        let scope = EventScope {
+            pipeline_id: "pipe-timed".into(),
+            source_node_id: "pg".into(),
+            source_generation: 1,
+        };
+        mgr.ensure_pipeline_state_row(&scope, "mysql", 0, "")
+            .await?;
+        let lease_epoch = applier.advance_lease_epoch(&scope, "holder-timed").await?;
+        let context = ApplyContext { scope, lease_epoch };
+        let mut conn = connector.get_conn().await?;
+        for (index, epoch) in [0_u64, 1_700_000_000, 2_147_483_647]
+            .into_iter()
+            .enumerate()
+        {
+            let pk = PkPayload::new(vec![PkComponent::Timestamp(epoch)]);
+            for (step, op) in [OpType::Insert, OpType::Delete].into_iter().enumerate() {
+                let event_id = (index * 2 + step + 1) as u64;
+                let event = OutboxEvent {
+                    event_id,
+                    source_generation: 1,
+                    origin_node_id: None,
+                    table_name: "timed".into(),
+                    op_type: op,
+                    old_pk: (op == OpType::Delete).then_some(pk.clone()),
+                    new_pk: (op == OpType::Insert).then_some(pk.clone()),
+                    old_row_payload: None,
+                    new_row_payload: None,
+                    causality: None,
+                    created_at: Utc::now(),
+                };
+                let value = DateTime::from_timestamp(epoch as i64, 0).unwrap();
+                let mut values = IndexMap::new();
+                if op == OpType::Insert {
+                    values.insert("observed".into(), SyncValue::DateTime(value));
+                }
+                let batch = ApplyBatch::new(
+                    context.scope.clone(),
+                    vec![event],
+                    vec![EventChangeMapping {
+                        source_key: AffectedKey {
+                            table_name: "timed".into(),
+                            pk: pk.clone(),
+                        },
+                        change: ChangeRow {
+                            table_name: "timed".into(),
+                            op_type: op,
+                            pk_values: vec![SyncValue::DateTime(value)],
+                            values,
+                        },
+                        source_event_ids: vec![event_id],
+                    }],
+                )?;
+                ensure!(applier.apply_batch(&context, &batch).await?.event_ids() == [event_id]);
+                let row: Option<(u64, u64)> = conn
+                    .query_first("SELECT UNIX_TIMESTAMP(id), UNIX_TIMESTAMP(observed) FROM timed")
+                    .await?;
+                ensure!(row == (op == OpType::Insert).then_some((epoch, epoch)));
+            }
+        }
+        drop(conn);
+        connector.close().await?;
+        Ok(())
+    }
+    .await;
+    db.cleanup().await?;
+    result
+}
+
+/// Reject unfenced cleanup through the generic target trait and verify dead-letter fencing.
 #[tokio::test]
 async fn gap04_fenced_cleanup_and_high_watermark_preservation() -> Result<()> {
     let db = IsolatedMySqlDb::create("gap04").await?;
@@ -2036,17 +2606,10 @@ async fn gap04_fenced_cleanup_and_high_watermark_preservation() -> Result<()> {
         let mgr = MySql55TargetSchemaManager::new(connector.clone(), &db.db_name)?;
         mgr.ensure_system_tables().await?;
 
-        let fp = MappingFingerprint([0x33; 32]);
-        let mapping = GuardedTargetMapping::inspect(
-            &connector.metadata(),
-            "ledger",
-            &db.db_name,
-            "ledger",
-            fp,
-        )
-        .await?;
-        let spec =
-            MySqlTargetTableSpec::new(mapping, vec!["id".into(), "note".into()], vec![])?;
+        let (mapping, columns) = GuardedTargetMapping::inspect_ordered(
+            &connector.metadata(), "ledger", &db.db_name, "ledger", vec!["id".into(), "note".into()],
+        ).await?;
+        let spec = MySqlTargetTableSpec::new(mapping, columns, vec![])?;
         let applier = MySql55TargetApplier::new(
             connector.clone(),
             &db.db_name,
@@ -2083,64 +2646,25 @@ async fn gap04_fenced_cleanup_and_high_watermark_preservation() -> Result<()> {
              WHERE pipeline_id = 'pipe-clean' AND source_node_id = 'pg'",
         )
         .await?;
-        let live_server_id: u64 = conn
-            .query_first("SELECT CAST(@@GLOBAL.server_id AS UNSIGNED)")
-            .await?
-            .context("missing @@GLOBAL.server_id")?;
-
-        // Fail-closed 1: attempting to purge event 300 (ack_ready = 0) MUST fail!
-        let bad_acked = AckedEvents::new(ctx.clone(), 7, vec![100, 300])?;
-        ensure!(matches!(
-            applier.purge_applied_events(&ctx, &bad_acked).await,
-            Err(SyncError::ConflictPending(_))
-        ));
-        let count_still_3: Option<u64> = conn
-            .query_first("SELECT COUNT(*) FROM sync_applied_events")
-            .await?;
-        ensure!(count_still_3 == Some(3), "failed purge must roll back completely");
-
-        // Fail-closed 2: stale lease_epoch MUST fail with LeaseLost!
-        let stale_ctx = ApplyContext {
-            scope: scope.clone(),
-            lease_epoch: LeaseEpoch(epoch.0 + 5),
-        };
-        let stale_acked = AckedEvents::new(stale_ctx.clone(), 7, vec![100, 200])?;
-        ensure!(matches!(
-            applier.purge_applied_events(&stale_ctx, &stale_acked).await,
-            Err(SyncError::LeaseLost(_))
-        ));
-
-        // Happy path: purge exact proven ack_ready=1 IDs [100, 200].
         let acked = AckedEvents::new(ctx.clone(), 7, vec![100, 200])?;
-        let receipt = applier.purge_applied_events(&ctx, &acked).await?;
-        ensure!(receipt.context() == &ctx);
-        ensure!(receipt.server_id() == live_server_id);
-        ensure!(receipt.host() == db.node_config.host);
-        ensure!(receipt.port() == db.node_config.port);
-        ensure!(receipt.database_name() == db.db_name);
-        ensure!(receipt.managed_schema() == db.db_name);
-        ensure!(receipt.node_id() == "mysql");
-        ensure!(receipt.target_fence_seq() > 0);
-        ensure!(receipt.deleted_applied_rows() == 2);
-        ensure!(receipt.cleaned_event_ids() == [100, 200]);
-
-        // Remaining dedup ledger contains ONLY 300, and high watermark is STILL 300!
+        ensure!(matches!(
+            applier.purge_applied(&ctx, &acked).await,
+            Err(SyncError::UnsupportedOperation(_))
+        ));
         let rem: Vec<u64> = conn
             .query("SELECT event_id FROM sync_applied_events ORDER BY event_id")
             .await?;
-        ensure!(rem == vec![300]);
+        ensure!(rem == vec![100, 200, 300]);
         let wm = applier.event_watermark("pipe-clean").await?.unwrap();
         ensure!(
             wm.event_id_high_watermark == 300,
             "GAP-04 cleanup must NEVER lower event_id_high_watermark"
         );
 
-        // Idempotent retry of cleanup returns deleted_applied_rows = 0 and succeeds.
-        let retry_receipt = applier.purge_applied_events(&ctx, &acked).await?;
-        ensure!(retry_receipt.deleted_applied_rows() == 0);
-        ensure!(retry_receipt.cleaned_event_ids() == [100, 200]);
-
-        // Fenced dead-letter write + retry attempt increment + stale-fence rejection.
+        let stale_ctx = ApplyContext {
+            scope: scope.clone(),
+            lease_epoch: LeaseEpoch(epoch.0 + 5),
+        };
         let dlq_ev = OutboxEvent {
             event_id: 999,
             source_generation: 9,

@@ -31,7 +31,7 @@ use super::{
 pub(crate) const SELECT_CONTEXT: &str = "SELECT @bifrost_applying, @bifrost_origin_node, @bifrost_apply_table, \
     @bifrost_apply_op, @bifrost_apply_old_pk, @bifrost_apply_new_pk, @bifrost_peer_baseline, @bifrost_peer_row_payload";
 pub(crate) const SET_CONTEXT: &str = "SET @bifrost_applying = ?, @bifrost_origin_node = ?, @bifrost_apply_table = ?, \
-    @bifrost_apply_op = ?, @bifrost_apply_old_pk = ?, @bifrost_apply_new_pk = ?, @bifrost_peer_baseline = ?, @bifrost_peer_row_payload = ?";
+    @bifrost_apply_op = ?, @bifrost_apply_old_pk = CAST(? AS BINARY), @bifrost_apply_new_pk = CAST(? AS BINARY), @bifrost_peer_baseline = CAST(? AS BINARY), @bifrost_peer_row_payload = CAST(? AS BINARY)";
 
 /// Confirmed peer image and exact keys of the business statement that incorporates it.
 pub struct ApplyStatement<'a> {
@@ -136,9 +136,20 @@ pub(crate) async fn guarded_statement_on(
             "MySQL could not verify the restored statement guard".into(),
         ));
     }
-    Ok(write
-        .map(|()| counted)
-        .map_err(|error| mysql_error("execute guarded MySQL write", error)))
+    Ok(write.map(|()| counted).map_err(|error| match &error {
+        mysql_async::Error::Server(server) if server.code == 1644 => {
+            match server.message.as_str() {
+                "Missing or invalid Bifrost writer origin"
+                | "Bifrost writer scope mismatch"
+                | "Invalid Bifrost applying flag for scoped write"
+                | "Missing or invalid Bifrost peer baseline" => {
+                    SyncError::LoopGuardViolation(server.message.clone())
+                }
+                _ => mysql_error("execute guarded MySQL write", error),
+            }
+        }
+        _ => mysql_error("execute guarded MySQL write", error),
+    }))
 }
 
 /// Row counts reported by MySQL for one DML statement.
@@ -364,6 +375,98 @@ async fn lock_and_read_pipeline_fence(
     })
 }
 
+/// Derives a deterministic [`MappingFingerprint`] bound to `source_table`, `target`, and the exact
+/// ordered list of mapped target columns (including column names, positions, wire type tags,
+/// nullability, and primary-key membership). Swapping even two identically typed columns produces
+/// a different fingerprint (review M3).
+pub fn compute_ordered_mapping_fingerprint(
+    source_table: &str,
+    target: &TableSchema,
+    ordered_columns: &[String],
+) -> SyncResult<MappingFingerprint> {
+    MySql55Dialect.quote_identifier(source_table)?;
+    if ordered_columns.is_empty() {
+        return Err(SyncError::ConfigurationError(format!(
+            "ordered_columns cannot be empty for source table `{source_table}`"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let pk_set: BTreeSet<&str> = target.primary_key.iter().map(String::as_str).collect();
+    let mut hasher = Sha256::new();
+    hasher.update(b"bifrost/mysql-target-mapping/v1");
+    hasher.update((source_table.len() as u32).to_be_bytes());
+    hasher.update(source_table.as_bytes());
+    hasher.update((target.table_name.len() as u32).to_be_bytes());
+    hasher.update(target.table_name.as_bytes());
+    hasher.update((ordered_columns.len() as u32).to_be_bytes());
+    for (ordinal, name) in ordered_columns.iter().enumerate() {
+        if !seen.insert(name.as_str()) {
+            return Err(SyncError::ConfigurationError(format!(
+                "duplicate column {name:?} in ordered mapping for `{source_table}`"
+            )));
+        }
+        let col = target
+            .columns
+            .iter()
+            .find(|c| &c.name == name)
+            .ok_or_else(|| {
+                SyncError::SchemaMismatch(format!(
+                    "mapped column {name:?} does not exist on target `{}`.`{}`",
+                    target.schema_name, target.table_name
+                ))
+            })?;
+        let tag = target_column_wire_tag(col)?;
+        hasher.update((ordinal as u32).to_be_bytes());
+        hasher.update((col.name.len() as u32).to_be_bytes());
+        hasher.update(col.name.as_bytes());
+        hasher.update([
+            tag as u8,
+            u8::from(col.nullable),
+            u8::from(pk_set.contains(name.as_str())),
+        ]);
+    }
+    for pk in &target.primary_key {
+        if !seen.contains(pk.as_str()) {
+            return Err(SyncError::ConfigurationError(format!(
+                "primary key column {pk:?} is missing from ordered mapping of `{source_table}`"
+            )));
+        }
+    }
+    Ok(MappingFingerprint(hasher.finalize().into()))
+}
+
+pub(crate) fn target_column_wire_tag(
+    col: &crate::core::metadata::ColumnSchema,
+) -> SyncResult<crate::core::row_payload::RowTypeTag> {
+    use crate::core::row_payload::RowTypeTag;
+    Ok(match col.data_type.to_ascii_lowercase().as_str() {
+        "tinyint(1)" => RowTypeTag::Bool,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+            if col.unsigned {
+                RowTypeTag::U64
+            } else {
+                RowTypeTag::I64
+            }
+        }
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
+        | "time" | "year" => RowTypeTag::Text,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit" => {
+            RowTypeTag::Bytes
+        }
+        "date" => RowTypeTag::Date,
+        "datetime" => RowTypeTag::DateTime,
+        "timestamp" => RowTypeTag::Timestamp,
+        "decimal" | "numeric" => RowTypeTag::Decimal,
+        "float" | "double" => RowTypeTag::F64,
+        other => {
+            return Err(SyncError::UnsupportedOperation(format!(
+                "unsupported MySQL target column type {other:?} on `{}`",
+                col.name
+            )));
+        }
+    })
+}
+
 /// Verified mapping from one source table to an InnoDB target table, read from the live target
 /// database. The guarded transaction derives every target table, primary key, and mapping
 /// fingerprint from these mappings and the event; callers never pass them per call.
@@ -405,6 +508,43 @@ impl GuardedTargetMapping {
             target,
             fingerprint,
         })
+    }
+
+    /// Inspects `target_schema.target_table` on the live target and derives both the verified
+    /// [`GuardedTargetMapping`] and its ordered-column [`MappingFingerprint`] from the same
+    /// verified column order so column order and fingerprint cannot diverge (review M3).
+    pub async fn inspect_ordered(
+        inspector: &MySql55MetadataInspector,
+        source_table: &str,
+        target_schema: &str,
+        target_table: &str,
+        ordered_columns: Vec<String>,
+    ) -> SyncResult<(Self, Vec<String>)> {
+        MySql55Dialect.quote_identifier(source_table)?;
+        let target = inspector
+            .preflight_table(target_schema, target_table)
+            .await?;
+        if !target
+            .storage_engine
+            .as_deref()
+            .is_some_and(|engine| engine.eq_ignore_ascii_case("InnoDB"))
+            || target.primary_key.is_empty()
+        {
+            return Err(SyncError::SchemaMismatch(format!(
+                "guarded target `{target_schema}`.`{target_table}` must be an InnoDB table with a primary key"
+            )));
+        }
+        let fingerprint =
+            compute_ordered_mapping_fingerprint(source_table, &target, &ordered_columns)?;
+        Ok((
+            Self {
+                source_table: source_table.to_owned(),
+                qualified_target: format!("{}.{}", target.schema_name, target.table_name),
+                target,
+                fingerprint,
+            },
+            ordered_columns,
+        ))
     }
 
     pub fn source_table(&self) -> &str {
@@ -1193,14 +1333,22 @@ fn format_mysql_timestamp_param(
     col: &crate::core::metadata::ColumnSchema,
     epoch_secs: i64,
 ) -> SyncResult<(Value, u64)> {
-    const MYSQL55_TS_MIN: i64 = 1;
     const MYSQL55_TS_MAX: i64 = 2_147_483_647; // 2038-01-19 03:14:07 UTC
     let dt = col.data_type.to_ascii_lowercase();
-    if dt == "timestamp" && !(MYSQL55_TS_MIN..=MYSQL55_TS_MAX).contains(&epoch_secs) {
-        return Err(SyncError::DataConversionError(format!(
-            "TIMESTAMP epoch {epoch_secs} outside MySQL 5.5 range ({MYSQL55_TS_MIN}..={MYSQL55_TS_MAX}) for column `{}`",
-            col.name
-        )));
+    if dt == "timestamp" {
+        // Epoch 0 is the MySQL 5.5 zero timestamp (`0000-00-00 00:00:00`); non-zero epochs
+        // 1..=2_147_483_647 are bound as UInt and wrapped with `FROM_UNIXTIME(?)` in `guarded_dml`
+        // so writes are completely independent of the MySQL session time_zone (review M2).
+        if epoch_secs == 0 {
+            return Ok((Value::Bytes(b"0000-00-00 00:00:00".to_vec()), 19));
+        }
+        if !(1..=MYSQL55_TS_MAX).contains(&epoch_secs) {
+            return Err(SyncError::DataConversionError(format!(
+                "TIMESTAMP epoch {epoch_secs} outside MySQL 5.5 range (0 or 1..={MYSQL55_TS_MAX}) for column `{}`",
+                col.name
+            )));
+        }
+        return Ok((Value::UInt(epoch_secs as u64), 8));
     }
     let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_secs, 0).ok_or_else(|| {
         SyncError::DataConversionError(format!(
@@ -1212,6 +1360,19 @@ fn format_mysql_timestamp_param(
     let bytes = formatted.into_bytes();
     let len = bytes.len() as u64;
     Ok((Value::Bytes(bytes), len))
+}
+
+fn value_placeholder_for_column(
+    col: &crate::core::metadata::ColumnSchema,
+    value: &Value,
+) -> &'static str {
+    if col.data_type.eq_ignore_ascii_case("timestamp")
+        && matches!(value, Value::UInt(epoch) if *epoch > 0)
+    {
+        "FROM_UNIXTIME(?)"
+    } else {
+        "?"
+    }
 }
 
 /// Builds the DML for `write` on the mapped target table and derived key.
@@ -1227,16 +1388,20 @@ pub(crate) fn guarded_dml(
     };
     let mut seen = BTreeSet::new();
     let mut quoted = Vec::with_capacity(columns.len());
+    let mut col_schemas = Vec::with_capacity(columns.len());
     for (name, _) in columns {
-        if !target.columns.iter().any(|column| &column.name == name)
-            || target.primary_key.iter().any(|pk| pk == name)
-            || !seen.insert(*name)
-        {
+        let Some(col_schema) = target.columns.iter().find(|column| &column.name == name) else {
+            return Err(SyncError::SchemaMismatch(format!(
+                "column {name:?} is not a distinct non-key column of the mapped target table"
+            )));
+        };
+        if target.primary_key.iter().any(|pk| pk == name) || !seen.insert(*name) {
             return Err(SyncError::SchemaMismatch(format!(
                 "column {name:?} is not a distinct non-key column of the mapped target table"
             )));
         }
         quoted.push(MySql55Dialect.quote_identifier(name)?);
+        col_schemas.push(col_schema);
     }
     let values = columns.iter().map(|(_, value)| value.clone());
     Ok(match write {
@@ -1252,13 +1417,29 @@ pub(crate) fn guarded_dml(
                 .map(|pk| MySql55Dialect.quote_identifier(pk))
                 .collect::<SyncResult<Vec<_>>>()?;
             names.extend(quoted);
-            let placeholders = vec!["?"; names.len()].join(", ");
+            // Match `row_key_predicate` representation for PK components (especially
+            // `PkComponent::Timestamp(epoch > 0)` -> `FROM_UNIXTIME(?)`, review M2).
+            let mut placeholders: Vec<&'static str> = Vec::with_capacity(names.len());
+            for (pk_name, param) in target.primary_key.iter().zip(&key_params) {
+                let pk_col = target
+                    .columns
+                    .iter()
+                    .find(|c| &c.name == pk_name)
+                    .ok_or_else(|| {
+                        SyncError::SchemaMismatch(format!("missing primary key column {pk_name:?}"))
+                    })?;
+                placeholders.push(value_placeholder_for_column(pk_col, param));
+            }
+            for (col_schema, (_, val)) in col_schemas.iter().zip(columns.iter()) {
+                placeholders.push(value_placeholder_for_column(col_schema, val));
+            }
             let mut params = key_params;
             params.extend(values);
             (
                 format!(
-                    "INSERT INTO {qualified} ({}) VALUES ({placeholders})",
-                    names.join(", ")
+                    "INSERT INTO {qualified} ({}) VALUES ({})",
+                    names.join(", "),
+                    placeholders.join(", ")
                 ),
                 Params::Positional(params),
                 RowExpectation::Affected,
@@ -1271,7 +1452,11 @@ pub(crate) fn guarded_dml(
             } else {
                 quoted
                     .iter()
-                    .map(|name| format!("{name} = ?"))
+                    .zip(col_schemas.iter().zip(columns.iter()))
+                    .map(|(name, (col_schema, (_, val)))| {
+                        let ph = value_placeholder_for_column(col_schema, val);
+                        format!("{name} = {ph}")
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -1587,13 +1772,16 @@ impl GuardedApplyTxn {
             SyncError::ConflictPending("guarded write lacks its primary key".into())
         })?;
         let (sql, params, expectation) = guarded_dml(&mapping.target, key, &write)?;
-        // The loop-guard scope follows the event (a PK move runs both writes under its UPDATE
-        // scope with the new row image), exactly as captured.
-        let scope_key = match verified.op_type {
-            OpType::Delete => verified.old_pk.as_ref(),
-            OpType::Insert | OpType::Update => verified.new_pk.as_ref(),
+        // Bind the loop-guard scope to the PHYSICAL DML statement (review B1):
+        // AFTER DELETE triggers expect ('D', old_pk, NULL, tombstone),
+        // AFTER INSERT triggers expect ('I', NULL, new_pk, new_row),
+        // AFTER UPDATE triggers expect ('U', key, key, new_row).
+        let (physical_op, stmt_old_key, stmt_new_key) = match write {
+            GuardedWrite::Delete => (OpType::Delete, Some(key), None),
+            GuardedWrite::Insert { .. } => (OpType::Insert, None, Some(key)),
+            GuardedWrite::Update { .. } => (OpType::Update, Some(key), Some(key)),
         };
-        let peer_image = if verified.op_type == OpType::Delete {
+        let peer_image = if physical_op == OpType::Delete {
             PeerImageEvidence {
                 mapping_fingerprint: mapping.fingerprint,
                 image_digest: PeerImageEvidence::tombstone_digest(),
@@ -1618,7 +1806,7 @@ impl GuardedApplyTxn {
         let version = verified
             .causality
             .as_ref()
-            .and_then(|causality| causality.keys.iter().find(|e| Some(&e.key) == scope_key))
+            .and_then(|causality| causality.keys.iter().find(|e| &e.key == key))
             .map(|evidence| evidence.new_version)
             .ok_or_else(|| {
                 SyncError::ConflictPending("guarded write lacks causal evidence for its key".into())
@@ -1626,9 +1814,9 @@ impl GuardedApplyTxn {
         let statement = ApplyStatement {
             schema: &mapping.target.schema_name,
             table: &mapping.target.table_name,
-            op: verified.op_type,
-            old_key: verified.old_pk.as_ref(),
-            new_key: verified.new_pk.as_ref(),
+            op: physical_op,
+            old_key: stmt_old_key,
+            new_key: stmt_new_key,
             origin: self.context.origin_node_id(),
             peer_version: RowVersion {
                 generation: verified.source_generation,
