@@ -3052,10 +3052,12 @@ async fn exercise_capture_lifecycle_crash_recovery() -> Result<()> {
                 for (grant, expected) in [
                     // Table-level TRIGGER only: items_b's registered triggers would be hidden.
                     (format!("GRANT TRIGGER ON {}.items TO '{low}'@'%'", db.quoted), "TRIGGER ON *.*"),
-                    // Schema-wide TRIGGER without SHOW DATABASES cannot rule out other schemas.
+                    // Schema-wide TRIGGER without global TRIGGER cannot prove server-wide visibility.
                     (format!("GRANT TRIGGER ON {}.* TO '{low}'@'%'", db.quoted), "TRIGGER ON *.*"),
-                    // SHOW DATABASES reveals other schemas whose triggers stay hidden.
-                    (format!("GRANT SHOW DATABASES ON *.* TO '{low}'@'%'"), "cannot see triggers in"),
+                    // SHOW DATABASES alone still does not grant global TRIGGER ON *.*.
+                    (format!("GRANT SHOW DATABASES ON *.* TO '{low}'@'%'"), "TRIGGER ON *.*"),
+                    // Even wildcard database-level TRIGGER (`%`.*) cannot substitute for TRIGGER ON *.*.
+                    (format!("GRANT TRIGGER ON `%`.* TO '{low}'@'%'"), "TRIGGER ON *.*"),
                 ] {
                     db.admin.query_drop(grant).await?;
                     let hidden = bi_mgr
